@@ -1,0 +1,43 @@
+# ── Secrets & environment ──────────────────────────────
+.env
+*.env.local
+
+# ── Database ───────────────────────────────────────────
+*.db
+*.db-shm
+*.db-wal
+
+# ── Python cache ───────────────────────────────────────
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.Python
+
+# ── Virtual environments ───────────────────────────────
+venv/
+env/
+.venv/
+.env/
+
+# ── Test output ────────────────────────────────────────
+test_out/
+
+# ── Scratch / logs ─────────────────────────────────────
+out.txt
+*.log
+
+# ── OS / editor junk ───────────────────────────────────
+.DS_Store
+Thumbs.db
+.vscode/
+*.swp
+*.swo
+
+# ── Playwright browser binaries (huge, re-installed via playwright install) ──
+ms-playwright/
+
+# ── Gemini agent scratch ───────────────────────────────
+gemini-code-*.md
+.agent/
+
