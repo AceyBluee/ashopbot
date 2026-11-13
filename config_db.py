@@ -135,6 +135,9 @@ async def init_db(application: Application = None):
             await db.execute("ALTER TABLE orders ADD COLUMN customer_bconn_id TEXT")
         if "kpay_txn_id" not in columns:
             await db.execute("ALTER TABLE orders ADD COLUMN kpay_txn_id TEXT")
+        if "own_stock" not in columns:
+            await db.execute("ALTER TABLE orders ADD COLUMN own_stock INTEGER DEFAULT 0")
+            await db.execute("UPDATE orders SET own_stock = 0 WHERE own_stock IS NULL")
 
         await db.execute('''
             CREATE TABLE IF NOT EXISTS user_settings (
@@ -393,7 +396,11 @@ async def get_current_partner_debt(exclude_ref: str = "") -> int:
 
     async with aiosqlite.connect(DB_PATH) as db:
         cur_f = await db.execute('''
-            SELECT COALESCE(SUM(sale_price - cost_price), 0)
+            SELECT COALESCE(SUM(
+                CASE WHEN COALESCE(own_stock, 0) = 1 THEN sale_price
+                     ELSE (sale_price - cost_price)
+                END
+            ), 0)
             FROM orders
             WHERE status IN ('PENDING', 'COMPLETED') AND COALESCE(settled, 1) = 0
               AND COALESCE(paid_to, 'ME') = 'FRIEND' AND ref_id != ?
@@ -401,7 +408,11 @@ async def get_current_partner_debt(exclude_ref: str = "") -> int:
         f_profit = (await cur_f.fetchone())[0]
 
         cur_m = await db.execute('''
-            SELECT COALESCE(SUM(cost_price), 0)
+            SELECT COALESCE(SUM(
+                CASE WHEN COALESCE(own_stock, 0) = 1 THEN 0
+                     ELSE cost_price
+                END
+            ), 0)
             FROM orders
             WHERE status IN ('PENDING', 'COMPLETED') AND COALESCE(settled, 1) = 0
               AND COALESCE(paid_to, 'ME') = 'ME' AND ref_id != ?
@@ -410,8 +421,11 @@ async def get_current_partner_debt(exclude_ref: str = "") -> int:
 
     return offset_val + f_profit - m_cost
 
-def format_debt_equation_line(prev_debt: int, sale_price: int, cost_price: int, profit: int, paid_to: str) -> str:
-    delta = profit if paid_to == "FRIEND" else -cost_price
+def format_debt_equation_line(prev_debt: int, sale_price: int, cost_price: int, profit: int, paid_to: str, own_stock: bool = False) -> str:
+    if own_stock:
+        delta = sale_price if paid_to == "FRIEND" else 0
+    else:
+        delta = profit if paid_to == "FRIEND" else -cost_price
     new_debt = prev_debt + delta
 
     if new_debt >= 0:

@@ -267,26 +267,27 @@ async def should_dispatch_method_to_friend(method: str) -> bool:
         return await is_feature_enabled('toggle_auto_dispatch_gp_friend', default='0')
     return await is_feature_enabled('toggle_auto_dispatch_friend', default='1')
 
-async def resolve_order_debt_fields(method: str, sale_price: int, base_cost_price: int) -> tuple[int, int, int]:
-    """Returns (cost_price, profit, settled_val) respecting Debt Tracking & Own Stock Mode."""
+async def resolve_order_debt_fields(method: str, sale_price: int, base_cost_price: int, paid_to: str = "FRIEND") -> tuple[int, int, int, int]:
+    """Returns (cost_price, profit, settled_val, own_stock_val) respecting Debt Tracking & Own Stock Mode."""
     debt_tracking = await is_feature_enabled('toggle_partner_ledger', default='1')
-    own_stock = await is_feature_enabled('toggle_own_stock', default='0')
+    own_stock_enabled = await is_feature_enabled('toggle_own_stock', default='0')
+
+    cost_price = base_cost_price
+    profit = sale_price - cost_price
+    own_stock_val = 1 if own_stock_enabled else 0
 
     if not debt_tracking:
-        cost_price = base_cost_price
-        profit = sale_price - cost_price
         settled_val = 1
-    elif own_stock:
-        cost_price = 0
-        profit = sale_price
-        settled_val = 0
+    elif own_stock_enabled:
+        # In Own Stock Mode, Acey fulfills Robux from own stock.
+        # If paid to FRIEND: Partner collected customer's KPay, partner owes 100% of sale_price MMK (settled = 0).
+        # If paid to ME: Acey collected KPay and fulfilled Robux; partner was not involved (settled = 1).
+        settled_val = 0 if paid_to == "FRIEND" else 1
     else:
-        cost_price = base_cost_price
-        profit = sale_price - cost_price
         dispatches_to_friend = await should_dispatch_method_to_friend(method)
         settled_val = 0 if dispatches_to_friend else 1
 
-    return cost_price, profit, settled_val
+    return cost_price, profit, settled_val, own_stock_val
 
 async def toggle_own_stock_status() -> str:
     curr = await get_config('toggle_own_stock', '0')
@@ -302,7 +303,7 @@ async def toggle_own_stock_status() -> str:
     if not debt_on:
         mode_desc = "Debt tracking is disabled (settled = 1, no debt added)."
     elif own_on:
-        mode_desc = "Full KPay Mode: Robux cost is 0 (100% MMK tracked as debt) &amp; only KPay receipts are forwarded to Partner."
+        mode_desc = "Own Stock Mode: Real Robux cost/profit tracked for store; Partner owes 100% of KPay collected."
     else:
         mode_desc = "Normal Mode: Robux cost subtracted from debt &amp; orders dispatched to Partner."
 
@@ -319,11 +320,13 @@ async def cmd_ownstock(update: Update, context: ContextTypes.DEFAULT_TYPE):
     status_text = await toggle_own_stock_status()
     await update.message.reply_text(status_text, parse_mode="HTML")
 
-async def build_friend_dispatch_text(ref_id: str, roblox_user: str, robux_amount: int, sale_price: int, cost_price: int, profit: int, paid_to: str, kpay_txn_id: str = None) -> str:
+async def build_friend_dispatch_text(ref_id: str, roblox_user: str, robux_amount: int, sale_price: int, cost_price: int, profit: int, paid_to: str, kpay_txn_id: str = None, own_stock: bool = None) -> str:
+    if own_stock is None:
+        own_stock = await is_feature_enabled('toggle_own_stock', default='0')
     top_lines = format_user_amount_lines(roblox_user, robux_amount)
     kpay_name = await get_kpay_label(paid_to)
     prev_debt = await get_current_partner_debt(exclude_ref=ref_id)
-    debt_line = format_debt_equation_line(prev_debt, sale_price, cost_price, profit, paid_to)
+    debt_line = format_debt_equation_line(prev_debt, sale_price, cost_price, profit, paid_to, own_stock=own_stock)
     txn_line = f"\ntxn: <code>{html.escape(str(kpay_txn_id))}</code>" if kpay_txn_id else ""
 
     return (
@@ -364,7 +367,7 @@ async def forward_kpay_receipt_to_friend(
     prev_debt = await get_current_partner_debt(exclude_ref=ref_id)
     debt_tracking = await is_feature_enabled('toggle_partner_ledger', default='1')
     txn_line = f"\ntxn: <code>{html.escape(str(kpay_txn_id))}</code>" if kpay_txn_id else ""
-    debt_line = "\n" + format_debt_equation_line(prev_debt, sale_price, 0, sale_price, paid_to) if debt_tracking else ""
+    debt_line = "\n" + format_debt_equation_line(prev_debt, sale_price, 0, sale_price, paid_to, own_stock=True) if debt_tracking else ""
 
     receipt_caption = (
         f"💳 <b>KPay Payment Verification (Own Stock)</b>\n\n"
@@ -1423,7 +1426,7 @@ async def handle_business_message(update: Update, context: ContextTypes.DEFAULT_
         sell_rate, buy_rate = await get_method_rates(method, robux_amount)
         sale_price = custom_sale if custom_sale is not None else int(round(robux_amount * sell_rate))
         base_cost_price = custom_cost if custom_cost is not None else int(round(robux_amount * buy_rate))
-        cost_price, profit, settled_val = await resolve_order_debt_fields(method, sale_price, base_cost_price)
+        cost_price, profit, settled_val, own_stock_val = await resolve_order_debt_fields(method, sale_price, base_cost_price, paid_to)
 
         if ocr_mmk and ocr_mmk != sale_price:
             rcp_cnt = len(dm_photo_ids)
@@ -1440,9 +1443,9 @@ async def handle_business_message(update: Update, context: ContextTypes.DEFAULT_
             ref_id = f"#SAL-{today_str}-{random.randint(1000, 9999)}"
             async with aiosqlite.connect(DB_PATH) as db:
                 await db.execute('''
-                    INSERT INTO orders (ref_id, customer, roblox_user, robux_amount, sale_price, cost_price, profit, start_time, end_time, duration_seconds, status, method, paid_to, settled, receipt_file_id, customer_chat_id, customer_bconn_id, kpay_txn_id)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'COMPLETED', ?, ?, ?, ?, ?, ?, ?)
-                ''', (ref_id, customer_handle, roblox_user, robux_amount, sale_price, cost_price, profit, now_iso, now_iso, method, paid_to, settled_val, joined_photo_ids, customer_chat.id, b_conn_id, kpay_txn_id))
+                    INSERT INTO orders (ref_id, customer, roblox_user, robux_amount, sale_price, cost_price, profit, start_time, end_time, duration_seconds, status, method, paid_to, settled, receipt_file_id, customer_chat_id, customer_bconn_id, kpay_txn_id, own_stock)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'COMPLETED', ?, ?, ?, ?, ?, ?, ?, ?)
+                ''', (ref_id, customer_handle, roblox_user, robux_amount, sale_price, cost_price, profit, now_iso, now_iso, method, paid_to, settled_val, joined_photo_ids, customer_chat.id, b_conn_id, kpay_txn_id, own_stock_val))
                 await db.commit()
 
             own_note = ""
@@ -1456,7 +1459,7 @@ async def handle_business_message(update: Update, context: ContextTypes.DEFAULT_
                     else "\n📦 <i>Own Stock Mode (No KPay receipt forwarded)</i>"
                 )
 
-            card_preview = await build_friend_dispatch_text(ref_id, roblox_user, robux_amount, sale_price, cost_price, profit, paid_to, kpay_txn_id)
+            card_preview = await build_friend_dispatch_text(ref_id, roblox_user, robux_amount, sale_price, cost_price, profit, paid_to, kpay_txn_id, own_stock=own_stock_on)
             await context.bot.send_message(
                 chat_id=ADMIN_USER_ID,
                 text=f"✅ <b>Silent Sale Logged [{method}]</b>\n\n{card_preview}{own_note}{ocr_note}",
@@ -1467,9 +1470,9 @@ async def handle_business_message(update: Update, context: ContextTypes.DEFAULT_
         ref_id = f"#ORD-{today_str}-{random.randint(1000, 9999)}"
         async with aiosqlite.connect(DB_PATH) as db:
             await db.execute('''
-                INSERT INTO orders (ref_id, customer, roblox_user, robux_amount, sale_price, cost_price, start_time, status, method, paid_to, settled, receipt_file_id, customer_chat_id, customer_bconn_id, kpay_txn_id)
-                VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?, ?, ?, ?, ?)
-            ''', (ref_id, customer_handle, roblox_user, robux_amount, sale_price, cost_price, now_iso, method, paid_to, settled_val, joined_photo_ids, customer_chat.id, b_conn_id, kpay_txn_id))
+                INSERT INTO orders (ref_id, customer, roblox_user, robux_amount, sale_price, cost_price, start_time, status, method, paid_to, settled, receipt_file_id, customer_chat_id, customer_bconn_id, kpay_txn_id, own_stock)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?, ?, ?, ?, ?, ?)
+            ''', (ref_id, customer_handle, roblox_user, robux_amount, sale_price, cost_price, now_iso, method, paid_to, settled_val, joined_photo_ids, customer_chat.id, b_conn_id, kpay_txn_id, own_stock_val))
             await db.commit()
 
         dispatched = await dispatch_order_to_friend(
@@ -1889,16 +1892,16 @@ async def _create_pending_order(update: Update, context: ContextTypes.DEFAULT_TY
         )
         return
 
-    cost_price, profit, settled_val = await resolve_order_debt_fields(method, sale_price, base_cost_price)
+    cost_price, profit, settled_val, own_stock_val = await resolve_order_debt_fields(method, sale_price, base_cost_price, paid_to)
     today_str = datetime.datetime.now().strftime("%Y%m%d")
     ref_id = f"#ORD-{today_str}-{random.randint(1000, 9999)}"
     start_time = datetime.datetime.now().isoformat()
 
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute('''
-            INSERT INTO orders (ref_id, customer, roblox_user, robux_amount, sale_price, cost_price, start_time, status, method, paid_to, settled)
-            VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?)
-        ''', (ref_id, customer, roblox_user, robux_amount, sale_price, cost_price, start_time, method, paid_to, settled_val))
+            INSERT INTO orders (ref_id, customer, roblox_user, robux_amount, sale_price, cost_price, start_time, status, method, paid_to, settled, own_stock)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?, ?)
+        ''', (ref_id, customer, roblox_user, robux_amount, sale_price, cost_price, start_time, method, paid_to, settled_val, own_stock_val))
         await db.commit()
 
     await dispatch_order_to_friend(
@@ -1907,7 +1910,7 @@ async def _create_pending_order(update: Update, context: ContextTypes.DEFAULT_TY
 
     own_stock_on = await is_feature_enabled('toggle_own_stock', default='0')
     own_note = "\n📦 <i>Own Stock Mode (Fulfilled by Acey — not sent to Partner)</i>" if own_stock_on else ""
-    card_text = await build_friend_dispatch_text(ref_id, roblox_user, robux_amount, sale_price, cost_price, profit, paid_to)
+    card_text = await build_friend_dispatch_text(ref_id, roblox_user, robux_amount, sale_price, cost_price, profit, paid_to, own_stock=own_stock_on)
     btn = InlineKeyboardMarkup([[InlineKeyboardButton(f"✅ Done ({robux_amount:,} R$)", callback_data=f"fulfill_{ref_id}")]])
     await update.message.reply_text(f"{card_text}{own_note}", parse_mode="HTML", reply_markup=btn)
 
@@ -1926,21 +1929,21 @@ async def _create_silent_sale(update: Update, context: ContextTypes.DEFAULT_TYPE
         return
 
     customer, roblox_user, robux_amount, sale_price, base_cost_price, paid_to = parsed
-    cost_price, profit, settled_val = await resolve_order_debt_fields(method, sale_price, base_cost_price)
+    cost_price, profit, settled_val, own_stock_val = await resolve_order_debt_fields(method, sale_price, base_cost_price, paid_to)
     today_str = datetime.datetime.now().strftime("%Y%m%d")
     ref_id = f"#SAL-{today_str}-{random.randint(1000, 9999)}"
     now_iso = datetime.datetime.now().isoformat()
 
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute('''
-            INSERT INTO orders (ref_id, customer, roblox_user, robux_amount, sale_price, cost_price, profit, start_time, end_time, duration_seconds, status, method, paid_to, settled)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'COMPLETED', ?, ?, ?)
-        ''', (ref_id, customer, roblox_user, robux_amount, sale_price, cost_price, profit, now_iso, now_iso, method, paid_to, settled_val))
+            INSERT INTO orders (ref_id, customer, roblox_user, robux_amount, sale_price, cost_price, profit, start_time, end_time, duration_seconds, status, method, paid_to, settled, own_stock)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'COMPLETED', ?, ?, ?, ?)
+        ''', (ref_id, customer, roblox_user, robux_amount, sale_price, cost_price, profit, now_iso, now_iso, method, paid_to, settled_val, own_stock_val))
         await db.commit()
 
     own_stock_on = await is_feature_enabled('toggle_own_stock', default='0')
     own_note = "\n📦 <i>Own Stock Mode</i>" if own_stock_on else ""
-    card_text = await build_friend_dispatch_text(ref_id, roblox_user, robux_amount, sale_price, cost_price, profit, paid_to)
+    card_text = await build_friend_dispatch_text(ref_id, roblox_user, robux_amount, sale_price, cost_price, profit, paid_to, own_stock=own_stock_on)
     await update.message.reply_text(f"✅ <b>Silent Sale Logged</b>\n\n{card_text}{own_note}", parse_mode="HTML")
 
 async def cmd_order(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -2000,7 +2003,7 @@ async def cmd_batchsale(update: Update, context: ContextTypes.DEFAULT_TYPE):
             continue
 
         customer, roblox_user, robux_amount, sale_price, base_cost_price, paid_to = parsed
-        cost_price, profit, settled_val = await resolve_order_debt_fields(method, sale_price, base_cost_price)
+        cost_price, profit, settled_val, own_stock_val = await resolve_order_debt_fields(method, sale_price, base_cost_price, paid_to)
 
         if custom_date_str:
             date_compact = custom_date_str.replace("-", "")
@@ -2011,7 +2014,7 @@ async def cmd_batchsale(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         ref_id = f"#SAL-{date_compact}-{random.randint(1000, 9999)}"
         records_to_insert.append(
-            (ref_id, customer, roblox_user, robux_amount, sale_price, cost_price, profit, ts_iso, ts_iso, 0, "COMPLETED", method, paid_to, settled_val, None)
+            (ref_id, customer, roblox_user, robux_amount, sale_price, cost_price, profit, ts_iso, ts_iso, 0, "COMPLETED", method, paid_to, settled_val, None, own_stock_val)
         )
 
         total_robux += robux_amount
@@ -2022,13 +2025,13 @@ async def cmd_batchsale(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if records_to_insert:
         async with aiosqlite.connect(DB_PATH) as db:
             await db.executemany('''
-                INSERT INTO orders (ref_id, customer, roblox_user, robux_amount, sale_price, cost_price, profit, start_time, end_time, duration_seconds, status, method, paid_to, settled, receipt_file_id)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO orders (ref_id, customer, roblox_user, robux_amount, sale_price, cost_price, profit, start_time, end_time, duration_seconds, status, method, paid_to, settled, receipt_file_id, own_stock)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ''', records_to_insert)
             await db.commit()
 
     own_stock_on = await is_feature_enabled('toggle_own_stock', default='0')
-    own_note = "\n📦 <i>Own Stock Mode (Cost = 0)</i>" if own_stock_on else ""
+    own_note = "\n📦 <i>Own Stock Mode</i>" if own_stock_on else ""
     summary = (
         f"✅ <b>Batch Logged ({len(records_to_insert)} sales | {method})</b>\n"
         f"• Robux: {total_robux:,} R$\n"
@@ -2341,13 +2344,23 @@ async def render_partner_ledger(target, is_edit: bool = False, banner: str = "")
 
     async with aiosqlite.connect(DB_PATH) as db:
         cur_f = await db.execute('''
-            SELECT COUNT(*), COALESCE(SUM(robux_amount), 0), COALESCE(SUM(sale_price), 0), COALESCE(SUM(cost_price), 0), COALESCE(SUM(sale_price - cost_price), 0)
+            SELECT COUNT(*), COALESCE(SUM(robux_amount), 0), COALESCE(SUM(sale_price), 0), COALESCE(SUM(cost_price), 0),
+                   COALESCE(SUM(
+                       CASE WHEN COALESCE(own_stock, 0) = 1 THEN sale_price
+                            ELSE (sale_price - cost_price)
+                       END
+                   ), 0)
             FROM orders WHERE status IN ('PENDING', 'COMPLETED') AND COALESCE(settled, 1) = 0 AND COALESCE(paid_to, 'ME') = 'FRIEND'
         ''')
         f_cnt, f_rbx, f_sale, f_cost, f_profit = await cur_f.fetchone()
 
         cur_m = await db.execute('''
-            SELECT COUNT(*), COALESCE(SUM(robux_amount), 0), COALESCE(SUM(sale_price), 0), COALESCE(SUM(cost_price), 0)
+            SELECT COUNT(*), COALESCE(SUM(robux_amount), 0), COALESCE(SUM(sale_price), 0),
+                   COALESCE(SUM(
+                       CASE WHEN COALESCE(own_stock, 0) = 1 THEN 0
+                            ELSE cost_price
+                       END
+                   ), 0)
             FROM orders WHERE status IN ('PENDING', 'COMPLETED') AND COALESCE(settled, 1) = 0 AND COALESCE(paid_to, 'ME') = 'ME'
         ''')
         m_cnt, m_rbx, m_sale, m_cost = await cur_m.fetchone()
