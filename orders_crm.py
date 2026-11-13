@@ -12,6 +12,7 @@ from telegram.ext import ContextTypes
 from receipt_gen import (
     fetch_roblox_profile,
     generate_order_receipt_image,
+    generate_stats_card_image,
     generate_user_card_image,
 )
 from kpay_ocr import (
@@ -1155,59 +1156,20 @@ async def handle_business_message(update: Update, context: ContextTypes.DEFAULT_
 
     if cmd == ".today":
         await _del_trigger()
-        today_str = datetime.datetime.now().strftime("%Y-%m-%d")
-        async with aiosqlite.connect(DB_PATH) as db:
-            cursor = await db.execute('''
-                SELECT COUNT(*), COALESCE(SUM(robux_amount), 0), COALESCE(SUM(sale_price), 0), COALESCE(SUM(profit), 0)
-                FROM orders WHERE status = 'COMPLETED' AND start_time LIKE ?
-            ''', (f"{today_str}%",))
-            stats = await cursor.fetchone()
-            cursor_m = await db.execute('''
-                SELECT COALESCE(method, 'GROUP'), COUNT(*), COALESCE(SUM(robux_amount), 0), COALESCE(SUM(profit), 0)
-                FROM orders WHERE status = 'COMPLETED' AND start_time LIKE ?
-                GROUP BY COALESCE(method, 'GROUP')
-            ''', (f"{today_str}%",))
-            method_rows = await cursor_m.fetchall()
-
-        method_map = {r[0]: (r[1], r[2], r[3]) for r in method_rows}
-        gp_cnt, gp_rbx, gp_prf = method_map.get("GROUP", (0, 0, 0))
-        pl_cnt, pl_rbx, pl_prf = method_map.get("PLUS", (0, 0, 0))
-        await _send_in_dm(
-            f"📅 <b>Daily Report ({today_str})</b>\n\n"
-            f"• Orders: {stats[0]:,} | Robux: {stats[1]:,} R$\n"
-            f"• Revenue: {stats[2]:,} MMK\n"
-            f"• Net Profit: <code>+{stats[3]:,} MMK</code> 💰\n\n"
-            f"⚡ <b>Plus:</b> {pl_cnt} ({pl_rbx:,} R$ | +{pl_prf:,} Ks)\n"
-            f"👥 <b>Group:</b> {gp_cnt} ({gp_rbx:,} R$ | +{gp_prf:,} Ks)"
+        stats_data = await fetch_period_stats_data("TODAY")
+        card_buf = await generate_stats_card_image(stats_data)
+        markup = build_stats_keyboard("TODAY")
+        await context.bot.send_photo(
+            chat_id=customer_chat.id,
+            photo=card_buf,
+            reply_markup=markup,
+            business_connection_id=b_conn_id,
         )
         return
 
     if cmd == ".stats":
         await _del_trigger()
-        async with aiosqlite.connect(DB_PATH) as db:
-            cursor = await db.execute('''
-                SELECT COUNT(*), COALESCE(SUM(robux_amount), 0), COALESCE(SUM(sale_price), 0), COALESCE(SUM(profit), 0)
-                FROM orders WHERE status = 'COMPLETED'
-            ''')
-            stats = await cursor.fetchone()
-            cursor_m = await db.execute('''
-                SELECT COALESCE(method, 'GROUP'), COUNT(*), COALESCE(SUM(robux_amount), 0), COALESCE(SUM(profit), 0)
-                FROM orders WHERE status = 'COMPLETED'
-                GROUP BY COALESCE(method, 'GROUP')
-            ''')
-            method_rows = await cursor_m.fetchall()
-
-        method_map = {r[0]: (r[1], r[2], r[3]) for r in method_rows}
-        gp_cnt, gp_rbx, gp_prf = method_map.get("GROUP", (0, 0, 0))
-        pl_cnt, pl_rbx, pl_prf = method_map.get("PLUS", (0, 0, 0))
-        await _send_in_dm(
-            "📊 <b>Lifetime Performance</b>\n\n"
-            f"• Completed: {stats[0]:,} | Robux: {stats[1]:,} R$\n"
-            f"• Revenue: {stats[2]:,} MMK\n"
-            f"• Net Profit: <code>{stats[3]:,} MMK</code> 💰\n\n"
-            f"⚡ <b>Plus:</b> {pl_cnt:,} ({pl_rbx:,} R$ | +{pl_prf:,} Ks)\n"
-            f"👥 <b>Group:</b> {gp_cnt:,} ({gp_rbx:,} R$ | +{gp_prf:,} Ks)"
-        )
+        await _send_in_dm(build_command_directory_text())
         return
 
     if cmd == ".check" and args:
@@ -2496,72 +2458,148 @@ async def cmd_settle(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await db.commit()
     await update.message.reply_text(f"✅ Settled {count} orders & reset debt to 0 MMK.", parse_mode="HTML")
 
-async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_admin(update.effective_user.id, update.effective_chat.id):
-        return
+def build_stats_keyboard(active_period: str = "TODAY") -> InlineKeyboardMarkup:
+    """Inline period switcher buttons attached below the visual stats card."""
+    def _lbl(key: str, text: str) -> str:
+        return f"• {text} •" if active_period == key else text
+
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton(_lbl("TODAY", "Today"), callback_data="stats_view:TODAY"),
+            InlineKeyboardButton(_lbl("YESTERDAY", "Yesterday"), callback_data="stats_view:YESTERDAY"),
+        ],
+        [
+            InlineKeyboardButton(_lbl("WEEK", "Past 7 Days"), callback_data="stats_view:WEEK"),
+            InlineKeyboardButton(_lbl("ALL", "All-Time"), callback_data="stats_view:ALL"),
+        ],
+    ])
+
+
+async def fetch_period_stats_data(period: str = "TODAY") -> dict:
+    """Aggregates completed/pending order metrics from SQLite for TODAY, YESTERDAY, WEEK, or ALL."""
+    now_dt = datetime.datetime.now()
+    p_key = period.upper().strip()
+
+    if p_key == "YESTERDAY":
+        target_dt = now_dt - datetime.timedelta(days=1)
+        day_prefix = target_dt.strftime("%Y-%m-%d")
+        period_title = "YESTERDAY'S SUMMARY"
+        date_label = target_dt.strftime("%b %d, %Y")
+        where_date = "start_time LIKE ?"
+        params = (f"{day_prefix}%",)
+    elif p_key == "WEEK":
+        start_dt = now_dt - datetime.timedelta(days=6)
+        start_prefix = start_dt.strftime("%Y-%m-%d")
+        period_title = "PAST 7 DAYS SUMMARY"
+        date_label = f"{start_dt.strftime('%b %d')} - {now_dt.strftime('%b %d, %Y')}"
+        where_date = "substr(start_time, 1, 10) >= ?"
+        params = (start_prefix,)
+    elif p_key == "ALL":
+        period_title = "ALL-TIME SUMMARY"
+        date_label = f"THROUGH {now_dt.strftime('%b %d, %Y')}"
+        where_date = "1=1"
+        params = ()
+    else:
+        day_prefix = now_dt.strftime("%Y-%m-%d")
+        period_title = "DAILY SUMMARY"
+        date_label = now_dt.strftime("%b %d, %Y")
+        where_date = "start_time LIKE ?"
+        params = (f"{day_prefix}%",)
+
     async with aiosqlite.connect(DB_PATH) as db:
-        cursor = await db.execute('''
-            SELECT COUNT(*), COALESCE(SUM(robux_amount), 0), COALESCE(SUM(sale_price), 0), COALESCE(SUM(profit), 0), COALESCE(AVG(NULLIF(duration_seconds, 0)), 0)
-            FROM orders WHERE status = 'COMPLETED'
-        ''')
-        stats = await cursor.fetchone()
+        cur_comp = await db.execute(
+            f"""
+            SELECT
+                COUNT(*),
+                COALESCE(SUM(robux_amount), 0),
+                COALESCE(SUM(sale_price), 0),
+                COALESCE(SUM(COALESCE(profit, sale_price - cost_price)), 0)
+            FROM orders
+            WHERE status = 'COMPLETED' AND {where_date}
+            """,
+            params,
+        )
+        comp_cnt, rbx_sold, gross_rev, net_profit = await cur_comp.fetchone()
 
-        cursor_m = await db.execute('''
-            SELECT COALESCE(method, 'GROUP'), COUNT(*), COALESCE(SUM(robux_amount), 0), COALESCE(SUM(profit), 0)
-            FROM orders WHERE status = 'COMPLETED'
+        cur_pend = await db.execute(
+            f"SELECT COUNT(*) FROM orders WHERE status = 'PENDING' AND {where_date}",
+            params,
+        )
+        pend_cnt = (await cur_pend.fetchone())[0]
+
+        cur_split = await db.execute(
+            f"""
+            SELECT COALESCE(method, 'GROUP'), COALESCE(SUM(robux_amount), 0)
+            FROM orders
+            WHERE status = 'COMPLETED' AND {where_date}
             GROUP BY COALESCE(method, 'GROUP')
-        ''')
-        method_rows = await cursor_m.fetchall()
+            """,
+            params,
+        )
+        split_rows = await cur_split.fetchall()
 
-    method_map = {r[0]: (r[1], r[2], r[3]) for r in method_rows}
-    gp_cnt, gp_rbx, gp_prf = method_map.get("GROUP", (0, 0, 0))
-    pl_cnt, pl_rbx, pl_prf = method_map.get("PLUS", (0, 0, 0))
+    split_map = {r[0]: r[1] for r in split_rows}
+    return {
+        "period_key": p_key,
+        "period_title": period_title,
+        "date_label": date_label,
+        "completed_count": comp_cnt or 0,
+        "pending_count": pend_cnt or 0,
+        "robux_sold": rbx_sold or 0,
+        "gross_revenue": gross_rev or 0,
+        "net_profit": net_profit or 0,
+        "group_robux": split_map.get("GROUP", 0) or 0,
+        "plus_robux": split_map.get("PLUS", 0) or 0,
+        "refreshed_at": now_dt.strftime("%I:%M %p").lstrip("0"),
+    }
 
-    avg_speed = format_duration(int(stats[4])) if stats[4] else "N/A"
-    msg = (
-        "📊 <b>Lifetime Performance Metrics</b>\n\n"
-        f"• Completed: {stats[0]:,}\n"
-        f"• Robux Sold: {stats[1]:,} R$\n"
-        f"• Revenue: {stats[2]:,} MMK\n"
-        f"• Net Profit: <code>{stats[3]:,} MMK</code> 💰\n"
-        f"• Avg Speed: {avg_speed}\n\n"
-        f"⚡ <b>Plus:</b> {pl_cnt:,} orders | {pl_rbx:,} R$ | <code>+{pl_prf:,} Ks</code>\n"
-        f"👥 <b>Group:</b> {gp_cnt:,} orders | {gp_rbx:,} R$ | <code>+{gp_prf:,} Ks</code>"
+def build_command_directory_text() -> str:
+    """Clean categorized reference of all active AShop bot commands."""
+    return (
+        "📖 <b>AShop Bot Command Directory</b>\n\n"
+        "<b>1. Reports &amp; Lookup:</b>\n"
+        "• <code>/today</code> (or <code>.today</code>) — Visual performance dashboard (Today / Yesterday / 7D / All-Time)\n"
+        "• <code>/user &lt;username&gt;</code> (or <code>.user</code>) — Roblox player profile &amp; full-body card\n"
+        "• <code>/orders</code> | <code>/pending</code> | <code>/preorders</code> — Browse &amp; filter order tables\n"
+        "• <code>/check #REF</code> — Inspect full order &amp; KPay receipt details\n\n"
+        "<b>2. Logging Orders (Business DM <code>.cmd</code> or Bot Chat <code>/cmd</code>):</b>\n"
+        "• <code>.p200</code> / <code>.g500</code> / <code>/calc 500</code> — Instant price calculator\n"
+        "• <code>.p 100 user [paid] [cost] [me|fr]</code> — Pending Plus order\n"
+        "• <code>.g 100 user [paid] [cost] [me|fr]</code> — Pending Group order\n"
+        "• <code>.p u1:200 u2:300</code> — Multi-account order\n"
+        "• <code>.ps 100 user</code> / <code>.gs 100 user</code> — Silent completed sale\n"
+        "• <code>/batchsale</code> — Multi-line bulk sale logger\n"
+        "• <code>/preorder @tg 500 user</code> — Log Group pre-order\n\n"
+        "<b>3. Order Status &amp; Receipts:</b>\n"
+        "• <code>.done [#REF]</code> / <code>/doneall</code> — Complete order &amp; send green banner\n"
+        "• <code>.hold [#REF] [note]</code> — Put order on-hold &amp; send warning banner\n"
+        "• <code>.receipt [#REF]</code> — Send/preview receipt card (e.g. <code>.receipt p 500 user done</code>)\n"
+        "• <code>.undo [#REF]</code> | <code>.delete #REF</code> — Revert or delete order\n\n"
+        "<b>4. Partner Debt &amp; Stock Modes:</b>\n"
+        "• <code>/partner</code> (or <code>/debt</code>) — Partner debt ledger &amp; settle controls\n"
+        "• <code>/ownstock</code> (or <code>.ownstock</code>) — Toggle Own Stock mode (full KPay debt, no order dispatch)\n"
+        "• <code>.kpay</code> — Switch active KPay collector (Friend / Me)\n"
+        "• <code>/setdebt 63.4k</code> | <code>/settle</code> — Adjust debt base or settle balance to 0\n\n"
+        "<b>5. Rates, Settings &amp; Tools:</b>\n"
+        "• <code>/settings</code> — Admin Control Center (toggles, rates, templates)\n"
+        "• <code>/setrate 57 55 53</code> | <code>/setplus 53 46</code> | <code>/setgp 44 35</code>\n"
+        "• <code>.scan</code> — OCR scan KPay receipt &amp; check duplicate Txn ID\n"
+        "• <code>.menu</code> | <code>.guide</code> — Send self-service menu or Plus guide in DM\n"
+        "• <code>/post</code> | <code>/buttons</code> | <code>/emoji</code> | <code>/export</code> | <code>/backup</code>"
     )
-    await update.message.reply_text(msg, parse_mode="HTML")
+
+async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_friend_or_admin(update.effective_user.id, update.effective_chat.id):
+        return
+    await update.message.reply_text(build_command_directory_text(), parse_mode="HTML")
 
 async def cmd_today(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user.id, update.effective_chat.id):
         return
-    today_str = datetime.datetime.now().strftime("%Y-%m-%d")
-    async with aiosqlite.connect(DB_PATH) as db:
-        cursor = await db.execute('''
-            SELECT COUNT(*), COALESCE(SUM(robux_amount), 0), COALESCE(SUM(sale_price), 0), COALESCE(SUM(profit), 0)
-            FROM orders WHERE status = 'COMPLETED' AND start_time LIKE ?
-        ''', (f"{today_str}%",))
-        stats = await cursor.fetchone()
-
-        cursor_m = await db.execute('''
-            SELECT COALESCE(method, 'GROUP'), COUNT(*), COALESCE(SUM(robux_amount), 0), COALESCE(SUM(profit), 0)
-            FROM orders WHERE status = 'COMPLETED' AND start_time LIKE ?
-            GROUP BY COALESCE(method, 'GROUP')
-        ''', (f"{today_str}%",))
-        method_rows = await cursor_m.fetchall()
-
-    method_map = {r[0]: (r[1], r[2], r[3]) for r in method_rows}
-    gp_cnt, gp_rbx, gp_prf = method_map.get("GROUP", (0, 0, 0))
-    pl_cnt, pl_rbx, pl_prf = method_map.get("PLUS", (0, 0, 0))
-
-    msg = (
-        f"📅 <b>Daily Report ({today_str})</b>\n\n"
-        f"• Orders: {stats[0]:,}\n"
-        f"• Robux Sold: {stats[1]:,} R$\n"
-        f"• Revenue: {stats[2]:,} MMK\n"
-        f"• Net Profit: <code>+{stats[3]:,} MMK</code> 💰\n\n"
-        f"⚡ <b>Plus:</b> {pl_cnt} ({pl_rbx:,} R$ | +{pl_prf:,} Ks)\n"
-        f"👥 <b>Group:</b> {gp_cnt} ({gp_rbx:,} R$ | +{gp_prf:,} Ks)"
-    )
-    await update.message.reply_text(msg, parse_mode="HTML")
+    stats_data = await fetch_period_stats_data("TODAY")
+    card_buf = await generate_stats_card_image(stats_data)
+    markup = build_stats_keyboard("TODAY")
+    await update.message.reply_photo(photo=card_buf, reply_markup=markup)
 
 async def cmd_export(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user.id, update.effective_chat.id):

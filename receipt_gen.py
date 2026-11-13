@@ -1107,3 +1107,271 @@ async def generate_user_card_image(profile: dict) -> io.BytesIO:
     out_io = io.BytesIO(png_bytes)
     out_io.seek(0)
     return out_io
+
+async def generate_stats_card_image(stats: dict) -> io.BytesIO:
+    """Renders a full-bleed icy frost 2D business summary card at 2x resolution."""
+    period_title = html.escape(str(stats.get("period_title", "DAILY SUMMARY")).upper())
+    date_label = html.escape(str(stats.get("date_label", "")).upper())
+    completed_cnt = int(stats.get("completed_count", 0))
+    pending_cnt = int(stats.get("pending_count", 0))
+    total_orders = completed_cnt + pending_cnt
+
+    robux_sold = int(stats.get("robux_sold", 0))
+    gross_revenue = int(stats.get("gross_revenue", 0))
+    net_profit = int(stats.get("net_profit", 0))
+    group_rbx = int(stats.get("group_robux", 0))
+    plus_rbx = int(stats.get("plus_robux", 0))
+    refreshed_at = html.escape(str(stats.get("refreshed_at", "")))
+
+    eff_rate = (gross_revenue / robux_sold) if robux_sold > 0 else 0.0
+    avg_order_val = round(gross_revenue / completed_cnt) if completed_cnt > 0 else 0
+    profit_str = f"+{net_profit:,} MMK" if net_profit > 0 else f"{net_profit:,} MMK"
+
+    robux_hex_svg = (
+        '<svg viewBox="0 0 120 120" style="width: 32px; height: 32px; flex-shrink: 0;" xmlns="http://www.w3.org/2000/svg">'
+        '<polygon points="60,8 105,34 105,86 60,112 15,86 15,34" '
+        'fill="none" stroke="#0F172A" stroke-width="11" stroke-linejoin="round"/>'
+        '<path fill-rule="evenodd" clip-rule="evenodd" fill="#0F172A" '
+        'd="M60 22 L93 41 L93 79 L60 98 L27 79 L27 41 Z M48 48 H72 V72 H48 Z"/>'
+        '</svg>'
+    )
+
+    logo_uri = _get_logo_data_uri()
+    if logo_uri:
+        logo_html = f'<img class="stats-logo" src="{logo_uri}" alt="ASHOP"/>'
+        wm_nodes = (
+            f'<image href="{logo_uri}" x="8" y="68" width="160" height="56" opacity="0.045" transform="rotate(-18 88 96)"/>'
+            f'<image href="{logo_uri}" x="260" y="10" width="185" height="65" opacity="0.06" transform="rotate(-18 352 42)"/>'
+            f'<image href="{logo_uri}" x="555" y="405" width="185" height="65" opacity="0.055" transform="rotate(-18 647 437)"/>'
+            f'<image href="{logo_uri}" x="555" y="468" width="185" height="65" opacity="0.055" transform="rotate(-18 647 500)"/>'
+        )
+    else:
+        logo_html = '<span style="font-size:30px;font-weight:900;color:#0F172A;">ASHOP</span>'
+        wm_nodes = ""
+
+    wave_paths = []
+    for i in range(9):
+        dy = i * 6.0
+        wave_paths.append(
+            f'<path d="M 380 {26+dy} C 470 {62+dy}, 555 {-8+dy}, 660 {48+dy} S 735 {72+dy}, 770 {42+dy}" '
+            'stroke="rgba(255, 255, 255, 0.48)" stroke-width="1.2" fill="none"/>'
+        )
+        wave_paths.append(
+            f'<path d="M -20 {390+dy} C 65 {355+dy}, 150 {420+dy}, 240 {375+dy}" '
+            'stroke="rgba(255, 255, 255, 0.4)" stroke-width="1.2" fill="none"/>'
+        )
+
+    html_content = f"""<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8"/>
+<style>
+@import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;600;700;800&family=Outfit:wght@500;600;700;800;900&display=swap');
+* {{ box-sizing: border-box; margin: 0; padding: 0; }}
+body {{
+    margin: 0;
+    padding: 0;
+    background: transparent;
+    font-family: 'Outfit', system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+    -webkit-font-smoothing: antialiased;
+}}
+.stats-card {{
+    width: 750px;
+    height: 550px;
+    background: linear-gradient(135deg, #E8F4FD 0%, #D9EEFC 48%, #CBE6FA 100%);
+    padding: 26px 32px 20px 32px;
+    position: relative;
+    overflow: hidden;
+}}
+.bg-art {{
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+    z-index: 1;
+}}
+.stats-layer {{
+    position: relative;
+    z-index: 2;
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+}}
+.stats-header {{
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+}}
+.brand-col {{
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}}
+.stats-logo {{
+    height: 44px;
+    width: fit-content;
+    object-fit: contain;
+}}
+.period-sub {{
+    font-size: 15px;
+    font-weight: 600;
+    letter-spacing: 0.03em;
+    color: #1E293B;
+}}
+.counts-pill {{
+    font-size: 14.5px;
+    font-weight: 600;
+    letter-spacing: 0.03em;
+    color: #0F172A;
+    padding-top: 14px;
+}}
+.kpi-grid {{
+    position: relative;
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    grid-template-rows: 1fr 1fr;
+    flex: 1;
+    margin: 14px 0 10px 0;
+}}
+.kpi-grid::before {{
+    content: "";
+    position: absolute;
+    top: 10px;
+    bottom: 10px;
+    left: 50%;
+    border-left: 2px dashed rgba(100, 116, 139, 0.55);
+}}
+.kpi-grid::after {{
+    content: "";
+    position: absolute;
+    left: 8px;
+    right: 8px;
+    top: 50%;
+    border-top: 2px dashed rgba(100, 116, 139, 0.55);
+}}
+.kpi-cell {{
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    padding: 12px;
+    text-align: center;
+}}
+.kpi-title {{
+    font-size: 14.5px;
+    font-weight: 500;
+    letter-spacing: 0.06em;
+    color: #334155;
+    text-transform: uppercase;
+}}
+.kpi-main {{
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    font-size: 36px;
+    font-weight: 800;
+    color: #0F172A;
+    line-height: 1.05;
+    letter-spacing: -0.015em;
+}}
+.kpi-sub {{
+    font-size: 13.5px;
+    font-weight: 500;
+    letter-spacing: 0.04em;
+    color: #1E293B;
+    text-transform: uppercase;
+}}
+.stats-footer {{
+    border-top: 2px dashed rgba(100, 116, 139, 0.5);
+    padding-top: 12px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 12px;
+    font-weight: 500;
+    color: #1E293B;
+    letter-spacing: 0.02em;
+}}
+.stats-footer strong {{
+    font-weight: 800;
+    color: #0F172A;
+}}
+</style>
+</head>
+<body>
+<div class="stats-card">
+    <svg class="bg-art" viewBox="0 0 750 550" xmlns="http://www.w3.org/2000/svg">
+        {''.join(wave_paths)}
+        {wm_nodes}
+        <path d="M510 52 Q510 66 524 66 Q510 66 510 80 Q510 66 496 66 Q510 66 510 52 Z" fill="#FFFFFF" opacity="0.9"/>
+        <path d="M220 112 Q220 120 228 120 Q220 120 220 128 Q220 120 212 120 Q220 120 220 112 Z" fill="#FFFFFF" opacity="0.8"/>
+        <path d="M715 165 Q715 176 726 176 Q715 176 715 187 Q715 176 704 176 Q715 176 715 165 Z" fill="#FFFFFF" opacity="0.85"/>
+        <path d="M68 452 Q68 464 80 464 Q68 464 68 476 Q68 464 56 464 Q68 464 68 452 Z" fill="#FFFFFF" opacity="0.85"/>
+        <path d="M40 405 Q40 411 46 411 Q40 411 40 417 Q40 411 34 411 Q40 411 40 405 Z" fill="#FFFFFF" opacity="0.7"/>
+        <circle cx="435" cy="145" r="2" fill="#FFFFFF" opacity="0.8"/>
+        <circle cx="176" cy="442" r="2" fill="#FFFFFF" opacity="0.8"/>
+    </svg>
+    <div class="stats-layer">
+        <div class="stats-header">
+            <div class="brand-col">
+                {logo_html}
+                <div class="period-sub">{period_title} &bull; {date_label}</div>
+            </div>
+            <div class="counts-pill">{completed_cnt} COMPLETED &bull; {pending_cnt} PENDING</div>
+        </div>
+        <div class="kpi-grid">
+            <div class="kpi-cell">
+                <div class="kpi-title">ROBUX SOLD</div>
+                <div class="kpi-main">
+                    <span>{robux_sold:,} R$</span>
+                    {robux_hex_svg}
+                </div>
+                <div class="kpi-sub">QUANTITY SOLD</div>
+            </div>
+            <div class="kpi-cell">
+                <div class="kpi-title">GROSS REVENUE</div>
+                <div class="kpi-main">{gross_revenue:,} MMK</div>
+                <div class="kpi-sub">CUSTOMER PAYMENTS (KPay)</div>
+            </div>
+            <div class="kpi-cell">
+                <div class="kpi-title">EST. NET PROFIT</div>
+                <div class="kpi-main">{profit_str}</div>
+                <div class="kpi-sub">REVENUE MINUS COST (OWN STOCK INCL.)</div>
+            </div>
+            <div class="kpi-cell">
+                <div class="kpi-title">EFF. ROBUX RATE</div>
+                <div class="kpi-main">{eff_rate:,.1f} MMK / R$</div>
+                <div class="kpi-sub">AVERAGE RATE PER UNIT</div>
+            </div>
+        </div>
+        <div class="stats-footer">
+            <span>TOTAL ORDERS: <strong>{total_orders:,}</strong> &bull; AVG ORDER VALUE: <strong>{avg_order_val:,} MMK</strong></span>
+            <span>GROUP/PLUS SPLIT: <strong>{group_rbx:,} R$ / {plus_rbx:,} R$</strong></span>
+            <span>REFRESHED: <strong>{refreshed_at}</strong></span>
+        </div>
+    </div>
+</div>
+</body>
+</html>"""
+
+    browser = await get_browser()
+    context = await browser.new_context(
+        viewport={"width": 780, "height": 600},
+        device_scale_factor=2,
+    )
+    page = await context.new_page()
+    try:
+        await page.set_content(html_content, wait_until="domcontentloaded")
+        card_el = await page.query_selector(".stats-card")
+        png_bytes = await card_el.screenshot(type="png") if card_el else await page.screenshot(type="png")
+    finally:
+        await page.close()
+        await context.close()
+
+    out_io = io.BytesIO(png_bytes)
+    out_io.seek(0)
+    return out_io

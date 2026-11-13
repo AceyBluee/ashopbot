@@ -8,6 +8,7 @@ from telegram import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     InlineQueryResultArticle,
+    InputMediaPhoto,
     InputTextMessageContent,
     KeyboardButton,
     ReplyKeyboardMarkup,
@@ -60,8 +61,10 @@ from config_db import (
 )
 from kpay_ocr import ensure_kpay_column
 from orders_crm import (
+    build_command_directory_text,
     build_dm_self_service_menu,
     build_friend_dispatch_text,
+    build_stats_keyboard,
     cmd_backup,
     cmd_batchsale,
     cmd_check,
@@ -99,6 +102,7 @@ from orders_crm import (
     complete_order_by_ref,
     dispatch_order_to_friend,
     extract_forward_metadata,
+    fetch_period_stats_data,
     handle_business_message,
     handle_forwarded_customer_message,
     parse_quick_forward_code,
@@ -108,7 +112,7 @@ from orders_crm import (
     render_pending_orders_view,
     toggle_own_stock_status,
 )
-from receipt_gen import cleanup_receipt_engine
+from receipt_gen import cleanup_receipt_engine, generate_stats_card_image
 
 # ==========================================
 # SECURE START & ACCESS CONTROL
@@ -145,7 +149,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "• <code>/pending</code> — View active pending orders\n"
             "• <code>/orders</code> — Interactive orders table\n"
             "• <code>/settings</code> — Admin Control Center\n"
-            "• <code>/stats</code> | <code>/today</code> — Performance reports"
+            "• <code>/today</code> — Interactive visual dashboard | <code>/stats</code> — Command directory"
         )
         await update.message.reply_text(msg, parse_mode="HTML")
         return
@@ -761,6 +765,32 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             await query.edit_message_text(m_text, parse_mode="HTML", reply_markup=m_markup)
         except Exception:
             pass
+        return
+
+    if data.startswith("stats_view:"):
+        if not user_is_admin:
+            try:
+                await query.answer("Admin access required.", show_alert=True)
+            except Exception:
+                pass
+            return
+
+        period_key = data.split(":", 1)[1].upper().strip()
+        try:
+            await query.answer(f"Loading {period_key.title()}...")
+        except Exception:
+            pass
+
+        stats_data = await fetch_period_stats_data(period_key)
+        card_buf = await generate_stats_card_image(stats_data)
+        markup = build_stats_keyboard(period_key)
+        try:
+            await query.edit_message_media(
+                media=InputMediaPhoto(media=card_buf),
+                reply_markup=markup,
+            )
+        except Exception as e:
+            print(f"[STATS VIEW EDIT ERR] {e}")
         return
 
     # In-place single item done in .pending view
