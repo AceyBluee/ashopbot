@@ -74,6 +74,7 @@ from orders_crm import (
     cmd_hold,
     cmd_order,
     cmd_orders,
+    cmd_ownstock,
     cmd_partner,
     cmd_pending,
     cmd_preorder,
@@ -104,6 +105,7 @@ from orders_crm import (
     render_orders_table,
     render_partner_ledger,
     render_pending_orders_view,
+    toggle_own_stock_status,
 )
 from receipt_gen import cleanup_receipt_engine
 
@@ -920,6 +922,13 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         await render_partner_ledger(query, is_edit=True)
         return
 
+    elif data == "partner_toggle_own_stock":
+        if not user_is_admin:
+            return
+        status_text = await toggle_own_stock_status()
+        await render_partner_ledger(query, is_edit=True, banner=status_text.split(chr(10))[0].replace("<b>", "").replace("</b>", ""))
+        return
+
     elif data == "switch_collector_default":
         if not user_is_admin:
             return
@@ -959,7 +968,7 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         if not user_is_admin:
             return
         tgl_key = data.replace("tgl_", "").strip()
-        default_val = '0' if tgl_key == 'toggle_auto_dispatch_gp_friend' else '1'
+        default_val = '0' if tgl_key in ('toggle_auto_dispatch_gp_friend', 'toggle_own_stock') else '1'
         curr_val = await get_config(tgl_key, default_val)
         new_val = '0' if curr_val == '1' else '1'
         await set_config(tgl_key, new_val)
@@ -1157,6 +1166,7 @@ def main():
     app.add_handler(CommandHandler(["orders", "table"], cmd_orders))
     app.add_handler(CommandHandler(["partner", "debt"], cmd_partner))
     app.add_handler(CommandHandler("setdebt", cmd_setdebt))
+    app.add_handler(CommandHandler("ownstock", cmd_ownstock))
     app.add_handler(CommandHandler("settle", cmd_settle))
 
     app.add_handler(CommandHandler("buttons", cmd_buttons))

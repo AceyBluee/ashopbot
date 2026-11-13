@@ -183,6 +183,7 @@ async def init_db(application: Application = None):
             ('plus_guide_text', DEFAULT_PLUS_GUIDE),
             ('toggle_plus_tiered', '1'),
             ('toggle_partner_ledger', '1'),
+            ('toggle_own_stock', '0'),
             ('toggle_auto_dispatch_friend', '1'),
             ('toggle_auto_dispatch_gp_friend', '0'),
             ('toggle_dm_order_receipt', '1'),

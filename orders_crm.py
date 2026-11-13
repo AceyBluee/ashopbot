@@ -260,12 +260,64 @@ def parse_quick_forward_code(text: str):
     return method, is_pending_order, robux_amount, extra_1, extra_2, collector_override
 
 # ==========================================
-# MINIMAL ORDER DISPATCH TO PARTNER (FRIEND)
+# DEBT & OWN STOCK CALCULATION / DISPATCH
 # ==========================================
 async def should_dispatch_method_to_friend(method: str) -> bool:
     if method == "GROUP":
         return await is_feature_enabled('toggle_auto_dispatch_gp_friend', default='0')
     return await is_feature_enabled('toggle_auto_dispatch_friend', default='1')
+
+async def resolve_order_debt_fields(method: str, sale_price: int, base_cost_price: int) -> tuple[int, int, int]:
+    """Returns (cost_price, profit, settled_val) respecting Debt Tracking & Own Stock Mode."""
+    debt_tracking = await is_feature_enabled('toggle_partner_ledger', default='1')
+    own_stock = await is_feature_enabled('toggle_own_stock', default='0')
+
+    if not debt_tracking:
+        cost_price = base_cost_price
+        profit = sale_price - cost_price
+        settled_val = 1
+    elif own_stock:
+        cost_price = 0
+        profit = sale_price
+        settled_val = 0
+    else:
+        cost_price = base_cost_price
+        profit = sale_price - cost_price
+        dispatches_to_friend = await should_dispatch_method_to_friend(method)
+        settled_val = 0 if dispatches_to_friend else 1
+
+    return cost_price, profit, settled_val
+
+async def toggle_own_stock_status() -> str:
+    curr = await get_config('toggle_own_stock', '0')
+    new_val = '0' if curr == '1' else '1'
+    await set_config('toggle_own_stock', new_val)
+
+    debt_on = await get_config('toggle_partner_ledger', '1') == '1'
+    own_on = new_val == '1'
+
+    debt_str = "ON 🟢" if debt_on else "OFF 🔴"
+    own_str = "ON 🟢" if own_on else "OFF 🔴"
+
+    if not debt_on:
+        mode_desc = "Debt tracking is disabled (settled = 1, no debt added)."
+    elif own_on:
+        mode_desc = "Full KPay Mode: Robux cost is 0 (100% MMK tracked as debt) &amp; only KPay receipts are forwarded to Partner."
+    else:
+        mode_desc = "Normal Mode: Robux cost subtracted from debt &amp; orders dispatched to Partner."
+
+    return (
+        "⚙️ <b>Partner &amp; Stock Mode Updated</b>\n\n"
+        f"• <b>Debt Tracking:</b> {debt_str}\n"
+        f"• <b>Own Stock Mode:</b> {own_str}\n\n"
+        f"<i>{mode_desc}</i>"
+    )
+
+async def cmd_ownstock(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id, update.effective_chat.id):
+        return
+    status_text = await toggle_own_stock_status()
+    await update.message.reply_text(status_text, parse_mode="HTML")
 
 async def build_friend_dispatch_text(ref_id: str, roblox_user: str, robux_amount: int, sale_price: int, cost_price: int, profit: int, paid_to: str, kpay_txn_id: str = None) -> str:
     top_lines = format_user_amount_lines(roblox_user, robux_amount)
@@ -282,6 +334,82 @@ async def build_friend_dispatch_text(ref_id: str, roblox_user: str, robux_amount
         f"ref: <code>{html.escape(ref_id)}</code>{txn_line}"
     )
 
+async def forward_kpay_receipt_to_friend(
+    bot,
+    ref_id: str,
+    sale_price: int,
+    paid_to: str,
+    photo_ids: str | list[str] | None = None,
+    kpay_txn_id: str = None,
+) -> bool:
+    """Forwards only the customer's KPay receipt to the partner for payment verification (Own Stock Mode)."""
+    if paid_to != "FRIEND":
+        return False
+
+    f_id = await get_friend_id()
+    if not f_id:
+        return False
+
+    if isinstance(photo_ids, str):
+        photos = [p for p in photo_ids.split(",") if p]
+    elif isinstance(photo_ids, list):
+        photos = [p for p in photo_ids if p]
+    else:
+        photos = []
+
+    if not photos:
+        return False
+
+    kpay_name = await get_kpay_label(paid_to)
+    prev_debt = await get_current_partner_debt(exclude_ref=ref_id)
+    debt_tracking = await is_feature_enabled('toggle_partner_ledger', default='1')
+    txn_line = f"\ntxn: <code>{html.escape(str(kpay_txn_id))}</code>" if kpay_txn_id else ""
+    debt_line = "\n" + format_debt_equation_line(prev_debt, sale_price, 0, sale_price, paid_to) if debt_tracking else ""
+
+    receipt_caption = (
+        f"💳 <b>KPay Payment Verification (Own Stock)</b>\n\n"
+        f"kpay - {html.escape(kpay_name)}\n"
+        f"received: <b>{sale_price:,} MMK</b>{debt_line}\n"
+        f"ref: <code>{html.escape(ref_id)}</code>{txn_line}"
+    )
+
+    friend_b_conn = await get_config('friend_business_conn_id', '')
+
+    async def _send_with_conn(b_conn: str | None):
+        conn_kw = {"business_connection_id": b_conn} if b_conn else {}
+        if len(photos) >= 2:
+            media = [
+                InputMediaPhoto(
+                    media=pid,
+                    caption=receipt_caption if idx == 0 else None,
+                    parse_mode="HTML" if idx == 0 else None,
+                )
+                for idx, pid in enumerate(photos)
+            ]
+            await bot.send_media_group(chat_id=f_id, media=media, **conn_kw)
+        else:
+            await bot.send_photo(
+                chat_id=f_id,
+                photo=photos[0],
+                caption=receipt_caption,
+                parse_mode="HTML",
+                **conn_kw
+            )
+
+    try:
+        if friend_b_conn:
+            try:
+                await _send_with_conn(friend_b_conn)
+                return True
+            except Exception as e_biz:
+                print(f"[BIZ KPAY FORWARD FALLBACK] {e_biz}")
+
+        await _send_with_conn(None)
+        return True
+    except Exception as e:
+        print(f"[FRIEND KPAY FORWARD ERROR] {e}")
+        return False
+
 async def dispatch_order_to_friend(
     bot,
     ref_id: str,
@@ -296,6 +424,13 @@ async def dispatch_order_to_friend(
     photo_ids: str | list[str] | None = None,
     kpay_txn_id: str = None
 ):
+    # Own Stock ON: Do NOT send Robux order/fulfillment alert; only forward KPay receipt if present
+    if await is_feature_enabled('toggle_own_stock', default='0'):
+        await forward_kpay_receipt_to_friend(
+            bot, ref_id, sale_price, paid_to, photo_ids, kpay_txn_id
+        )
+        return False
+
     if not await should_dispatch_method_to_friend(method):
         return False
 
@@ -541,7 +676,6 @@ async def send_order_receipt_to_customer(
 def parse_receipt_test_args(args: list[str]) -> dict | None:
     if not args:
         return None
-    # If it is an explicit reference to an existing order (e.g. #ORD-..., #SAL-..., #PRE-...)
     if len(args) == 1 and (args[0].startswith("#") or args[0].upper().startswith("ORD-") or args[0].upper().startswith("SAL-")):
         return None
 
@@ -583,8 +717,8 @@ def parse_receipt_test_args(args: list[str]) -> dict | None:
     if multi_tokens:
         multi_res = parse_multi_account_tokens(multi_tokens)
         if multi_res:
-            robux_amount = multi_res["total_amount"]
-            roblox_user = multi_res["formatted_user"]
+            pairs, robux_amount = multi_res
+            roblox_user = ", ".join(f"{u}:{a}" for u, a in pairs)
     else:
         num_idx = -1
         for i, tok in enumerate(rem_tokens):
@@ -905,6 +1039,12 @@ async def handle_business_message(update: Update, context: ContextTypes.DEFAULT_
     # ------------------------------------------
     # D. Full Admin Suite Inside Any DM
     # ------------------------------------------
+    if cmd == ".ownstock":
+        await _del_trigger()
+        status_text = await toggle_own_stock_status()
+        await context.bot.send_message(chat_id=ADMIN_USER_ID, text=status_text, parse_mode="HTML")
+        return
+
     if cmd == ".kpay":
         await _del_trigger()
         curr = await get_config('default_payment_collector', 'FRIEND')
@@ -1282,8 +1422,8 @@ async def handle_business_message(update: Update, context: ContextTypes.DEFAULT_
 
         sell_rate, buy_rate = await get_method_rates(method, robux_amount)
         sale_price = custom_sale if custom_sale is not None else int(round(robux_amount * sell_rate))
-        cost_price = custom_cost if custom_cost is not None else int(round(robux_amount * buy_rate))
-        profit = sale_price - cost_price
+        base_cost_price = custom_cost if custom_cost is not None else int(round(robux_amount * buy_rate))
+        cost_price, profit, settled_val = await resolve_order_debt_fields(method, sale_price, base_cost_price)
 
         if ocr_mmk and ocr_mmk != sale_price:
             rcp_cnt = len(dm_photo_ids)
@@ -1293,8 +1433,7 @@ async def handle_business_message(update: Update, context: ContextTypes.DEFAULT_
         today_str = now_dt.strftime("%Y%m%d")
         now_iso = now_dt.isoformat()
 
-        dispatches_to_friend = await should_dispatch_method_to_friend(method)
-        settled_val = 0 if (await is_feature_enabled('toggle_partner_ledger') and dispatches_to_friend) else 1
+        own_stock_on = await is_feature_enabled('toggle_own_stock', default='0')
         await ensure_kpay_column()
 
         if is_silent:
@@ -1306,10 +1445,21 @@ async def handle_business_message(update: Update, context: ContextTypes.DEFAULT_
                 ''', (ref_id, customer_handle, roblox_user, robux_amount, sale_price, cost_price, profit, now_iso, now_iso, method, paid_to, settled_val, joined_photo_ids, customer_chat.id, b_conn_id, kpay_txn_id))
                 await db.commit()
 
+            own_note = ""
+            if own_stock_on:
+                kpay_fwd = await forward_kpay_receipt_to_friend(
+                    context.bot, ref_id, sale_price, paid_to, dm_photo_ids, kpay_txn_id
+                )
+                own_note = (
+                    "\n📦 <i>Own Stock Mode (KPay receipt forwarded to Partner)</i>"
+                    if kpay_fwd
+                    else "\n📦 <i>Own Stock Mode (No KPay receipt forwarded)</i>"
+                )
+
             card_preview = await build_friend_dispatch_text(ref_id, roblox_user, robux_amount, sale_price, cost_price, profit, paid_to, kpay_txn_id)
             await context.bot.send_message(
                 chat_id=ADMIN_USER_ID,
-                text=f"✅ <b>Silent Sale Logged [{method}]</b>\n\n{card_preview}{ocr_note}",
+                text=f"✅ <b>Silent Sale Logged [{method}]</b>\n\n{card_preview}{own_note}{ocr_note}",
                 parse_mode="HTML"
             )
             return
@@ -1365,7 +1515,16 @@ async def handle_business_message(update: Update, context: ContextTypes.DEFAULT_
                     pass
 
         card_preview = await build_friend_dispatch_text(ref_id, roblox_user, robux_amount, sale_price, cost_price, profit, paid_to, kpay_txn_id)
-        gp_note = "\n👤 <i>Group Payout order (Handled by Acey — not sent to Partner)</i>" if (method == "GROUP" and not dispatched) else ""
+        if own_stock_on:
+            if paid_to == "FRIEND" and dm_photo_ids:
+                gp_note = "\n📦 <i>Own Stock Mode (Fulfilled by Acey — KPay receipt only sent to Partner)</i>"
+            else:
+                gp_note = "\n📦 <i>Own Stock Mode (Fulfilled by Acey — not sent to Partner)</i>"
+        elif method == "GROUP" and not dispatched:
+            gp_note = "\n👤 <i>Group Payout order (Handled by Acey — not sent to Partner)</i>"
+        else:
+            gp_note = ""
+
         admin_btn = InlineKeyboardMarkup([[InlineKeyboardButton(f"✅ Done ({robux_amount:,} R$)", callback_data=f"fulfill_{ref_id}")]])
         await context.bot.send_message(
             chat_id=ADMIN_USER_ID,
@@ -1590,14 +1749,12 @@ async def hold_order_by_ref(
         dest_chat_id = target_chat_id or db_chat_id
         dest_bconn_id = target_bconn_id or db_bconn_id
 
-        # Update status to ON_HOLD and settled to 1 so partner ledger excludes it
         await db.execute(
             "UPDATE orders SET status = 'ON_HOLD', settled = 1 WHERE ref_id = ?",
             (o_ref,)
         )
         await db.commit()
 
-    # Generate ON_HOLD receipt image (Playwright HTML/CSS)
     banner_png = await generate_order_receipt_image(
         o_ref, o_rblx, o_rbx, o_sale, status="ON_HOLD", method=o_method
     )
@@ -1628,7 +1785,6 @@ async def hold_order_by_ref(
         except Exception as e:
             print(f"[HOLD DM SEND ERR] {e}")
 
-    # Fallback to Admin chat
     banner_png.seek(0)
     await bot.send_photo(
         chat_id=ADMIN_USER_ID,
@@ -1673,7 +1829,6 @@ async def render_pending_orders_view() -> tuple[str, InlineKeyboardMarkup | None
         lines.append(f"• <code>{ref_id}</code> [{r_meth}]: <code>{html.escape(r_user)}</code> - {r_amt:,} R$")
         buttons.append([InlineKeyboardButton(f"✅ Done {ref_id} ({r_amt:,} R$)", callback_data=f"fulfill_pend_{ref_id}")])
 
-    # Control buttons row
     buttons.append([
         InlineKeyboardButton("⚡ Complete All", callback_data="fulfill_all_pending"),
         InlineKeyboardButton("🔄 Refresh", callback_data="pending_refresh")
@@ -1724,7 +1879,7 @@ async def _create_pending_order(update: Update, context: ContextTypes.DEFAULT_TY
         )
         return
 
-    customer, roblox_user, robux_amount, sale_price, cost_price, paid_to = parsed
+    customer, roblox_user, robux_amount, sale_price, base_cost_price, paid_to = parsed
     if not roblox_user or roblox_user == "N/A":
         await update.message.reply_text(
             f"⚠️ <b>Roblox Username Required!</b>\n"
@@ -1734,13 +1889,10 @@ async def _create_pending_order(update: Update, context: ContextTypes.DEFAULT_TY
         )
         return
 
-    profit = sale_price - cost_price
+    cost_price, profit, settled_val = await resolve_order_debt_fields(method, sale_price, base_cost_price)
     today_str = datetime.datetime.now().strftime("%Y%m%d")
     ref_id = f"#ORD-{today_str}-{random.randint(1000, 9999)}"
     start_time = datetime.datetime.now().isoformat()
-
-    dispatches_to_friend = await should_dispatch_method_to_friend(method)
-    settled_val = 0 if (await is_feature_enabled('toggle_partner_ledger') and dispatches_to_friend) else 1
 
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute('''
@@ -1753,9 +1905,11 @@ async def _create_pending_order(update: Update, context: ContextTypes.DEFAULT_TY
         context.bot, ref_id, customer, roblox_user, robux_amount, sale_price, cost_price, profit, method, paid_to
     )
 
+    own_stock_on = await is_feature_enabled('toggle_own_stock', default='0')
+    own_note = "\n📦 <i>Own Stock Mode (Fulfilled by Acey — not sent to Partner)</i>" if own_stock_on else ""
     card_text = await build_friend_dispatch_text(ref_id, roblox_user, robux_amount, sale_price, cost_price, profit, paid_to)
     btn = InlineKeyboardMarkup([[InlineKeyboardButton(f"✅ Done ({robux_amount:,} R$)", callback_data=f"fulfill_{ref_id}")]])
-    await update.message.reply_text(card_text, parse_mode="HTML", reply_markup=btn)
+    await update.message.reply_text(f"{card_text}{own_note}", parse_mode="HTML", reply_markup=btn)
 
 async def _create_silent_sale(update: Update, context: ContextTypes.DEFAULT_TYPE, method: str, cmd_name: str):
     if not is_admin(update.effective_user.id, update.effective_chat.id):
@@ -1771,14 +1925,11 @@ async def _create_silent_sale(update: Update, context: ContextTypes.DEFAULT_TYPE
         )
         return
 
-    customer, roblox_user, robux_amount, sale_price, cost_price, paid_to = parsed
-    profit = sale_price - cost_price
+    customer, roblox_user, robux_amount, sale_price, base_cost_price, paid_to = parsed
+    cost_price, profit, settled_val = await resolve_order_debt_fields(method, sale_price, base_cost_price)
     today_str = datetime.datetime.now().strftime("%Y%m%d")
     ref_id = f"#SAL-{today_str}-{random.randint(1000, 9999)}"
     now_iso = datetime.datetime.now().isoformat()
-
-    dispatches_to_friend = await should_dispatch_method_to_friend(method)
-    settled_val = 0 if (await is_feature_enabled('toggle_partner_ledger') and dispatches_to_friend) else 1
 
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute('''
@@ -1787,8 +1938,10 @@ async def _create_silent_sale(update: Update, context: ContextTypes.DEFAULT_TYPE
         ''', (ref_id, customer, roblox_user, robux_amount, sale_price, cost_price, profit, now_iso, now_iso, method, paid_to, settled_val))
         await db.commit()
 
+    own_stock_on = await is_feature_enabled('toggle_own_stock', default='0')
+    own_note = "\n📦 <i>Own Stock Mode</i>" if own_stock_on else ""
     card_text = await build_friend_dispatch_text(ref_id, roblox_user, robux_amount, sale_price, cost_price, profit, paid_to)
-    await update.message.reply_text(f"✅ <b>Silent Sale Logged</b>\n\n{card_text}", parse_mode="HTML")
+    await update.message.reply_text(f"✅ <b>Silent Sale Logged</b>\n\n{card_text}{own_note}", parse_mode="HTML")
 
 async def cmd_order(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await _create_pending_order(update, context, method="PLUS", cmd_name="order")
@@ -1823,8 +1976,6 @@ async def cmd_batchsale(update: Update, context: ContextTypes.DEFAULT_TYPE):
         method = "GROUP"
 
     now_dt = datetime.datetime.now()
-    dispatches_to_friend = await should_dispatch_method_to_friend(method)
-    settled_val = 0 if (await is_feature_enabled('toggle_partner_ledger') and dispatches_to_friend) else 1
 
     records_to_insert = []
     failed_lines = []
@@ -1848,8 +1999,8 @@ async def cmd_batchsale(update: Update, context: ContextTypes.DEFAULT_TYPE):
             failed_lines.append(f"Line {idx}: <code>{html.escape(line)}</code>")
             continue
 
-        customer, roblox_user, robux_amount, sale_price, cost_price, paid_to = parsed
-        profit = sale_price - cost_price
+        customer, roblox_user, robux_amount, sale_price, base_cost_price, paid_to = parsed
+        cost_price, profit, settled_val = await resolve_order_debt_fields(method, sale_price, base_cost_price)
 
         if custom_date_str:
             date_compact = custom_date_str.replace("-", "")
@@ -1876,10 +2027,12 @@ async def cmd_batchsale(update: Update, context: ContextTypes.DEFAULT_TYPE):
             ''', records_to_insert)
             await db.commit()
 
+    own_stock_on = await is_feature_enabled('toggle_own_stock', default='0')
+    own_note = "\n📦 <i>Own Stock Mode (Cost = 0)</i>" if own_stock_on else ""
     summary = (
         f"✅ <b>Batch Logged ({len(records_to_insert)} sales | {method})</b>\n"
         f"• Robux: {total_robux:,} R$\n"
-        f"• Collected: {total_sale:,} - {total_cost:,} = <b>+{total_profit:,} Ks</b>"
+        f"• Collected: {total_sale:,} - {total_cost:,} = <b>+{total_profit:,} Ks</b>{own_note}"
     )
     if failed_lines:
         summary += "\n\n⚠️ Skipped:\n" + "\n".join(failed_lines)
@@ -2176,6 +2329,10 @@ async def render_partner_ledger(target, is_edit: bool = False, banner: str = "")
     def_col = await get_config('default_payment_collector', 'FRIEND')
     active_kpay = f_name if def_col == "FRIEND" else m_name
 
+    debt_on = await get_config('toggle_partner_ledger', '1') == '1'
+    own_on = await get_config('toggle_own_stock', '0') == '1'
+    t_own_stock = "🟢" if own_on else "🔴"
+
     offset_raw = await get_config('partner_balance_offset', '0')
     try:
         offset_val = int(round(float(offset_raw)))
@@ -2210,6 +2367,7 @@ async def render_partner_ledger(target, is_edit: bool = False, banner: str = "")
         f"• kpay - {html.escape(f_name)} ({f_cnt} orders): <code>+{f_profit:,} Ks</code>\n"
         f"• kpay - {html.escape(m_name)} ({m_cnt} orders): <code>-{m_cost:,} Ks</code>\n\n"
         f"debt: {verdict}\n"
+        f"<i>Debt Tracking: {'ON 🟢' if debt_on else 'OFF 🔴'} | Own Stock: {'ON 🟢' if own_on else 'OFF 🔴'}</i>\n"
         f"<i>Active KPay: kpay - {html.escape(active_kpay)}</i>"
     )
 
@@ -2219,7 +2377,10 @@ async def render_partner_ledger(target, is_edit: bool = False, banner: str = "")
             InlineKeyboardButton("✅ Settle to 0", callback_data="partner_settle_confirm")
         ],
         [
-            InlineKeyboardButton("🗂️ Unsettled Orders", callback_data="ordtbl:UNSETTLED:1"),
+            InlineKeyboardButton(f"📦 Own Stock: {t_own_stock}", callback_data="partner_toggle_own_stock"),
+            InlineKeyboardButton("🗂️ Unsettled Orders", callback_data="ordtbl:UNSETTLED:1")
+        ],
+        [
             InlineKeyboardButton("🔄 Refresh", callback_data="partner_refresh")
         ]
     ]
@@ -2382,11 +2543,12 @@ async def cmd_backup(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # BUTTON-DRIVEN ADMIN SETTINGS CONTROL CENTER
 # ==========================================
 async def render_admin_settings(target, is_edit=False):
-    t_maint = "🟢" if await get_config('toggle_maintenance') == '1' else "🔴"
-    t_receipt = "🟢" if await get_config('toggle_public_receipts') == '1' else "🔴"
+    t_maint = "🟢" if await get_config('toggle_maintenance', '0') == '1' else "🔴"
+    t_receipt = "🟢" if await get_config('toggle_public_receipts', '1') == '1' else "🔴"
 
     t_tiered = "🟢" if await get_config('toggle_plus_tiered', '1') == '1' else "🔴"
     t_ledger = "🟢" if await get_config('toggle_partner_ledger', '1') == '1' else "🔴"
+    t_own_stock = "🟢" if await get_config('toggle_own_stock', '0') == '1' else "🔴"
     t_dispatch = "🟢" if await get_config('toggle_auto_dispatch_friend', '1') == '1' else "🔴"
     t_gp_dispatch = "🟢" if await get_config('toggle_auto_dispatch_gp_friend', '0') == '1' else "🔴"
     t_dm_rec = "🟢" if await get_config('toggle_dm_order_receipt', '1') == '1' else "🔴"
@@ -2407,6 +2569,7 @@ async def render_admin_settings(target, is_edit=False):
         "⚙️ <b>AShop Control Center</b>\n\n"
         f"• <b>Active KPay:</b> <code>kpay - {html.escape(kpay_label)}</code>\n"
         f"• <b>Current Debt:</b> <code>{curr_debt:,} MMK</code>\n"
+        f"• <b>Debt Tracking:</b> {'ON 🟢' if t_ledger == '🟢' else 'OFF 🔴'} | <b>Own Stock:</b> {'ON 🟢' if t_own_stock == '🟢' else 'OFF 🔴'}\n"
         f"• <b>Plus Tiers (100/300/500+):</b> {t1} / {t2} / {t3} Ks (Cost: {plus_buy} Ks)\n"
         f"• <b>Group (Sell/Buy):</b> {gp_sell} / {gp_buy} Ks"
     )
@@ -2415,6 +2578,10 @@ async def render_admin_settings(target, is_edit=False):
         [
             InlineKeyboardButton(f"💳 kpay - {kpay_label}", callback_data="switch_collector_default"),
             InlineKeyboardButton(f"🤝 Debt Track: {t_ledger}", callback_data="tgl_toggle_partner_ledger")
+        ],
+        [
+            InlineKeyboardButton(f"📦 Own Stock: {t_own_stock}", callback_data="tgl_toggle_own_stock"),
+            InlineKeyboardButton(f"🛠️ Maintenance: {t_maint}", callback_data="tgl_toggle_maintenance")
         ],
         [
             InlineKeyboardButton(f"📨 Send Plus Friend: {t_dispatch}", callback_data="tgl_toggle_auto_dispatch_friend"),
@@ -2427,9 +2594,6 @@ async def render_admin_settings(target, is_edit=False):
         [
             InlineKeyboardButton(f"🧾 DM Receipt: {t_dm_rec}", callback_data="tgl_toggle_dm_order_receipt"),
             InlineKeyboardButton(f"⭐ DM Review Msg: {t_dm_done}", callback_data="tgl_toggle_dm_done_message")
-        ],
-        [
-            InlineKeyboardButton(f"🛠️ Maintenance: {t_maint}", callback_data="tgl_toggle_maintenance")
         ],
         [
             InlineKeyboardButton("✏️ Debt Base", callback_data="cfg_prompt:DEBT"),
