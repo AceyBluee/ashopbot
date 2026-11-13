@@ -94,6 +94,7 @@ from orders_crm import (
     cmd_stats,
     cmd_today,
     cmd_undo,
+    cmd_user_lookup,
     complete_all_pending_orders,
     complete_order_by_ref,
     dispatch_order_to_friend,
@@ -1185,6 +1186,7 @@ def main():
     app.add_handler(CommandHandler("done", cmd_done))
     app.add_handler(CommandHandler(["doneall", "completeall"], cmd_doneall))
     app.add_handler(CommandHandler("hold", cmd_hold))
+    app.add_handler(CommandHandler(["user", "roblox", "lookup"], cmd_user_lookup))
     app.add_handler(CommandHandler("undo", cmd_undo))
     app.add_handler(CommandHandler("check", cmd_check))
     app.add_handler(CommandHandler("delete", cmd_delete))

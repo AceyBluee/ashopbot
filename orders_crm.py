@@ -9,7 +9,11 @@ import aiosqlite
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, LinkPreviewOptions, Update
 from telegram.ext import ContextTypes
 
-from receipt_gen import generate_order_receipt_image
+from receipt_gen import (
+    fetch_roblox_profile,
+    generate_order_receipt_image,
+    generate_user_card_image,
+)
 from kpay_ocr import (
     check_duplicate_txn_id,
     ensure_kpay_column,
@@ -1326,6 +1330,32 @@ async def handle_business_message(update: Update, context: ContextTypes.DEFAULT_
             await send_customer_done_review_message(context.bot, customer_chat.id, b_conn_id)
         return
 
+    if cmd in (".user", ".roblox", ".lookup"):
+        await _del_trigger()
+        if not args:
+            await _send_in_dm("⚠️ <b>Usage:</b> <code>.user &lt;roblox_username&gt;</code>")
+            return
+        username = args[0].strip().lstrip("@")
+        profile = await fetch_roblox_profile(username)
+        if not profile:
+            await _send_in_dm(f"❌ Roblox user <code>@{html.escape(username)}</code> not found.")
+            return
+
+        card_buf = await generate_user_card_image(profile)
+        caption = (
+            f"<b>{html.escape(profile['display_name'])}</b> (<code>@{html.escape(profile['name'])}</code>)\n"
+            f"ID: <code>{profile['id']}</code> • Joined: <code>{html.escape(profile['joined_str'])}</code>\n"
+            f"https://www.roblox.com/users/{profile['id']}/profile"
+        )
+        await context.bot.send_photo(
+            chat_id=customer_chat.id,
+            photo=card_buf,
+            caption=caption,
+            parse_mode="HTML",
+            business_connection_id=b_conn_id,
+        )
+        return
+
     if cmd in (".hold", ".onhold"):
         await _del_trigger()
         ref_arg = None
@@ -2128,6 +2158,33 @@ async def cmd_done(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
         except Exception:
             pass
+
+async def cmd_user_lookup(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    text = (update.message.text or "").strip()
+    parts = text.split(maxsplit=1)
+    if len(parts) < 2 or not parts[1].strip():
+        await update.message.reply_text("⚠️ <b>Usage:</b> <code>/user &lt;roblox_username&gt;</code>", parse_mode="HTML")
+        return
+
+    username = parts[1].strip().lstrip("@")
+    wait_msg = await update.message.reply_text(f"🔍 Looking up <code>@{html.escape(username)}</code>...", parse_mode="HTML")
+
+    profile = await fetch_roblox_profile(username)
+    if not profile:
+        await wait_msg.edit_text(f"❌ Roblox user <code>@{html.escape(username)}</code> not found.", parse_mode="HTML")
+        return
+
+    card_buf = await generate_user_card_image(profile)
+    caption = (
+        f"<b>{html.escape(profile['display_name'])}</b> (<code>@{html.escape(profile['name'])}</code>)\n"
+        f"ID: <code>{profile['id']}</code> • Joined: <code>{html.escape(profile['joined_str'])}</code>\n"
+        f"https://www.roblox.com/users/{profile['id']}/profile"
+    )
+    await update.message.reply_photo(photo=card_buf, caption=caption, parse_mode="HTML")
+    try:
+        await wait_msg.delete()
+    except Exception:
+        pass
 
 async def cmd_hold(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user.id, update.effective_chat.id):
