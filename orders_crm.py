@@ -566,6 +566,68 @@ async def send_customer_done_review_message(
         print(f"[DONE REVIEW MSG ERR] {e}")
         return False
 
+async def send_customer_partial_message(
+    bot,
+    chat_id: int,
+    b_conn_id: str = None,
+    ref_id: str = None,
+    roblox_user: str = None,
+    delivered_amount: int = None,
+    total_amount: int = None,
+    rem_amount: int = None,
+    sale_price: int = None,
+    duration_str: str = "",
+    method: str = "PLUS"
+):
+    if not chat_id or not await is_feature_enabled('toggle_dm_done_message'):
+        return False
+
+    if ref_id and roblox_user and delivered_amount and sale_price:
+        try:
+            partial_banner = await generate_order_receipt_image(
+                ref_id, roblox_user, delivered_amount, sale_price, status="PARTIAL", method=method
+            )
+            partial_banner.seek(0)
+            photo_kwargs = {
+                "chat_id": chat_id,
+                "photo": partial_banner,
+            }
+            if b_conn_id:
+                photo_kwargs["business_connection_id"] = b_conn_id
+            await bot.send_photo(**photo_kwargs)
+        except Exception as e_img:
+            print(f"[PARTIAL BANNER SEND ERR] {e_img}")
+
+    safe_ref = html.escape(ref_id or "")
+    safe_user = html.escape(censor_roblox_name(roblox_user or "User"))
+    dur_line = f"⏱️ ကြာချိန်: {duration_str}\n" if duration_str and duration_str != "N/A" else ""
+
+    partial_text = (
+        f"🔹 <b>Order တစ်စိတ်တစ်ပိုင်း ပို့ဆောင်ပြီးပါပြီ (Partial Delivery)</b>\n"
+        f"───────────────────\n"
+        f"🆔 Ref: <code>{safe_ref}</code>\n"
+        f"🎮 Roblox: <code>@{safe_user}</code>\n"
+        f"📦 ပို့ပြီး: <b>{delivered_amount:,} R$ / {total_amount:,} R$</b>\n"
+        f"⏳ ကျန်ရှိ: <b>{rem_amount:,} R$</b>\n"
+        f"{dur_line}"
+        f"───────────────────\n"
+        f"ကျန်ရှိသော <b>{rem_amount:,} R$</b> ကို သတ်မှတ် Limit ပြည့်ပါက ဆက်လက်ပို့ဆောင်ပေးပါမည် ခင်ဗျာ။ စိတ်ရှည်စွာစောင့်ဆိုင်းပေးသည့်အတွက် ကျေးဇူးတင်ပါသည်။ 🙏"
+    )
+
+    try:
+        kwargs = {
+            "chat_id": chat_id,
+            "text": partial_text,
+            "parse_mode": "HTML",
+        }
+        if b_conn_id:
+            kwargs["business_connection_id"] = b_conn_id
+        await bot.send_message(**kwargs)
+        return True
+    except Exception as e:
+        print(f"[PARTIAL CUSTOMER MSG ERR] {e}")
+        return False
+
 # ==========================================
 # MANUAL / RETROACTIVE RECEIPT SENDER
 # ==========================================
@@ -589,20 +651,20 @@ async def send_order_receipt_to_customer(
         elif override_chat_id:
             cursor = await db.execute(
                 "SELECT ref_id, customer, roblox_user, robux_amount, sale_price, status, COALESCE(method, 'PLUS'), customer_chat_id, customer_bconn_id "
-                "FROM orders WHERE status = 'PENDING' AND customer_chat_id = ? ORDER BY start_time DESC LIMIT 1",
+                "FROM orders WHERE status IN ('PENDING', 'PARTIAL') AND customer_chat_id = ? ORDER BY start_time DESC LIMIT 1",
                 (override_chat_id,)
             )
             order = await cursor.fetchone()
             if not order:
                 cursor = await db.execute(
                     "SELECT ref_id, customer, roblox_user, robux_amount, sale_price, status, COALESCE(method, 'PLUS'), customer_chat_id, customer_bconn_id "
-                    "FROM orders WHERE status = 'PENDING' ORDER BY start_time DESC LIMIT 1"
+                    "FROM orders WHERE status IN ('PENDING', 'PARTIAL') ORDER BY start_time DESC LIMIT 1"
                 )
                 order = await cursor.fetchone()
         else:
             cursor = await db.execute(
                 "SELECT ref_id, customer, roblox_user, robux_amount, sale_price, status, COALESCE(method, 'PLUS'), customer_chat_id, customer_bconn_id "
-                "FROM orders WHERE status = 'PENDING' ORDER BY start_time DESC LIMIT 1"
+                "FROM orders WHERE status IN ('PENDING', 'PARTIAL') ORDER BY start_time DESC LIMIT 1"
             )
             order = await cursor.fetchone()
 
@@ -705,6 +767,8 @@ def parse_receipt_test_args(args: list[str]) -> dict | None:
             status = "COMPLETED"
         elif t_low in ("hold", "onhold", "on_hold"):
             status = "ON_HOLD"
+        elif t_low in ("part", "partial"):
+            status = "PARTIAL"
         elif t_low in ("pending", "pend", "pnd"):
             status = "PENDING"
         else:
@@ -932,10 +996,25 @@ async def handle_business_message(update: Update, context: ContextTypes.DEFAULT_
                     pass
             return
 
-        if cmd == ".done" and args:
-            ref_arg = args[0].strip()
-            target_ref = ref_arg if ref_arg.startswith("#") else f"#{ref_arg}"
-            ok, msg_out, order_row = await complete_order_by_ref(context.bot, target_ref, triggered_by="Sitt Nyein Aung")
+        if cmd == ".done":
+            target_ref, partial_amount = parse_done_args(args)
+            if not target_ref:
+                async with aiosqlite.connect(DB_PATH) as db:
+                    cursor = await db.execute("SELECT ref_id FROM orders WHERE status IN ('PENDING', 'PARTIAL') ORDER BY start_time ASC LIMIT 1")
+                    row = await cursor.fetchone()
+                    if row:
+                        target_ref = row[0]
+
+            if not target_ref:
+                await context.bot.send_message(
+                    chat_id=msg.chat.id,
+                    text="❌ No active pending or partial orders found.",
+                    parse_mode="HTML",
+                    business_connection_id=b_conn_id
+                )
+                return
+
+            ok, msg_out, order_row = await complete_order_by_ref(context.bot, target_ref, triggered_by="Sitt Nyein Aung", partial_amount=partial_amount)
             await context.bot.send_message(
                 chat_id=msg.chat.id,
                 text=msg_out,
@@ -946,9 +1025,10 @@ async def handle_business_message(update: Update, context: ContextTypes.DEFAULT_
                 try:
                     usr_label = order_row[2] if order_row else "Order"
                     amt_label = f"{order_row[3]:,} R$" if order_row else ""
+                    status_tag = "partially fulfilled" if (order_row and order_row[10] == 'PARTIAL') else "completed"
                     await context.bot.send_message(
                         chat_id=ADMIN_USER_ID,
-                        text=f"✅ <b>Sitt Nyein Aung completed {html.escape(target_ref)}</b> (<code>{html.escape(usr_label)}</code> - {amt_label})",
+                        text=f"⚡ <b>Sitt Nyein Aung {status_tag} {html.escape(target_ref)}</b> (<code>{html.escape(usr_label)}</code> - {amt_label})",
                         parse_mode="HTML"
                     )
                 except Exception:
@@ -1091,7 +1171,7 @@ async def handle_business_message(update: Update, context: ContextTypes.DEFAULT_
     if cmd == ".settle":
         await _del_trigger()
         async with aiosqlite.connect(DB_PATH) as db:
-            cursor = await db.execute("UPDATE orders SET settled = 1 WHERE status IN ('PENDING', 'COMPLETED') AND COALESCE(settled, 1) = 0")
+            cursor = await db.execute("UPDATE orders SET settled = 1 WHERE status IN ('PENDING', 'COMPLETED', 'PARTIAL') AND COALESCE(settled, 1) = 0")
             count = cursor.rowcount
             await db.execute("INSERT OR REPLACE INTO bot_config (key, value) VALUES ('partner_balance_offset', '0')")
             await db.commit()
@@ -1273,23 +1353,26 @@ async def handle_business_message(update: Update, context: ContextTypes.DEFAULT_
 
     if cmd == ".done":
         await _del_trigger()
-        if args:
-            ref_arg = args[0].strip()
-            target_ref = ref_arg if ref_arg.startswith("#") else f"#{ref_arg}"
-            ok, msg_out, _ = await complete_order_by_ref(context.bot, target_ref, triggered_by="Acey")
+        target_ref, partial_amount = parse_done_args(args)
+        if target_ref:
+            ok, msg_out, _ = await complete_order_by_ref(context.bot, target_ref, triggered_by="Acey", fallback_chat_id=customer_chat.id, fallback_bconn_id=b_conn_id, partial_amount=partial_amount)
             await _send_in_dm(msg_out)
             return
 
         async with aiosqlite.connect(DB_PATH) as db:
             cursor = await db.execute(
-                "SELECT ref_id FROM orders WHERE customer = ? AND status = 'PENDING' ORDER BY start_time ASC LIMIT 1",
+                "SELECT ref_id FROM orders WHERE customer = ? AND status IN ('PENDING', 'PARTIAL') ORDER BY start_time ASC LIMIT 1",
                 (customer_handle,)
             )
             row = await cursor.fetchone()
         if row:
-            await complete_order_by_ref(context.bot, row[0], triggered_by="Acey", fallback_chat_id=customer_chat.id, fallback_bconn_id=b_conn_id)
+            ok, msg_out, _ = await complete_order_by_ref(context.bot, row[0], triggered_by="Acey", fallback_chat_id=customer_chat.id, fallback_bconn_id=b_conn_id, partial_amount=partial_amount)
+            await _send_in_dm(msg_out)
         else:
-            await send_customer_done_review_message(context.bot, customer_chat.id, b_conn_id)
+            if partial_amount is not None:
+                await _send_in_dm("❌ No active pending or partial order found for this customer.")
+            else:
+                await send_customer_done_review_message(context.bot, customer_chat.id, b_conn_id)
         return
 
     if cmd in (".user", ".roblox", ".lookup"):
@@ -1586,11 +1669,35 @@ async def handle_forwarded_customer_message(update: Update, context: ContextType
 # ==========================================
 # SHARED ORDER COMPLETION ENGINE
 # ==========================================
-async def complete_order_by_ref(bot, ref_id: str, triggered_by: str = "Admin", fallback_chat_id: int = None, fallback_bconn_id: str = None) -> tuple[bool, str, tuple | None]:
+def parse_done_args(args: list[str]) -> tuple[str | None, int | None]:
+    ref_id = None
+    amount = None
+    for a in args:
+        val = a.strip()
+        if not val:
+            continue
+        if val.startswith("#"):
+            ref_id = val
+            continue
+        clean_num = val.replace(",", "").replace("_", "").lower().replace("r$", "").replace("r", "")
+        if clean_num.isdigit() and amount is None and not val.upper().startswith(("ORD", "PRE")):
+            amount = int(clean_num)
+        elif ref_id is None:
+            ref_id = f"#{val}"
+    return ref_id, amount
+
+async def complete_order_by_ref(
+    bot,
+    ref_id: str,
+    triggered_by: str = "Admin",
+    fallback_chat_id: int = None,
+    fallback_bconn_id: str = None,
+    partial_amount: int | None = None
+) -> tuple[bool, str, tuple | None]:
     await ensure_kpay_column()
     async with aiosqlite.connect(DB_PATH) as db:
         cursor = await db.execute(
-            "SELECT ref_id, customer, roblox_user, robux_amount, sale_price, cost_price, profit, start_time, end_time, duration_seconds, status, COALESCE(method, 'GROUP'), COALESCE(paid_to, 'ME'), COALESCE(settled, 1), customer_chat_id, customer_bconn_id, kpay_txn_id FROM orders WHERE ref_id = ?",
+            "SELECT ref_id, customer, roblox_user, robux_amount, sale_price, cost_price, profit, start_time, end_time, duration_seconds, status, COALESCE(method, 'GROUP'), COALESCE(paid_to, 'ME'), COALESCE(settled, 1), customer_chat_id, customer_bconn_id, kpay_txn_id, COALESCE(delivered_robux, 0), first_done_time FROM orders WHERE ref_id = ?",
             (ref_id,)
         )
         order = await cursor.fetchone()
@@ -1598,16 +1705,115 @@ async def complete_order_by_ref(bot, ref_id: str, triggered_by: str = "Admin", f
         if not order or order[10] == "COMPLETED":
             return False, "❌ Order not found or already completed.", None
 
+        if partial_amount is not None and partial_amount <= 0:
+            return False, "❌ Invalid partial Robux amount.", order
+
+        total_robux = order[3]
+        cur_delivered = order[17] or 0
+        rem = max(0, total_robux - cur_delivered)
+
         is_preorder = order[0].startswith("#PRE") or order[10] == "PREORDER"
-        end_time_dt = datetime.datetime.now()
+        now_dt = datetime.datetime.now()
         start_time_dt = datetime.datetime.fromisoformat(order[7])
 
-        if is_preorder:
+        if partial_amount is not None and partial_amount < rem:
+            new_delivered = cur_delivered + partial_amount
+            rem_after = total_robux - new_delivered
+
+            if not order[18]:
+                first_done_iso = now_dt.isoformat()
+                if is_preorder:
+                    duration_seconds = None
+                    duration_str = "Pre-Order"
+                else:
+                    duration_seconds = max(1, int((now_dt - start_time_dt).total_seconds()))
+                    duration_str = format_duration(duration_seconds)
+            else:
+                first_done_iso = order[18]
+                duration_seconds = order[9]
+                duration_str = format_duration(duration_seconds) if duration_seconds else "N/A"
+
+            await db.execute('''
+                UPDATE orders 
+                SET status = 'PARTIAL', delivered_robux = ?, first_done_time = COALESCE(first_done_time, ?), duration_seconds = COALESCE(duration_seconds, ?)
+                WHERE ref_id = ?
+            ''', (new_delivered, first_done_iso, duration_seconds, ref_id))
+            await db.commit()
+
+            cust_chat_id = order[14] or fallback_chat_id
+            cust_bconn_id = order[15] or fallback_bconn_id
+            order_method = order[11]
+
+            if cust_chat_id:
+                await send_customer_partial_message(
+                    bot,
+                    cust_chat_id,
+                    cust_bconn_id,
+                    ref_id=ref_id,
+                    roblox_user=order[2],
+                    delivered_amount=new_delivered,
+                    total_amount=total_robux,
+                    rem_amount=rem_after,
+                    sale_price=order[4],
+                    duration_str=duration_str,
+                    method=order_method
+                )
+
+            safe_customer = html.escape(order[1])
+            safe_ref = html.escape(ref_id)
+            censored_roblox = html.escape(censor_roblox_name(order[2]))
+
+            partial_log = (
+                f"🔹 <b>PARTIAL DELIVERY: {safe_ref}</b>\n"
+                f"───────────────────\n"
+                f"👤 Customer: @{safe_customer}\n"
+                f"🎮 Roblox: <code>{censored_roblox}</code>\n"
+                f"📦 Delivered: <b>{new_delivered:,} / {total_robux:,} R$</b> (+{partial_amount:,} R$)\n"
+                f"⏳ Remaining: <b>{rem_after:,} R$</b>\n"
+                f"⏱️ Turnaround: {duration_str}\n"
+                f"⚡ <b>Partially fulfilled by {html.escape(triggered_by)}</b>"
+            )
+
+            try:
+                partial_banner = await generate_order_receipt_image(
+                    ref_id, order[2], new_delivered, order[4], status="PARTIAL", method=order_method
+                )
+                partial_banner.seek(0)
+                if ADMIN_USER_ID:
+                    await bot.send_photo(
+                        chat_id=ADMIN_USER_ID,
+                        photo=partial_banner,
+                        caption=partial_log,
+                        parse_mode="HTML"
+                    )
+            except Exception as e_adm:
+                print(f"[ADMIN PARTIAL BANNER ERR] {e_adm}")
+
+            for group_target in [PRIVATE_GROUP_ID, FALLBACK_PRIVATE_GROUP_ID]:
+                if not group_target:
+                    continue
+                try:
+                    await bot.send_message(chat_id=group_target, text=partial_log, parse_mode="HTML")
+                    break
+                except Exception:
+                    continue
+
+            return True, f"🔹 Partial Done: <code>{safe_ref}</code> ({new_delivered:,}/{total_robux:,} R$ delivered, {rem_after:,} R$ left)", order
+
+        # Full completion
+        end_time_dt = now_dt
+        if order[18] and order[9] is not None:
+            duration_seconds = order[9]
+            duration_str = format_duration(duration_seconds)
+            first_done_iso = order[18]
+        elif is_preorder:
             duration_seconds = None
             duration_str = "Pre-Order"
+            first_done_iso = end_time_dt.isoformat()
         else:
             duration_seconds = max(1, int((end_time_dt - start_time_dt).total_seconds()))
             duration_str = format_duration(duration_seconds)
+            first_done_iso = end_time_dt.isoformat()
 
         profit = order[4] - order[5]
         order_method = order[11]
@@ -1618,9 +1824,9 @@ async def complete_order_by_ref(bot, ref_id: str, triggered_by: str = "Admin", f
 
         await db.execute('''
             UPDATE orders 
-            SET end_time = ?, duration_seconds = ?, profit = ?, status = 'COMPLETED'
+            SET end_time = ?, duration_seconds = COALESCE(duration_seconds, ?), first_done_time = COALESCE(first_done_time, ?), delivered_robux = ?, profit = ?, status = 'COMPLETED'
             WHERE ref_id = ?
-        ''', (end_time_dt.isoformat(), duration_seconds, profit, ref_id))
+        ''', (end_time_dt.isoformat(), duration_seconds, first_done_iso, total_robux, profit, ref_id))
         await db.commit()
 
     if cust_chat_id:
@@ -1719,21 +1925,21 @@ async def hold_order_by_ref(
         elif customer_handle:
             cursor = await db.execute(
                 "SELECT ref_id, customer, roblox_user, robux_amount, sale_price, status, COALESCE(method, 'PLUS'), customer_chat_id, customer_bconn_id "
-                "FROM orders WHERE customer = ? AND status = 'PENDING' ORDER BY start_time DESC LIMIT 1",
+                "FROM orders WHERE customer = ? AND status IN ('PENDING', 'PARTIAL') ORDER BY start_time DESC LIMIT 1",
                 (customer_handle,)
             )
             order = await cursor.fetchone()
         elif target_chat_id:
             cursor = await db.execute(
                 "SELECT ref_id, customer, roblox_user, robux_amount, sale_price, status, COALESCE(method, 'PLUS'), customer_chat_id, customer_bconn_id "
-                "FROM orders WHERE customer_chat_id = ? AND status = 'PENDING' ORDER BY start_time DESC LIMIT 1",
+                "FROM orders WHERE customer_chat_id = ? AND status IN ('PENDING', 'PARTIAL') ORDER BY start_time DESC LIMIT 1",
                 (target_chat_id,)
             )
             order = await cursor.fetchone()
         else:
             cursor = await db.execute(
                 "SELECT ref_id, customer, roblox_user, robux_amount, sale_price, status, COALESCE(method, 'PLUS'), customer_chat_id, customer_bconn_id "
-                "FROM orders WHERE status = 'PENDING' ORDER BY start_time DESC LIMIT 1"
+                "FROM orders WHERE status IN ('PENDING', 'PARTIAL') ORDER BY start_time DESC LIMIT 1"
             )
             order = await cursor.fetchone()
 
@@ -1791,7 +1997,7 @@ async def hold_order_by_ref(
 
 async def complete_all_pending_orders(bot, triggered_by: str = "Admin") -> tuple[int, list[str]]:
     async with aiosqlite.connect(DB_PATH) as db:
-        cursor = await db.execute("SELECT ref_id FROM orders WHERE status = 'PENDING' ORDER BY start_time ASC")
+        cursor = await db.execute("SELECT ref_id FROM orders WHERE status IN ('PENDING', 'PARTIAL') ORDER BY start_time ASC")
         rows = await cursor.fetchall()
 
     if not rows:
@@ -1811,18 +2017,26 @@ async def complete_all_pending_orders(bot, triggered_by: str = "Admin") -> tuple
 
 async def render_pending_orders_view() -> tuple[str, InlineKeyboardMarkup | None]:
     async with aiosqlite.connect(DB_PATH) as db:
-        cursor = await db.execute("SELECT ref_id, roblox_user, robux_amount, COALESCE(method, 'GROUP') FROM orders WHERE status = 'PENDING' ORDER BY start_time ASC")
+        cursor = await db.execute(
+            "SELECT ref_id, roblox_user, robux_amount, COALESCE(method, 'GROUP'), status, COALESCE(delivered_robux, 0) "
+            "FROM orders WHERE status IN ('PENDING', 'PARTIAL') ORDER BY start_time ASC"
+        )
         rows = await cursor.fetchall()
 
     if not rows:
         return "✨ <b>No pending orders.</b> All caught up!", None
 
-    lines = [f"⏳ <b>Pending Orders ({len(rows)}):</b>\n"]
+    lines = [f"⏳ <b>Pending / Partial Orders ({len(rows)}):</b>\n"]
     buttons = []
     for r in rows:
-        ref_id, r_user, r_amt, r_meth = r[0], r[1], r[2], r[3]
-        lines.append(f"• <code>{ref_id}</code> [{r_meth}]: <code>{html.escape(r_user)}</code> - {r_amt:,} R$")
-        buttons.append([InlineKeyboardButton(f"✅ Done {ref_id} ({r_amt:,} R$)", callback_data=f"fulfill_pend_{ref_id}")])
+        ref_id, r_user, r_amt, r_meth, r_stat, r_deliv = r[0], r[1], r[2], r[3], r[4], r[5]
+        if r_stat == "PARTIAL":
+            rem = max(0, r_amt - r_deliv)
+            lines.append(f"• <code>{ref_id}</code> [{r_meth}]: <code>{html.escape(r_user)}</code> - <b>{r_deliv:,}/{r_amt:,} R$</b> ({rem:,} R$ left) <i>[PARTIAL]</i>")
+            buttons.append([InlineKeyboardButton(f"✅ Finish {ref_id} (left {rem:,} R$)", callback_data=f"fulfill_pend_{ref_id}")])
+        else:
+            lines.append(f"• <code>{ref_id}</code> [{r_meth}]: <code>{html.escape(r_user)}</code> - {r_amt:,} R$")
+            buttons.append([InlineKeyboardButton(f"✅ Done {ref_id} ({r_amt:,} R$)", callback_data=f"fulfill_pend_{ref_id}")])
 
     buttons.append([
         InlineKeyboardButton("⚡ Complete All", callback_data="fulfill_all_pending"),
@@ -2092,30 +2306,28 @@ async def cmd_done(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     pass
         return
 
-    ref_id = None
-    if context.args:
-        ref_arg = context.args[0].strip()
-        ref_id = ref_arg if ref_arg.startswith("#") else f"#{ref_arg}"
-    else:
+    target_ref, partial_amount = parse_done_args(context.args or [])
+    if not target_ref:
         async with aiosqlite.connect(DB_PATH) as db:
-            cursor = await db.execute("SELECT ref_id FROM orders WHERE status = 'PENDING' ORDER BY start_time ASC LIMIT 1")
+            cursor = await db.execute("SELECT ref_id FROM orders WHERE status IN ('PENDING', 'PARTIAL') ORDER BY start_time ASC LIMIT 1")
             row = await cursor.fetchone()
             if row:
-                ref_id = row[0]
+                target_ref = row[0]
 
-    if not ref_id:
-        await update.message.reply_text("❌ No active pending orders found.", parse_mode="HTML")
+    if not target_ref:
+        await update.message.reply_text("❌ No active pending or partial orders found.", parse_mode="HTML")
         return
 
-    ok, msg_out, order_row = await complete_order_by_ref(context.bot, ref_id, triggered_by=who)
+    ok, msg_out, order_row = await complete_order_by_ref(context.bot, target_ref, triggered_by=who, partial_amount=partial_amount)
     await update.message.reply_text(msg_out, parse_mode="HTML")
     if ok and update.effective_user.id == await get_friend_id() and ADMIN_USER_ID:
         try:
             usr_label = order_row[2] if order_row else "Order"
             amt_label = f"{order_row[3]:,} R$" if order_row else ""
+            status_tag = "partially fulfilled" if (order_row and order_row[10] == 'PARTIAL') else "completed"
             await context.bot.send_message(
                 chat_id=ADMIN_USER_ID,
-                text=f"✅ <b>Sitt Nyein Aung completed {html.escape(ref_id)}</b> (<code>{html.escape(usr_label)}</code> - {amt_label})",
+                text=f"⚡ <b>Sitt Nyein Aung {status_tag} {html.escape(target_ref)}</b> (<code>{html.escape(usr_label)}</code> - {amt_label})",
                 parse_mode="HTML"
             )
         except Exception:
@@ -2269,13 +2481,13 @@ async def render_orders_table(target, filter_mode: str = "ALL", page: int = 1, i
     page_size = 10
     where_clauses = []
     if filter_mode == "PENDING":
-        where_clauses.append("status IN ('PENDING', 'PREORDER')")
+        where_clauses.append("status IN ('PENDING', 'PREORDER', 'PARTIAL')")
     elif filter_mode == "PLUS":
         where_clauses.append("COALESCE(method, 'GROUP') = 'PLUS'")
     elif filter_mode == "GROUP":
         where_clauses.append("COALESCE(method, 'GROUP') = 'GROUP'")
     elif filter_mode == "UNSETTLED":
-        where_clauses.append("status IN ('PENDING', 'COMPLETED') AND COALESCE(settled, 1) = 0")
+        where_clauses.append("status IN ('PENDING', 'COMPLETED', 'PARTIAL') AND COALESCE(settled, 1) = 0")
 
     where_sql = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
 
@@ -2369,7 +2581,7 @@ async def render_partner_ledger(target, is_edit: bool = False, banner: str = "")
                             ELSE (sale_price - cost_price)
                        END
                    ), 0)
-            FROM orders WHERE status IN ('PENDING', 'COMPLETED') AND COALESCE(settled, 1) = 0 AND COALESCE(paid_to, 'ME') = 'FRIEND'
+            FROM orders WHERE status IN ('PENDING', 'COMPLETED', 'PARTIAL') AND COALESCE(settled, 1) = 0 AND COALESCE(paid_to, 'ME') = 'FRIEND'
         ''')
         f_cnt, f_rbx, f_sale, f_cost, f_profit = await cur_f.fetchone()
 
@@ -2380,7 +2592,7 @@ async def render_partner_ledger(target, is_edit: bool = False, banner: str = "")
                             ELSE cost_price
                        END
                    ), 0)
-            FROM orders WHERE status IN ('PENDING', 'COMPLETED') AND COALESCE(settled, 1) = 0 AND COALESCE(paid_to, 'ME') = 'ME'
+            FROM orders WHERE status IN ('PENDING', 'COMPLETED', 'PARTIAL') AND COALESCE(settled, 1) = 0 AND COALESCE(paid_to, 'ME') = 'ME'
         ''')
         m_cnt, m_rbx, m_sale, m_cost = await cur_m.fetchone()
 
@@ -2452,7 +2664,7 @@ async def cmd_settle(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user.id, update.effective_chat.id):
         return
     async with aiosqlite.connect(DB_PATH) as db:
-        cursor = await db.execute("UPDATE orders SET settled = 1 WHERE status IN ('PENDING', 'COMPLETED') AND COALESCE(settled, 1) = 0")
+        cursor = await db.execute("UPDATE orders SET settled = 1 WHERE status IN ('PENDING', 'COMPLETED', 'PARTIAL') AND COALESCE(settled, 1) = 0")
         count = cursor.rowcount
         await db.execute("INSERT OR REPLACE INTO bot_config (key, value) VALUES ('partner_balance_offset', '0')")
         await db.commit()
@@ -2522,7 +2734,7 @@ async def fetch_period_stats_data(period: str = "TODAY") -> dict:
         comp_cnt, rbx_sold, gross_rev, net_profit = await cur_comp.fetchone()
 
         cur_pend = await db.execute(
-            f"SELECT COUNT(*) FROM orders WHERE status = 'PENDING' AND {where_date}",
+            f"SELECT COUNT(*) FROM orders WHERE status IN ('PENDING', 'PARTIAL') AND {where_date}",
             params,
         )
         pend_cnt = (await cur_pend.fetchone())[0]
@@ -2571,7 +2783,7 @@ def build_command_directory_text() -> str:
         "• <code>/batchsale</code> — Multi-line bulk sale logger\n"
         "• <code>/preorder @tg 500 user</code> — Log Group pre-order\n\n"
         "<b>3. Order Status &amp; Receipts:</b>\n"
-        "• <code>.done [#REF]</code> / <code>/doneall</code> — Complete order &amp; send green banner\n"
+        "• <code>.done [#REF] [amount]</code> / <code>/doneall</code> — Complete order (full or partial R$) &amp; send banner\n"
         "• <code>.hold [#REF] [note]</code> — Put order on-hold &amp; send warning banner\n"
         "• <code>.receipt [#REF]</code> — Send/preview receipt card (e.g. <code>.receipt p 500 user done</code>)\n"
         "• <code>.undo [#REF]</code> | <code>.delete #REF</code> — Revert or delete order\n\n"

@@ -940,7 +940,7 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         if not user_is_admin:
             return
         async with aiosqlite.connect(DB_PATH) as db:
-            cursor = await db.execute("UPDATE orders SET settled = 1 WHERE status IN ('PENDING', 'COMPLETED') AND COALESCE(settled, 1) = 0")
+            cursor = await db.execute("UPDATE orders SET settled = 1 WHERE status IN ('PENDING', 'COMPLETED', 'PARTIAL') AND COALESCE(settled, 1) = 0")
             count = cursor.rowcount
             await db.execute("INSERT OR REPLACE INTO bot_config (key, value) VALUES ('partner_balance_offset', '0')")
             await db.commit()

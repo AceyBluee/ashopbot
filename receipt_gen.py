@@ -270,6 +270,10 @@ body {
     background: #B8EBD0;
     color: #1E563B;
 }
+.badge-partial {
+    background: #BAE6FD;
+    color: #0369A1;
+}
 .badge-pending {
     background: #FDE68A;
     color: #78350F;
@@ -550,6 +554,7 @@ async def _build_receipt_html(
     status_upper = status.upper().replace("-", "_").strip()
     is_hold = status_upper in ("ON_HOLD", "HOLD", "FAILED")
     is_completed = status_upper == "COMPLETED"
+    is_partial = "PARTIAL" in status_upper
 
     if is_hold:
         badge_cls = "badge-onhold"
@@ -560,6 +565,11 @@ async def _build_receipt_html(
         badge_cls = "badge-completed"
         badge_txt = "ORDER COMPLETED"
         ring_stroke = "#4A637A"
+        av_filter = ""
+    elif is_partial:
+        badge_cls = "badge-partial"
+        badge_txt = "PARTIAL DELIVERY"
+        ring_stroke = "#0284C7"
         av_filter = ""
     else:
         badge_cls = "badge-pending"

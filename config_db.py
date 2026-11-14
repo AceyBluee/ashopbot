@@ -138,6 +138,11 @@ async def init_db(application: Application = None):
         if "own_stock" not in columns:
             await db.execute("ALTER TABLE orders ADD COLUMN own_stock INTEGER DEFAULT 0")
             await db.execute("UPDATE orders SET own_stock = 0 WHERE own_stock IS NULL")
+        if "delivered_robux" not in columns:
+            await db.execute("ALTER TABLE orders ADD COLUMN delivered_robux INTEGER DEFAULT 0")
+            await db.execute("UPDATE orders SET delivered_robux = CASE WHEN status = 'COMPLETED' THEN robux_amount ELSE 0 END WHERE delivered_robux IS NULL")
+        if "first_done_time" not in columns:
+            await db.execute("ALTER TABLE orders ADD COLUMN first_done_time TEXT")
 
         await db.execute('''
             CREATE TABLE IF NOT EXISTS user_settings (
@@ -402,7 +407,7 @@ async def get_current_partner_debt(exclude_ref: str = "") -> int:
                 END
             ), 0)
             FROM orders
-            WHERE status IN ('PENDING', 'COMPLETED') AND COALESCE(settled, 1) = 0
+            WHERE status IN ('PENDING', 'COMPLETED', 'PARTIAL') AND COALESCE(settled, 1) = 0
               AND COALESCE(paid_to, 'ME') = 'FRIEND' AND ref_id != ?
         ''', (exclude_ref,))
         f_profit = (await cur_f.fetchone())[0]
@@ -414,7 +419,7 @@ async def get_current_partner_debt(exclude_ref: str = "") -> int:
                 END
             ), 0)
             FROM orders
-            WHERE status IN ('PENDING', 'COMPLETED') AND COALESCE(settled, 1) = 0
+            WHERE status IN ('PENDING', 'COMPLETED', 'PARTIAL') AND COALESCE(settled, 1) = 0
               AND COALESCE(paid_to, 'ME') = 'ME' AND ref_id != ?
         ''', (exclude_ref,))
         m_cost = (await cur_m.fetchone())[0]
