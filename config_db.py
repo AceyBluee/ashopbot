@@ -258,13 +258,12 @@ async def init_db(application: Application = None):
             await db.executemany("INSERT INTO custom_buttons (name, url) VALUES (?, ?)", default_btns)
 
         default_configs = [
-            ('tier1_rate', '57'),
-            ('tier2_rate', '55'),
-            ('tier3_rate', '53'),
-            ('plus_sell_rate', '53'),
+            ('tier1_rate', '59'),
+            ('tier2_rate', '58'),
+            ('tier3_rate', '57'),
             ('plus_buy_rate', '46'),
-            ('gp_sell_rate', '44'),
-            ('gp_buy_rate', '35'),
+            ('gp_sell_rate', '46'),
+            ('gp_buy_rate', '36'),
             ('friend_tg_id', str(FRIEND_USER_ID)),
             ('friend_business_conn_id', ''),
             ('partner_balance_offset', '63400'),
@@ -279,8 +278,6 @@ async def init_db(application: Application = None):
             ('toggle_auto_dispatch_gp_friend', '0'),
             ('toggle_dm_order_receipt', '1'),
             ('toggle_dm_done_message', '1'),
-            ('toggle_auto_vouch', '1'),
-            ('vouch_cooldown_days', '7'),
             ('vouch_group_id', str(COMMUNITY_GROUP_ID) if COMMUNITY_GROUP_ID else '0'),
             ('vouch_post_msg_id', '0'),
             ('vouch_post_url', REVIEW_POST_URL),
@@ -327,7 +324,7 @@ async def get_kpay_label(paid_to: str) -> str:
     return await get_config('my_kpay_name', 'Me')
 
 # ==========================================
-# CUSTOMER PROFILE & VOUCH COOLDOWN HELPERS
+# CUSTOMER PROFILE & VOUCH HISTORY HELPERS
 # ==========================================
 def extract_clean_roblox_names(roblox_user_str: str) -> list[str]:
     if not roblox_user_str or roblox_user_str.strip().upper() == "N/A":
@@ -430,39 +427,6 @@ async def record_customer_completed_order(
                 "last_vouched_at": None,
             }
 
-async def can_prompt_customer_vouch(tg_user_id: int | None) -> bool:
-    if not await is_feature_enabled('toggle_auto_vouch', default='1'):
-        return False
-    if not tg_user_id or int(tg_user_id) <= 0:
-        return False
-
-    uid = int(tg_user_id)
-    async with aiosqlite.connect(DB_PATH) as db:
-        cur = await db.execute("SELECT last_vouched_at FROM customers WHERE tg_user_id = ?", (uid,))
-        row = await cur.fetchone()
-
-    if not row or not row[0]:
-        return True
-
-    try:
-        cooldown_days = float(await get_config('vouch_cooldown_days', '7'))
-    except ValueError:
-        cooldown_days = 7.0
-
-    if cooldown_days <= 0:
-        return True
-
-    try:
-        last_dt = datetime.datetime.fromisoformat(row[0])
-        if last_dt.tzinfo is not None:
-            now_dt = datetime.datetime.now(last_dt.tzinfo)
-        else:
-            now_dt = datetime.datetime.now()
-        elapsed_sec = (now_dt - last_dt).total_seconds()
-        return elapsed_sec >= (cooldown_days * 86400)
-    except Exception:
-        return True
-
 async def record_customer_vouch(
     tg_user_id: int,
     stars: int,
@@ -523,7 +487,7 @@ async def lookup_customer_profile(query_str: str) -> dict | None:
         if not row:
             cur = await db.execute(
                 "SELECT tg_user_id, username, full_name, roblox_usernames, total_orders, total_robux, total_spent_mmk, first_order_at, last_order_at, has_vouched, vouch_count, vouch_stars, vouch_text, last_vouched_at "
-                "FROM customers WHERE LOWER(REPLACE(username, '@', '')) = LOWER(?) LIMIT 1",
+                "FROM customers WHERE LOWER(username) = LOWER(?) LIMIT 1",
                 (q,)
             )
             row = await cur.fetchone()
@@ -567,7 +531,7 @@ async def lookup_customer_profile(query_str: str) -> dict | None:
             SELECT customer, roblox_user, robux_amount, sale_price, start_time, end_time, customer_chat_id
             FROM orders
             WHERE status = 'COMPLETED'
-              AND (LOWER(REPLACE(customer, '@', '')) = LOWER(?) OR LOWER(roblox_user) LIKE ?)
+              AND (LOWER(customer) = LOWER(?) OR LOWER(roblox_user) LIKE ?)
             ORDER BY start_time ASC
         ''', (q, f"%{q.lower()}%"))
         ord_rows = await cur_ord.fetchall()
@@ -709,22 +673,25 @@ async def check_anti_spam(user_id: int, chat_id: int, lang: str, update: Update)
 # ==========================================
 async def calculate_robux_price(amount: int, method: str = "PLUS"):
     if method == "GROUP":
-        gp_sell = float(await get_config('gp_sell_rate', '44'))
+        gp_sell = float(await get_config('gp_sell_rate', '46'))
         return int(round(amount * gp_sell)), gp_sell
 
-    if await is_feature_enabled('toggle_plus_tiered'):
-        t1_rate = float(await get_config('tier1_rate', '57'))
-        t2_rate = float(await get_config('tier2_rate', '55'))
-        t3_rate = float(await get_config('tier3_rate', '53'))
+    t3_rate = float(await get_config('tier3_rate', '57'))
 
-        if amount < 300:
+    if await is_feature_enabled('toggle_plus_tiered'):
+        t1_rate = float(await get_config('tier1_rate', '59'))
+        t2_rate = float(await get_config('tier2_rate', '58'))
+
+        if amount < 200:
             rate = t1_rate
-        elif amount < 500:
+        elif amount < 400:
             rate = t2_rate
+        elif amount < 500:
+            rate = (t2_rate + t3_rate) / 2.0
         else:
             rate = t3_rate
     else:
-        rate = float(await get_config('plus_sell_rate', '53'))
+        rate = t3_rate
 
     total_mmk = int(round(amount * rate))
     return total_mmk, rate
@@ -734,8 +701,8 @@ async def get_method_rates(method: str, amount: int = 500) -> tuple[float, float
         _, sell_r = await calculate_robux_price(amount, "PLUS")
         buy_r = float(await get_config('plus_buy_rate', '46'))
     else:
-        sell_r = float(await get_config('gp_sell_rate', '44'))
-        buy_r = float(await get_config('gp_buy_rate', '35'))
+        sell_r = float(await get_config('gp_sell_rate', '46'))
+        buy_r = float(await get_config('gp_buy_rate', '36'))
     return sell_r, buy_r
 
 def parse_multi_account_tokens(tokens: list[str]) -> tuple[list[tuple[str, int]], int] | None:

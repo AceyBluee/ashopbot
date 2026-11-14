@@ -35,7 +35,6 @@ from config_db import (
     REVIEW_POST_URL,
     admin_forward_cache,
     calculate_robux_price,
-    can_prompt_customer_vouch,
     censor_roblox_name,
     extract_first_url,
     format_debt_equation_line,
@@ -512,7 +511,7 @@ async def dispatch_order_to_friend(
         return False
 
 # ==========================================
-# AUTO-VOUCH & DISCUSSION GROUP REVIEW SYSTEM
+# STAR REVIEW & DISCUSSION GROUP COMMENT SYSTEM
 # ==========================================
 def build_vouch_star_keyboard(ref_id: str | None, review_url: str) -> InlineKeyboardMarkup:
     safe_ref = (ref_id or "NONE").strip()
@@ -599,7 +598,7 @@ async def post_vouch_to_discussion_group(
         try:
             await bot.send_message(
                 chat_id=ADMIN_USER_ID,
-                text=f"🌟 <b>New Customer Vouch Received</b>\n\n{comment_html}\n\n{status_note}",
+                text=f"🌟 <b>New Customer Review Received</b>\n\n{comment_html}\n\n{status_note}",
                 parse_mode="HTML",
                 disable_web_page_preview=True,
             )
@@ -691,23 +690,15 @@ async def handle_vouch_callback(query, context: ContextTypes.DEFAULT_TYPE) -> bo
         markup = build_vouch_followup_keyboard(stars, ref_id or "NONE", review_url)
 
         try:
-            if b_conn_id and msg:
-                await context.bot.edit_message_text(
-                    chat_id=chat_id,
-                    message_id=msg.message_id,
-                    text=followup_text,
-                    parse_mode="HTML",
-                    reply_markup=markup,
-                    business_connection_id=b_conn_id,
-                    link_preview_options=LinkPreviewOptions(is_disabled=True)
-                )
-            else:
-                await query.edit_message_text(
-                    text=followup_text,
-                    parse_mode="HTML",
-                    reply_markup=markup,
-                    link_preview_options=LinkPreviewOptions(is_disabled=True)
-                )
+            edit_kwargs = {
+                "text": followup_text,
+                "parse_mode": "HTML",
+                "reply_markup": markup,
+                "disable_web_page_preview": True,
+            }
+            if b_conn_id:
+                edit_kwargs["business_connection_id"] = b_conn_id
+            await query.edit_message_text(**edit_kwargs)
         except Exception as e_edit:
             print(f"[VOUCH STAR EDIT ERR] {e_edit}")
             try:
@@ -766,116 +757,20 @@ async def handle_vouch_callback(query, context: ContextTypes.DEFAULT_TYPE) -> bo
         )
         view_markup = InlineKeyboardMarkup([[InlineKeyboardButton("💬 View Reviews", url=review_url)]])
         try:
-            if b_conn_id and msg:
-                await context.bot.edit_message_text(
-                    chat_id=chat_id,
-                    message_id=msg.message_id,
-                    text=done_thanks,
-                    parse_mode="HTML",
-                    reply_markup=view_markup,
-                    business_connection_id=b_conn_id,
-                    link_preview_options=LinkPreviewOptions(is_disabled=True)
-                )
-            else:
-                await query.edit_message_text(
-                    text=done_thanks,
-                    parse_mode="HTML",
-                    reply_markup=view_markup,
-                    link_preview_options=LinkPreviewOptions(is_disabled=True)
-                )
+            edit_kwargs = {
+                "text": done_thanks,
+                "parse_mode": "HTML",
+                "reply_markup": view_markup,
+                "disable_web_page_preview": True,
+            }
+            if b_conn_id:
+                edit_kwargs["business_connection_id"] = b_conn_id
+            await query.edit_message_text(**edit_kwargs)
         except Exception:
             pass
         return True
 
     return False
-
-
-async def handle_vouch_text_review(
-    bot,
-    chat_id: int,
-    sender_id: int,
-    text: str,
-    b_conn_id: str = None,
-    from_user=None,
-) -> bool:
-    f_id = await get_friend_id()
-    if chat_id not in pending_vouch_reviews or sender_id in (ADMIN_USER_ID, f_id):
-        return False
-
-    v_state = pending_vouch_reviews.get(chat_id)
-    if not v_state:
-        return False
-
-    if time.time() > v_state.get("expires_at", 0):
-        pending_vouch_reviews.pop(chat_id, None)
-        return False
-
-    if text.startswith(".") or text.startswith("/"):
-        return False
-
-    pending_vouch_reviews.pop(chat_id, None)
-    stars = v_state.get("stars", 5)
-    b_uid = getattr(from_user, "id", None) or v_state.get("buyer_uid") or chat_id
-    b_uname = (getattr(from_user, "username", None) or "") or v_state.get("buyer_username", "")
-    b_fname = (
-        f"{getattr(from_user, 'first_name', '') or ''} {getattr(from_user, 'last_name', '') or ''}".strip()
-        or v_state.get("buyer_name", "")
-    )
-
-    await record_customer_vouch(
-        tg_user_id=b_uid,
-        stars=stars,
-        review_text=text,
-        username=b_uname,
-        full_name=b_fname,
-    )
-    await post_vouch_to_discussion_group(
-        bot,
-        stars=stars,
-        review_text=text,
-        buyer_uid=b_uid,
-        buyer_username=b_uname,
-        buyer_name=b_fname,
-        robux_amount=v_state.get("robux_amount", 0),
-        method=v_state.get("method", "PLUS"),
-    )
-
-    review_url = await get_config('vouch_post_url', REVIEW_POST_URL) or REVIEW_POST_URL
-    star_icons = "⭐" * stars
-    thanks_msg = (
-        f"💖 <b>Review ပေးပို့ပြီးပါပြီ ({star_icons})!</b>\n\n"
-        "အချိန်ပေးပြီး Review ရေးပေးသည့်အတွက် အထူးကျေးဇူးတင်ပါတယ်ဗျ 🙏"
-    )
-    view_markup = InlineKeyboardMarkup([[InlineKeyboardButton("💬 View Reviews", url=review_url)]])
-
-    prompt_mid = v_state.get("prompt_msg_id")
-    if prompt_mid:
-        try:
-            markup_kwargs = {
-                "chat_id": chat_id,
-                "message_id": prompt_mid,
-                "reply_markup": None,
-            }
-            if b_conn_id:
-                markup_kwargs["business_connection_id"] = b_conn_id
-            await bot.edit_message_reply_markup(**markup_kwargs)
-        except Exception:
-            pass
-
-    try:
-        send_kwargs = {
-            "chat_id": chat_id,
-            "text": thanks_msg,
-            "parse_mode": "HTML",
-            "reply_markup": view_markup,
-            "link_preview_options": LinkPreviewOptions(is_disabled=True),
-        }
-        if b_conn_id:
-            send_kwargs["business_connection_id"] = b_conn_id
-        await bot.send_message(**send_kwargs)
-    except Exception:
-        pass
-    return True
 
 
 async def cmd_setvouchpost(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -898,7 +793,7 @@ async def cmd_setvouchpost(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await set_config('vouch_post_msg_id', str(target_msg_id))
 
     await msg.reply_text(
-        "✅ <b>Auto-Vouch Comment Thread Linked!</b>\n\n"
+        "✅ <b>Review Comment Thread Linked!</b>\n\n"
         f"• <b>Discussion Group ID:</b> <code>{grp_id}</code>\n"
         f"• <b>Review Post Message ID:</b> <code>{target_msg_id}</code>\n\n"
         "All customer star ratings &amp; quotes will now post as replies under this thread.",
@@ -938,48 +833,21 @@ async def send_customer_done_review_message(
             if ADMIN_USER_ID:
                 await bot.send_message(chat_id=ADMIN_USER_ID, text=f"⚠️ Done Banner Image Error: <code>{html.escape(str(e_img))}</code>", parse_mode="HTML")
 
-    eligible_to_vouch = await can_prompt_customer_vouch(chat_id)
     review_url = await get_config('vouch_post_url', REVIEW_POST_URL) or REVIEW_POST_URL
-
-    if eligible_to_vouch:
-        raw_template = await get_config('order_done_text', DEFAULT_DONE_MESSAGE)
-        # Strip any legacy raw review URL line if inline buttons are active so message stays clean
-        cleaned_lines = [
-            ln for ln in raw_template.splitlines()
-            if "t.me/AShopAcey/17" not in ln and (not review_url or review_url not in ln)
-        ]
-        final_html = render_custom_emojis("\n".join(cleaned_lines).strip() or DEFAULT_DONE_MESSAGE)
-        markup = build_vouch_star_keyboard(ref_id, review_url)
-
-        try:
-            kwargs = {
-                "chat_id": chat_id,
-                "text": final_html,
-                "parse_mode": "HTML",
-                "reply_markup": markup,
-                "disable_web_page_preview": True,
-            }
-            if b_conn_id:
-                kwargs["business_connection_id"] = b_conn_id
-            await bot.send_message(**kwargs)
-            return True
-        except Exception as e:
-            print(f"[DONE VOUCH PROMPT ERR] {e}")
-            return False
-
-    # Repeat customer still within 7-day vouch cooldown -> clean thank-you without vouch prompt
-    tot_orders = int(cust_profile.get("total_orders", 0)) if cust_profile else 0
-    loyalty_note = f"\n✨ <i>AShop Repeat Buyer • Order #{tot_orders}</i>" if tot_orders > 1 else ""
-    repeat_thanks_html = (
-        "Order လုပ်ဆောင်ပြီးပါပြီ ✔️ ထပ်မံဝယ်ယူအားပေးမှုအတွက် အထူးကျေးဇူးတင်ပါတယ်ဗျ ❤️"
-        f"{loyalty_note}"
-    )
+    raw_template = await get_config('order_done_text', DEFAULT_DONE_MESSAGE)
+    cleaned_lines = [
+        ln for ln in raw_template.splitlines()
+        if "t.me/AShopAcey/17" not in ln and (not review_url or review_url not in ln)
+    ]
+    final_html = render_custom_emojis("\n".join(cleaned_lines).strip() or DEFAULT_DONE_MESSAGE)
+    markup = build_vouch_star_keyboard(ref_id, review_url)
 
     try:
         kwargs = {
             "chat_id": chat_id,
-            "text": repeat_thanks_html,
+            "text": final_html,
             "parse_mode": "HTML",
+            "reply_markup": markup,
             "disable_web_page_preview": True,
         }
         if b_conn_id:
@@ -987,7 +855,7 @@ async def send_customer_done_review_message(
         await bot.send_message(**kwargs)
         return True
     except Exception as e:
-        print(f"[REPEAT DONE MSG ERR] {e}")
+        print(f"[DONE REVIEW MSG ERR] {e}")
         return False
 
 async def send_customer_partial_message(
@@ -1350,7 +1218,7 @@ def format_customer_profile_html(prof: dict) -> str:
             short_q = v_text[:90] + ("..." if len(v_text) > 90 else "")
             vouch_line += f'\n  <i>"{html.escape(short_q)}"</i>'
     else:
-        vouch_line = "Not vouched yet"
+        vouch_line = "No review yet"
 
     return (
         f"👤 <b>AShop Customer Profile</b>\n"
@@ -1364,7 +1232,7 @@ def format_customer_profile_html(prof: dict) -> str:
         f"• <b>Total Robux:</b> {tot_rbx:,} R$\n"
         f"• <b>Total Spent:</b> {tot_mmk:,} MMK (Avg: {avg_mmk:,} Ks)\n"
         f"• <b>Active:</b> {first_dt} → {last_dt}\n\n"
-        f"🌟 <b>Vouch Status:</b> {vouch_line}"
+        f"🌟 <b>Review Status:</b> {vouch_line}"
     )
 
 
@@ -1395,21 +1263,29 @@ async def cmd_customer_lookup(update: Update, context: ContextTypes.DEFAULT_TYPE
 # DM SELF-SERVICE MENU & BUSINESS DM HANDLER
 # ==========================================
 async def build_dm_self_service_menu(mode: str = "MAIN"):
-    t1 = await get_config('tier1_rate', '57')
-    t2 = await get_config('tier2_rate', '55')
-    t3 = await get_config('tier3_rate', '53')
-    gp_sell = await get_config('gp_sell_rate', '44')
+    t1_f = float(await get_config('tier1_rate', '59'))
+    t2_f = float(await get_config('tier2_rate', '58'))
+    t3_f = float(await get_config('tier3_rate', '57'))
+    t2_5_f = (t2_f + t3_f) / 2.0
+    gp_sell = await get_config('gp_sell_rate', '46')
 
     if mode == "PLUS_PRICES":
+        p100 = int(round(100 * t1_f))
+        p200 = int(round(200 * t2_f))
+        p300 = int(round(300 * t2_f))
+        p400 = int(round(400 * t2_5_f))
+        p500 = int(round(500 * t3_f))
+        p1000 = int(round(1000 * t3_f))
+
         text = (
             "⚡ <b>Roblox Plus Transfer ဈေးနှုန်းများ</b>\n\n"
-            f"• 100 – 299 R$: 1 R$ = <b>{t1} Ks</b>\n"
-            f"• 300 – 499 R$: 1 R$ = <b>{t2} Ks</b>\n"
-            f"• 500+ R$: 1 R$ = <b>{t3} Ks</b>\n\n"
-            "• 100 R$ = " + f"{100*int(float(t1)):,} Ks\n"
-            "• 300 R$ = " + f"{300*int(float(t2)):,} Ks\n"
-            "• 500 R$ = " + f"{500*int(float(t3)):,} Ks\n"
-            "• 1,000 R$ = " + f"{1000*int(float(t3)):,} Ks"
+            f"• 100 R$ = <b>{p100:,} Ks</b>\n"
+            f"• 200 R$ = <b>{p200:,} Ks</b>\n"
+            f"• 300 R$ = <b>{p300:,} Ks</b>\n"
+            f"• 400 R$ = <b>{p400:,} Ks</b>\n"
+            f"• 500 R$ = <b>{p500:,} Ks</b>\n"
+            f"• 1,000 R$ = <b>{p1000:,} Ks</b>\n\n"
+            "💡 <i>စိတ်ကြိုက် Robux ပမာဏ (100+ R$) လည်း ဝယ်ယူရရှိနိုင်ပါသည်။</i>"
         )
     elif mode == "GROUP_PRICES":
         text = (
@@ -1464,8 +1340,70 @@ async def handle_business_message(update: Update, context: ContextTypes.DEFAULT_
     text = msg.text.strip()
 
     # Intercept customer's plain-text review message after tapping 1..5 stars
-    if msg.chat and await handle_vouch_text_review(context.bot, msg.chat.id, sender_id, text, b_conn_id=b_conn_id, from_user=msg.from_user):
-        return
+    if msg.chat and msg.chat.id in pending_vouch_reviews and sender_id not in (ADMIN_USER_ID, f_id):
+        v_state = pending_vouch_reviews.get(msg.chat.id)
+        if v_state and time.time() > v_state.get("expires_at", 0):
+            pending_vouch_reviews.pop(msg.chat.id, None)
+        elif v_state and not (text.startswith(".") or text.startswith("/")):
+            pending_vouch_reviews.pop(msg.chat.id, None)
+            stars = v_state["stars"]
+            b_uid = msg.from_user.id or v_state.get("buyer_uid") or msg.chat.id
+            b_uname = (msg.from_user.username or "") or v_state.get("buyer_username", "")
+            b_fname = (
+                f"{msg.from_user.first_name or ''} {msg.from_user.last_name or ''}".strip()
+                or v_state.get("buyer_name", "")
+            )
+
+            await record_customer_vouch(
+                tg_user_id=b_uid,
+                stars=stars,
+                review_text=text,
+                username=b_uname,
+                full_name=b_fname,
+            )
+            await post_vouch_to_discussion_group(
+                context.bot,
+                stars=stars,
+                review_text=text,
+                buyer_uid=b_uid,
+                buyer_username=b_uname,
+                buyer_name=b_fname,
+                robux_amount=v_state.get("robux_amount", 0),
+                method=v_state.get("method", "PLUS"),
+            )
+
+            review_url = await get_config('vouch_post_url', REVIEW_POST_URL) or REVIEW_POST_URL
+            star_icons = "⭐" * stars
+            thanks_msg = (
+                f"💖 <b>Review ပေးပို့ပြီးပါပြီ ({star_icons})!</b>\n\n"
+                "အချိန်ပေးပြီး Review ရေးပေးသည့်အတွက် အထူးကျေးဇူးတင်ပါတယ်ဗျ 🙏"
+            )
+            view_markup = InlineKeyboardMarkup([[InlineKeyboardButton("💬 View Reviews", url=review_url)]])
+
+            prompt_mid = v_state.get("prompt_msg_id")
+            if prompt_mid:
+                try:
+                    await context.bot.edit_message_reply_markup(
+                        chat_id=msg.chat.id,
+                        message_id=prompt_mid,
+                        reply_markup=None,
+                        business_connection_id=b_conn_id,
+                    )
+                except Exception:
+                    pass
+
+            try:
+                await context.bot.send_message(
+                    chat_id=msg.chat.id,
+                    text=thanks_msg,
+                    parse_mode="HTML",
+                    reply_markup=view_markup,
+                    business_connection_id=b_conn_id,
+                    disable_web_page_preview=True,
+                )
+            except Exception:
+                pass
+            return
 
     if not (text.startswith(".") or text.startswith("/")):
         return
@@ -1753,20 +1691,33 @@ async def handle_business_message(update: Update, context: ContextTypes.DEFAULT_
         await render_admin_settings(_DummyTarget(), is_edit=False)
         return
 
-    if cmd == ".setrate" and len(args) >= 3:
+    if cmd == ".setrate":
         await _del_trigger()
+        if len(args) < 3:
+            await _send_in_dm("⚠️ <b>Usage:</b> <code>.setrate 59 58 57 [buy_cost]</code>")
+            return
         await set_config('tier1_rate', str(args[0]))
         await set_config('tier2_rate', str(args[1]))
         await set_config('tier3_rate', str(args[2]))
-        await _send_in_dm(f"✅ Plus Tiers: {args[0]} / {args[1]} / {args[2]} Ks")
+        cost_str = ""
+        if len(args) >= 4:
+            await set_config('plus_buy_rate', str(args[3]))
+            cost_str = f" | Buy Cost: {args[3]} Ks"
+        await _send_in_dm(f"✅ Plus Tiers: {args[0]} / {args[1]} / {args[2]} Ks{cost_str}")
         return
 
-    if cmd == ".setplus" and len(args) >= 2:
+    if cmd == ".setplus":
         await _del_trigger()
-        await set_config('plus_sell_rate', str(args[0]))
-        await set_config('plus_buy_rate', str(args[1]))
-        await set_config('tier3_rate', str(args[0]))
-        await _send_in_dm(f"✅ Plus Base: {args[0]} Ks | Buy Cost: {args[1]} Ks")
+        if not args:
+            await _send_in_dm("⚠️ <b>Usage:</b> <code>.setplus &lt;buy_cost&gt;</code> (or <code>.setplus &lt;base_rate&gt; &lt;buy_cost&gt;</code>)")
+            return
+        if len(args) == 1:
+            await set_config('plus_buy_rate', str(args[0]))
+            await _send_in_dm(f"✅ Plus Buy Cost: {args[0]} Ks")
+        else:
+            await set_config('tier3_rate', str(args[0]))
+            await set_config('plus_buy_rate', str(args[1]))
+            await _send_in_dm(f"✅ Plus Base: {args[0]} Ks | Buy Cost: {args[1]} Ks")
         return
 
     if cmd == ".setgp" and len(args) >= 2:
@@ -1903,8 +1854,8 @@ async def handle_business_message(update: Update, context: ContextTypes.DEFAULT_
 
         async with aiosqlite.connect(DB_PATH) as db:
             cursor = await db.execute(
-                "SELECT ref_id FROM orders WHERE (customer_chat_id = ? OR customer = ? OR customer = ?) AND status IN ('PENDING', 'PARTIAL') ORDER BY start_time ASC LIMIT 1",
-                (customer_chat.id, customer_handle, f"@{customer_handle}")
+                "SELECT ref_id FROM orders WHERE (customer_chat_id = ? OR customer = ?) AND status IN ('PENDING', 'PARTIAL') ORDER BY start_time ASC LIMIT 1",
+                (customer_chat.id, customer_handle)
             )
             row = await cursor.fetchone()
         if row:
@@ -3366,8 +3317,8 @@ def build_command_directory_text() -> str:
         "• <code>/setdebt 63.4k</code> | <code>/settle</code> — Adjust debt base or settle balance to 0\n\n"
         "<b>5. Rates, Settings &amp; Tools:</b>\n"
         "• <code>/settings</code> — Admin Control Center (toggles, rates, templates)\n"
-        "• <code>/setvouchpost</code> — Reply to review post in discussion group to link auto-vouches\n"
-        "• <code>/setrate 57 55 53</code> | <code>/setplus 53 46</code> | <code>/setgp 44 35</code>\n"
+        "• <code>/setvouchpost</code> — Reply to review post in discussion group to link star reviews\n"
+        "• <code>/setrate 59 58 57 [cost]</code> | <code>/setplus 57 46</code> | <code>/setgp 46 36</code>\n"
         "• <code>.scan</code> — OCR scan KPay receipt &amp; check duplicate Txn ID\n"
         "• <code>.menu</code> | <code>.guide</code> — Send self-service menu or Plus guide in DM\n"
         "• <code>/post</code> | <code>/buttons</code> | <code>/emoji</code> | <code>/export</code> | <code>/backup</code>"
@@ -3446,25 +3397,24 @@ async def render_admin_settings(target, is_edit=False):
     t_gp_dispatch = "🟢" if await get_config('toggle_auto_dispatch_gp_friend', '0') == '1' else "🔴"
     t_dm_rec = "🟢" if await get_config('toggle_dm_order_receipt', '1') == '1' else "🔴"
     t_dm_done = "🟢" if await get_config('toggle_dm_done_message', '1') == '1' else "🔴"
-    t_vouch = "🟢" if await get_config('toggle_auto_vouch', '1') == '1' else "🔴"
 
     def_col = await get_config('default_payment_collector', 'FRIEND')
     kpay_label = await get_kpay_label(def_col)
     curr_debt = await get_current_partner_debt()
 
-    t1 = await get_config('tier1_rate', '57')
-    t2 = await get_config('tier2_rate', '55')
-    t3 = await get_config('tier3_rate', '53')
+    t1 = await get_config('tier1_rate', '59')
+    t2 = await get_config('tier2_rate', '58')
+    t3 = await get_config('tier3_rate', '57')
     plus_buy = await get_config('plus_buy_rate', '46')
-    gp_sell = await get_config('gp_sell_rate', '44')
-    gp_buy = await get_config('gp_buy_rate', '35')
+    gp_sell = await get_config('gp_sell_rate', '46')
+    gp_buy = await get_config('gp_buy_rate', '36')
 
     msg = (
         "⚙️ <b>AShop Control Center</b>\n\n"
         f"• <b>Active KPay:</b> <code>kpay - {html.escape(kpay_label)}</code>\n"
         f"• <b>Current Debt:</b> <code>{curr_debt:,} MMK</code>\n"
         f"• <b>Debt Tracking:</b> {'ON 🟢' if t_ledger == '🟢' else 'OFF 🔴'} | <b>Own Stock:</b> {'ON 🟢' if t_own_stock == '🟢' else 'OFF 🔴'}\n"
-        f"• <b>Plus Tiers (100/300/500+):</b> {t1} / {t2} / {t3} Ks (Cost: {plus_buy} Ks)\n"
+        f"• <b>Plus Tiers (100/200/500+):</b> {t1} / {t2} / {t3} Ks (Cost: {plus_buy} Ks)\n"
         f"• <b>Group (Sell/Buy):</b> {gp_sell} / {gp_buy} Ks"
     )
 
@@ -3487,17 +3437,14 @@ async def render_admin_settings(target, is_edit=False):
         ],
         [
             InlineKeyboardButton(f"🧾 DM Receipt: {t_dm_rec}", callback_data="tgl_toggle_dm_order_receipt"),
-            InlineKeyboardButton(f"⭐ DM Done Msg: {t_dm_done}", callback_data="tgl_toggle_dm_done_message")
+            InlineKeyboardButton(f"⭐ DM Review Msg: {t_dm_done}", callback_data="tgl_toggle_dm_done_message")
         ],
         [
-            InlineKeyboardButton(f"🌟 Auto Vouch (7d): {t_vouch}", callback_data="tgl_toggle_auto_vouch"),
-            InlineKeyboardButton("✏️ Debt Base", callback_data="cfg_prompt:DEBT")
+            InlineKeyboardButton("✏️ Debt Base", callback_data="cfg_prompt:DEBT"),
+            InlineKeyboardButton("✏️ KPay Names", callback_data="cfg_prompt:KPAY_NAMES")
         ],
         [
-            InlineKeyboardButton("✏️ KPay Names", callback_data="cfg_prompt:KPAY_NAMES"),
-            InlineKeyboardButton("✏️ Plus Tiers", callback_data="cfg_prompt:PLUS_TIERS")
-        ],
-        [
+            InlineKeyboardButton("✏️ Plus Tiers", callback_data="cfg_prompt:PLUS_TIERS"),
             InlineKeyboardButton("✏️ Plus Cost", callback_data="cfg_prompt:PLUS_COST"),
             InlineKeyboardButton("✏️ Group Rates", callback_data="cfg_prompt:GP_RATES")
         ],
@@ -3549,19 +3496,22 @@ async def cmd_rates(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def cmd_setplus(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user.id, update.effective_chat.id):
         return
-    if len(context.args) < 2:
-        await update.message.reply_text("⚠️ <b>Usage:</b> <code>/setplus 53 46</code>", parse_mode="HTML")
+    if not context.args or len(context.args) < 1:
+        await update.message.reply_text("⚠️ <b>Usage:</b> <code>/setplus &lt;buy_cost&gt;</code> (or <code>/setplus &lt;base_rate&gt; &lt;buy_cost&gt;</code>)", parse_mode="HTML")
         return
-    await set_config('plus_sell_rate', str(context.args[0]))
-    await set_config('plus_buy_rate', str(context.args[1]))
-    await set_config('tier3_rate', str(context.args[0]))
-    await update.message.reply_text(f"✅ Plus Base: {context.args[0]} Ks | Buy Cost: {context.args[1]} Ks", parse_mode="HTML")
+    if len(context.args) == 1:
+        await set_config('plus_buy_rate', str(context.args[0]))
+        await update.message.reply_text(f"✅ Plus Buy Cost: {context.args[0]} Ks", parse_mode="HTML")
+    else:
+        await set_config('tier3_rate', str(context.args[0]))
+        await set_config('plus_buy_rate', str(context.args[1]))
+        await update.message.reply_text(f"✅ Plus Base: {context.args[0]} Ks | Buy Cost: {context.args[1]} Ks", parse_mode="HTML")
 
 async def cmd_setgp(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user.id, update.effective_chat.id):
         return
     if len(context.args) < 2:
-        await update.message.reply_text("⚠️ <b>Usage:</b> <code>/setgp 44 35</code>", parse_mode="HTML")
+        await update.message.reply_text("⚠️ <b>Usage:</b> <code>/setgp 46 36</code>", parse_mode="HTML")
         return
     await set_config('gp_sell_rate', str(context.args[0]))
     await set_config('gp_buy_rate', str(context.args[1]))
@@ -3571,12 +3521,16 @@ async def cmd_setrate(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user.id, update.effective_chat.id):
         return
     if len(context.args) < 3:
-        await update.message.reply_text("⚠️ <b>Usage:</b> <code>/setrate 57 55 53</code>", parse_mode="HTML")
+        await update.message.reply_text("⚠️ <b>Usage:</b> <code>/setrate 59 58 57 [buy_cost]</code>", parse_mode="HTML")
         return
     await set_config('tier1_rate', str(context.args[0]))
     await set_config('tier2_rate', str(context.args[1]))
     await set_config('tier3_rate', str(context.args[2]))
-    await update.message.reply_text(f"✅ Plus Tiers: {context.args[0]} / {context.args[1]} / {context.args[2]} Ks", parse_mode="HTML")
+    cost_str = ""
+    if len(context.args) >= 4:
+        await set_config('plus_buy_rate', str(context.args[3]))
+        cost_str = f" | Buy Cost: {context.args[3]} Ks"
+    await update.message.reply_text(f"✅ Plus Tiers: {context.args[0]} / {context.args[1]} / {context.args[2]} Ks{cost_str}", parse_mode="HTML")
 
 async def cmd_setfriend(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user.id, update.effective_chat.id):

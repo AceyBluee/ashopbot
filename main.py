@@ -106,7 +106,6 @@ from orders_crm import (
     handle_business_message,
     handle_forwarded_customer_message,
     handle_vouch_callback,
-    handle_vouch_text_review,
     parse_quick_forward_code,
     render_admin_settings,
     render_orders_table,
@@ -144,7 +143,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "Bot is operational and listening to <b>Telegram Business DMs</b>.\n\n"
             f"• <b>Active KPay:</b> <code>kpay - {html.escape(kpay_lbl)}</code>\n"
             f"• <b>Partner Debt:</b> <code>{curr_debt:,} MMK</code>\n"
-            f"• <b>Plus Rates (100/300/500+):</b> {t1} / {t2} / {t3} Ks (Cost: {plus_cost} Ks)\n"
+            f"• <b>Plus Rates (100/200/500+):</b> {t1} / {t2} / {t3} Ks (Cost: {plus_cost} Ks)\n"
             f"• <b>Group Rates (Sell/Buy):</b> {gp_sell} / {gp_cost} Ks\n\n"
             "<b>Quick Commands:</b>\n"
             "• <code>/admin</code> | <code>/stats</code> — Complete command directory\n"
@@ -536,9 +535,6 @@ async def handle_user_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.message
     raw_text = msg.text.strip()
 
-    if await handle_vouch_text_review(context.bot, chat_id, user_id, raw_text, from_user=update.effective_user):
-        return
-
     state_info = user_states.get(user_id)
     if state_info and is_admin(user_id, chat_id):
         current_state = state_info.get("state")
@@ -564,10 +560,13 @@ async def handle_user_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await set_config('tier1_rate', pts[0])
                 await set_config('tier2_rate', pts[1])
                 await set_config('tier3_rate', pts[2])
-                await set_config('plus_sell_rate', pts[2])
-                await msg.reply_text(f"✅ Plus Tiers updated: <code>{pts[0]} / {pts[1]} / {pts[2]} Ks</code>", parse_mode="HTML")
+                cost_info = ""
+                if len(pts) >= 4:
+                    await set_config('plus_buy_rate', pts[3])
+                    cost_info = f" | Buy Cost: <code>{pts[3]} Ks</code>"
+                await msg.reply_text(f"✅ Plus Tiers updated: <code>{pts[0]} / {pts[1]} / {pts[2]} Ks</code>{cost_info}", parse_mode="HTML")
             else:
-                await msg.reply_text("❌ Send 3 numbers (e.g. <code>57 55 53</code>).", parse_mode="HTML")
+                await msg.reply_text("❌ Send 3 numbers (e.g. <code>59 58 57</code>) or 4 with buy cost (e.g. <code>59 58 57 46</code>).", parse_mode="HTML")
             return
 
         elif current_state == "WAITING_SET_PLUS_COST":

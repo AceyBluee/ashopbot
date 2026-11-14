@@ -46,23 +46,26 @@ async def estimate_robux_from_mmk(mmk_amount: int, method: str = "PLUS") -> int:
     if mmk_amount <= 0:
         return 0
     if method == "GROUP":
-        gp_sell = float(await get_config("gp_sell_rate", "44"))
+        gp_sell = float(await get_config("gp_sell_rate", "46"))
         return int(round(mmk_amount / gp_sell)) if gp_sell > 0 else 0
 
+    t3 = float(await get_config("tier3_rate", "57"))
+
     if await is_feature_enabled("toggle_plus_tiered"):
-        t1 = float(await get_config("tier1_rate", "56"))
-        t2 = float(await get_config("tier2_rate", "54"))
-        t3 = float(await get_config("tier3_rate", "52"))
+        t1 = float(await get_config("tier1_rate", "59"))
+        t2 = float(await get_config("tier2_rate", "58"))
+        t2_5 = (t2 + t3) / 2.0
 
         if mmk_amount >= 500 * t3:
-            return int(round(mmk_amount / t3))
-        elif mmk_amount >= 300 * t2:
-            return int(round(mmk_amount / t2))
+            return int(round(mmk_amount / t3)) if t3 > 0 else 0
+        elif mmk_amount >= 400 * t2_5:
+            return int(round(mmk_amount / t2_5)) if t2_5 > 0 else 0
+        elif mmk_amount >= 200 * t2:
+            return int(round(mmk_amount / t2)) if t2 > 0 else 0
         else:
-            return int(round(mmk_amount / t1))
+            return int(round(mmk_amount / t1)) if t1 > 0 else 0
     else:
-        flat_r = float(await get_config("plus_sell_rate", "52"))
-        return int(round(mmk_amount / flat_r)) if flat_r > 0 else 0
+        return int(round(mmk_amount / t3)) if t3 > 0 else 0
 
 def scan_kpay_receipt_bytes(image_bytes: bytes) -> dict:
     """
