@@ -10,8 +10,6 @@ from telegram import (
     InlineQueryResultArticle,
     InputMediaPhoto,
     InputTextMessageContent,
-    KeyboardButton,
-    ReplyKeyboardMarkup,
     Update,
 )
 from telegram.ext import (
@@ -68,6 +66,7 @@ from orders_crm import (
     cmd_backup,
     cmd_batchsale,
     cmd_check,
+    cmd_customer_lookup,
     cmd_delete,
     cmd_done,
     cmd_doneall,
@@ -94,6 +93,7 @@ from orders_crm import (
     cmd_setrate,
     cmd_settings,
     cmd_settle,
+    cmd_setvouchpost,
     cmd_stats,
     cmd_today,
     cmd_undo,
@@ -105,6 +105,8 @@ from orders_crm import (
     fetch_period_stats_data,
     handle_business_message,
     handle_forwarded_customer_message,
+    handle_vouch_callback,
+    handle_vouch_text_review,
     parse_quick_forward_code,
     render_admin_settings,
     render_orders_table,
@@ -145,11 +147,11 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"• <b>Plus Rates (100/300/500+):</b> {t1} / {t2} / {t3} Ks (Cost: {plus_cost} Ks)\n"
             f"• <b>Group Rates (Sell/Buy):</b> {gp_sell} / {gp_cost} Ks\n\n"
             "<b>Quick Commands:</b>\n"
-            "• <code>/admin</code> — Complete command directory\n"
+            "• <code>/admin</code> | <code>/stats</code> — Complete command directory\n"
+            "• <code>/today</code> — Interactive visual dashboard\n"
             "• <code>/pending</code> — View active pending orders\n"
             "• <code>/orders</code> — Interactive orders table\n"
-            "• <code>/settings</code> — Admin Control Center\n"
-            "• <code>/today</code> — Interactive visual dashboard | <code>/stats</code> — Command directory"
+            "• <code>/settings</code> — Admin Control Center"
         )
         await update.message.reply_text(msg, parse_mode="HTML")
         return
@@ -244,6 +246,11 @@ async def cmd_emoji(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("\n".join(lines), parse_mode="HTML")
 
 async def handle_inline_query(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    iq_user_id = update.inline_query.from_user.id
+    if not await is_friend_or_admin(iq_user_id, iq_user_id):
+        await update.inline_query.answer([], cache_time=60)
+        return
+
     query = update.inline_query.query.strip().replace(",", "").replace("R$", "")
     results = []
 
@@ -529,6 +536,9 @@ async def handle_user_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.message
     raw_text = msg.text.strip()
 
+    if await handle_vouch_text_review(context.bot, chat_id, user_id, raw_text, from_user=update.effective_user):
+        return
+
     state_info = user_states.get(user_id)
     if state_info and is_admin(user_id, chat_id):
         current_state = state_info.get("state")
@@ -750,7 +760,6 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
     user_id = query.from_user.id
     chat_id = query.message.chat_id if query.message else user_id
     data = query.data
-    lang = await get_user_lang(user_id)
     user_is_admin = is_admin(user_id, chat_id)
     user_is_partner = await is_friend_or_admin(user_id, chat_id)
 
@@ -765,6 +774,9 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             await query.edit_message_text(m_text, parse_mode="HTML", reply_markup=m_markup)
         except Exception:
             pass
+        return
+
+    if await handle_vouch_callback(query, context):
         return
 
     if data.startswith("stats_view:"):
@@ -1114,38 +1126,9 @@ async def cmd_admin(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     chat_id = update.effective_chat.id
     if not is_admin(user_id, chat_id):
-        btn = InlineKeyboardMarkup([[InlineKeyboardButton("💬 Chat with Admin (@aceyredd)", url=ADMIN_DM_URL)]])
-        await update.message.reply_text(
-            "🔒 <b>Admin Access Required</b>\n\n"
-            "This command is restricted to store administrators.\n"
-            f"For inquiries or purchases, please contact: <a href='{ADMIN_DM_URL}'>@aceyredd</a>",
-            parse_mode="HTML",
-            reply_markup=btn
-        )
         return
 
-    admin_text = (
-        "⚙️ <b>AShop Admin Command Directory</b>\n\n"
-        "<b>1. In Any DM (Use <code>.cmd</code> or <code>/cmd</code>):</b>\n"
-        "• <code>.p200</code> / <code>.g500</code> — Instant price quote in chat\n"
-        "• <code>.p 100 user [paid] [cost]</code> — Pending Plus order\n"
-        "• <code>.g 100 user [paid] [cost]</code> — Pending Group order (handled by you by default)\n"
-        "• <code>.p u1:200 u2:300</code> — Multi-account Plus order\n"
-        "• <code>.ps 100 user [paid] [cost]</code> — Silent Plus sale\n"
-        "• <code>.receipt [#REF]</code> — Send/resend avatar receipt banner in customer DM\n"
-        "• <code>.done [#REF]</code> — Complete order & send green banner + Review link\n"
-        "• <code>.pending</code> | <code>.orders</code> | <code>.partner</code> | <code>.today</code> | <code>.stats</code>\n"
-        "• <code>.settings</code> | <code>.settle</code> | <code>.setdebt 63.4k</code> | <code>.kpay</code> | <code>.scan</code>\n"
-        "• <code>.undo</code> | <code>.check #REF</code> | <code>.delete #REF</code> | <code>.menu</code> | <code>.guide</code>\n\n"
-        "<b>2. Partner DM Command (Sitt Nyein Aung):</b>\n"
-        "• <code>.pending</code> (or <code>/pending</code>) — View pending orders & tap Done\n\n"
-        "<b>3. Forward-to-Log (In Bot Chat):</b>\n"
-        "• Forward msg + <code>po100 username</code> (or <code>go100 username</code>) — Pending order\n"
-        "• Forward msg + <code>p100</code> / <code>g100</code> — Silent completed sale\n\n"
-        "<b>4. Bot Chat Utilities:</b>\n"
-        "• <code>/batchsale</code> | <code>/export</code> | <code>/backup</code> | <code>/emoji</code> | <code>/post</code>"
-    )
-    await update.message.reply_text(admin_text, parse_mode="HTML")
+    await update.message.reply_text(build_command_directory_text(), parse_mode="HTML")
 
 async def global_error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
     err = context.error
@@ -1193,6 +1176,7 @@ def main():
     app.add_handler(CommandHandler("setfriend", cmd_setfriend))
     app.add_handler(CommandHandler("setplusguide", cmd_setplusguide))
     app.add_handler(CommandHandler("setdonetext", cmd_setdonetext))
+    app.add_handler(CommandHandler("setvouchpost", cmd_setvouchpost))
 
     app.add_handler(CommandHandler(["orders", "table"], cmd_orders))
     app.add_handler(CommandHandler(["partner", "debt"], cmd_partner))
@@ -1217,6 +1201,7 @@ def main():
     app.add_handler(CommandHandler(["doneall", "completeall"], cmd_doneall))
     app.add_handler(CommandHandler("hold", cmd_hold))
     app.add_handler(CommandHandler(["user", "roblox", "lookup"], cmd_user_lookup))
+    app.add_handler(CommandHandler(["cust", "customer", "profile"], cmd_customer_lookup))
     app.add_handler(CommandHandler("undo", cmd_undo))
     app.add_handler(CommandHandler("check", cmd_check))
     app.add_handler(CommandHandler("delete", cmd_delete))
