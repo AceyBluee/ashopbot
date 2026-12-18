@@ -1,0 +1,15 @@
+[Unit]
+Description=AShop Myanmar Read-Only Storefront API (FastAPI)
+After=network.target
+
+[Service]
+Type=simple
+User=ashop
+WorkingDirectory=/home/ashop/ashopbot
+Environment=ASHOP_DB_PATH=/home/ashop/ashopbot/ashop_orders.db
+ExecStart=/home/ashop/ashopbot/venv/bin/uvicorn web_api:app --host 127.0.0.1 --port 8000 --workers 1 --no-access-log
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

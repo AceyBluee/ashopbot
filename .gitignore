@@ -40,4 +40,17 @@ ms-playwright/
 # ── Gemini agent scratch ───────────────────────────────
 gemini-code-*.md
 .agent/
+scratch/
+
+# ── Sales exports, local dashboards & real receipt samples ───
+*_sales_dashboard.html
+*.tsv
+*.csv
+assets/realkpayexample.jpg
+tests/kpay_samples/
+
+# ── Local collaboration bridges ─────────────────────────────
+scripts/collab_bridge.py
+scripts/owner_dm_bridge.py
+
 
