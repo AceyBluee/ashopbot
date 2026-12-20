@@ -27,6 +27,9 @@ _user_id_cache: OrderedDict[str, tuple[dict | None, float]] = OrderedDict()
 _avatar_cache: OrderedDict[str, tuple[bytes | None, float]] = OrderedDict()
 _full_avatar_cache: OrderedDict[int, tuple[bytes | None, float]] = OrderedDict()
 
+# Bounded render concurrency semaphore to keep peak Pillow/NumPy RAM safe on 1 GB VPS
+_RENDER_SEMAPHORE = asyncio.Semaphore(2)
+
 # Shared IPv4 httpx.AsyncClient (fallback if curl binary is unavailable)
 _http_client: httpx.AsyncClient | None = None
 _http_client_loop = None
@@ -92,11 +95,14 @@ async def _curl_request(
     Handles both JSON GET/POST requests and binary PNG downloads cleanly.
     Raises FileNotFoundError if `curl` is not installed.
     """
+    if not str(url or "").startswith("https://"):
+        raise ValueError(f"Refusing non-HTTPS URL in curl request: {url!r}")
     cmd = [
         "curl",
         "-4",
         "-sS",
         "-L",
+        "--proto", "=https",
         "--connect-timeout", "5",
         "--max-time", str(timeout),
         "-X", method.upper(),
@@ -1260,7 +1266,16 @@ def _render_giftcard_voucher_sync(
         timestamp_str = datetime.now(MMT_TZ).strftime("%b %d, %Y  •  %I:%M %p").replace("  0", "  ")
 
     item_title = format_giftcard_item_label(robux_amount, short=False)
-    code_display = (masked_code or "").strip() or "PENDING DELIVERY"
+    from config_db import mask_giftcard_code, parse_giftcard_codes
+    raw_lines = [ln.strip() for ln in str(masked_code or "").splitlines() if ln.strip()]
+    safe_lines = [
+        (ln if "XXXX" in ln.upper() else mask_giftcard_code(ln))
+        for ln in raw_lines
+    ]
+    if not safe_lines:
+        parsed_any = parse_giftcard_codes(masked_code or "")
+        safe_lines = [mask_giftcard_code(c) for c in parsed_any]
+    code_display = safe_lines[0] if safe_lines else "PENDING DELIVERY"
     amount_display = f"{int(sale_price or 0):,} MMK"
 
     W, H = 1500, 760
@@ -1305,20 +1320,36 @@ def _render_giftcard_voucher_sync(
     draw = ImageDraw.Draw(canvas)
     f_cap = _get_font("Outfit-SemiBold.ttf", 19)
     f_sec = _get_font("Outfit-Medium.ttf", 18)
-    draw.text((PAD_X + 32, code_y0 + 34), "VOUCHER CODE (PROTECTED)", font=f_cap, fill=(71, 85, 105, 255), anchor="lm")
+    code_cap_label = f"VOUCHER CODES ({len(safe_lines)}x PROTECTED)" if len(safe_lines) > 1 else "VOUCHER CODE (PROTECTED)"
+    draw.text((PAD_X + 32, code_y0 + 34), code_cap_label, font=f_cap, fill=(71, 85, 105, 255), anchor="lm")
     draw.text((CONTENT_R - 32, code_y0 + 34), "MASKED FOR SECURITY", font=f_sec, fill=(100, 116, 139, 255), anchor="rm")
 
-    code_sz = 44
-    f_code = _get_font("JetBrainsMono-ExtraBold.ttf", code_sz)
     max_code_w = (CONTENT_R - PAD_X) - 64
-    while code_sz > 24:
-        cw, _ = _text_size(draw, code_display, f_code)
-        if cw <= max_code_w:
-            break
-        code_sz -= 2
+    if len(safe_lines) > 1:
+        shown_lines = safe_lines[:2]
+        if len(safe_lines) > 2:
+            shown_lines[-1] = f"{shown_lines[-1]}  (+{len(safe_lines) - 2} more)"
+        line_sz = 31
+        f_code = _get_font("JetBrainsMono-ExtraBold.ttf", line_sz)
+        while line_sz > 20:
+            if all(_text_size(draw, ln, f_code)[0] <= max_code_w for ln in shown_lines):
+                break
+            line_sz -= 2
+            f_code = _get_font("JetBrainsMono-ExtraBold.ttf", line_sz)
+        y_centers = [code_y0 + 88, code_y0 + 132]
+        for ln, yc in zip(shown_lines, y_centers):
+            draw.text(((PAD_X + CONTENT_R) // 2, yc), _truncate_text(draw, ln, f_code, max_code_w), font=f_code, fill=(15, 23, 42, 255), anchor="mm")
+    else:
+        code_sz = 44
         f_code = _get_font("JetBrainsMono-ExtraBold.ttf", code_sz)
-    code_fit = _truncate_text(draw, code_display, f_code, max_code_w)
-    draw.text(((PAD_X + CONTENT_R) // 2, code_y0 + 108), code_fit, font=f_code, fill=(15, 23, 42, 255), anchor="mm")
+        while code_sz > 24:
+            cw, _ = _text_size(draw, code_display, f_code)
+            if cw <= max_code_w:
+                break
+            code_sz -= 2
+            f_code = _get_font("JetBrainsMono-ExtraBold.ttf", code_sz)
+        code_fit = _truncate_text(draw, code_display, f_code, max_code_w)
+        draw.text(((PAD_X + CONTENT_R) // 2, code_y0 + 108), code_fit, font=f_code, fill=(15, 23, 42, 255), anchor="mm")
 
     # 3-Column Details Glass Row
     det_y0, det_y1 = 450, 610
@@ -1400,6 +1431,164 @@ async def generate_giftcard_voucher_image(
     )
 
 
+def _render_bf_voucher_sync(
+    ref_id: str,
+    account_title: str,
+    sale_price: int,
+    warranty_label: str = "24h Basic Warranty",
+    status: str = "DELIVERED",
+    timestamp_str: str = "",
+    shop_name: str = "ASHOP",
+) -> io.BytesIO:
+    """Renders a vouch-safe Blox Fruits 1-of-1 Account voucher PNG (NEVER prints credentials/password)."""
+    from config_db import MMT_TZ
+
+    status_upper = (status or "DELIVERED").upper().replace("-", "_").strip()
+    if status_upper in ("ON_HOLD", "HOLD", "FAILED"):
+        badge_bg, badge_fg = (254, 202, 202, 255), (127, 29, 29, 255)
+        badge_txt = "ON-HOLD"
+    elif status_upper in ("COMPLETED", "DELIVERED"):
+        badge_bg, badge_fg = (184, 235, 208, 255), (30, 86, 59, 255)
+        badge_txt = "DELIVERED"
+    else:
+        badge_bg, badge_fg = (253, 230, 138, 255), (120, 53, 15, 255)
+        badge_txt = "PENDING"
+
+    clean_ref = (ref_id or "").strip()
+    if clean_ref and not clean_ref.startswith("#"):
+        clean_ref = f"#{clean_ref}"
+
+    if not timestamp_str:
+        timestamp_str = datetime.now(MMT_TZ).strftime("%b %d, %Y  •  %I:%M %p").replace("  0", "  ")
+
+    title_display = (account_title or "Blox Fruits 1-of-1 Account").strip()
+    warranty_display = (warranty_label or "Standard (No Warranty)").strip()
+    amount_display = f"{int(sale_price or 0):,} MMK"
+
+    W, H = 1500, 760
+    PAD_X = 56
+    CONTENT_R = W - PAD_X
+
+    canvas = _build_dynamic_frost_card(W, H)
+    _draw_brand_logo(canvas, PAD_X, 42, target_h=68, shop_name=shop_name)
+    _draw_status_badge(canvas, W - PAD_X, 76, badge_txt, badge_bg, badge_fg)
+
+    draw = ImageDraw.Draw(canvas)
+    f_eyebrow = _get_font("Outfit-Bold.ttf", 22)
+    draw.text((PAD_X, 158), "BLOX FRUITS VAULT • 1-OF-1 ACCOUNT", font=f_eyebrow, fill=(43, 108, 176, 255), anchor="lm")
+
+    title_sz = 42
+    f_title = _get_font("Outfit-ExtraBold.ttf", title_sz)
+    max_title_w = CONTENT_R - PAD_X
+    while title_sz > 24:
+        tw, _ = _text_size(draw, title_display, f_title)
+        if tw <= max_title_w:
+            break
+        title_sz -= 2
+        f_title = _get_font("Outfit-ExtraBold.ttf", title_sz)
+    draw.text((PAD_X, 206), _truncate_text(draw, title_display, f_title, max_title_w), font=f_title, fill=(15, 23, 42, 255), anchor="lm")
+
+    # Warranty & Protection Glass Card (credentials strictly hidden in DM & MiniApp only)
+    box_y0, box_y1 = 258, 426
+    _draw_glass_box(
+        canvas,
+        (PAD_X, box_y0, CONTENT_R, box_y1),
+        radius=30,
+        fill=(255, 255, 255, 235),
+        outline=(134, 182, 220, 255),
+        outline_width=3,
+        shadow=True,
+    )
+    draw = ImageDraw.Draw(canvas)
+    f_cap = _get_font("Outfit-SemiBold.ttf", 19)
+    f_sec = _get_font("Outfit-Medium.ttf", 18)
+    draw.text((PAD_X + 32, box_y0 + 34), "PROTECTION PLAN", font=f_cap, fill=(71, 85, 105, 255), anchor="lm")
+    draw.text((CONTENT_R - 32, box_y0 + 34), "CREDENTIALS SENT PRIVATELY", font=f_sec, fill=(100, 116, 139, 255), anchor="rm")
+
+    f_war = _get_font("Outfit-ExtraBold.ttf", 36)
+    draw.text(
+        ((PAD_X + CONTENT_R) // 2, box_y0 + 108),
+        _truncate_text(draw, warranty_display, f_war, max_title_w - 64),
+        font=f_war,
+        fill=(15, 23, 42, 255),
+        anchor="mm",
+    )
+
+    det_y0, det_y1 = 450, 610
+    gap = 18
+    avail_w = (CONTENT_R - PAD_X) - gap * 2
+    w1 = int(round(avail_w * 0.36))
+    w2 = int(round(avail_w * 0.35))
+    w3 = avail_w - w1 - w2
+
+    for cx0, cw, lbl, val, font_name, sz_start, sz_min in [
+        (PAD_X, w1, "ORDER ID", clean_ref or "N/A", "JetBrainsMono-SemiBold.ttf", 24, 16),
+        (PAD_X + w1 + gap, w2, "DATE & TIME", timestamp_str, "Outfit-Bold.ttf", 22, 16),
+        (PAD_X + w1 + gap + w2 + gap, w3, "AMOUNT PAID", amount_display, "Outfit-ExtraBold.ttf", 29, 19),
+    ]:
+        _draw_glass_box(
+            canvas,
+            (cx0, det_y0, cx0 + cw, det_y1),
+            radius=24,
+            fill=(255, 255, 255, 226),
+            outline=(255, 255, 255, 255),
+            outline_width=3,
+        )
+        draw = ImageDraw.Draw(canvas)
+        draw.text((cx0 + 24, det_y0 + 36), lbl, font=f_cap, fill=(71, 85, 105, 255), anchor="lm")
+        v_sz = sz_start
+        f_val = _get_font(font_name, v_sz)
+        while v_sz > sz_min:
+            vw, _ = _text_size(draw, val, f_val)
+            if vw <= cw - 44:
+                break
+            v_sz -= 1
+            f_val = _get_font(font_name, v_sz)
+        draw.text((cx0 + 24, det_y0 + 102), _truncate_text(draw, val, f_val, cw - 44), font=f_val, fill=(15, 23, 42, 255), anchor="lm")
+
+    footer_y = 656
+    draw = ImageDraw.Draw(canvas)
+    _draw_dashed_line(
+        draw,
+        (PAD_X, footer_y),
+        (CONTENT_R, footer_y),
+        color=(125, 168, 206, 165),
+        width=4,
+        dash_len=12,
+        gap_len=10,
+    )
+    f_foot = _get_font("Outfit-Medium.ttf", 21)
+    draw.text((PAD_X, 700), f"Login & password delivered in Telegram DM & Mini App  •  {shop_name.upper()}", font=f_foot, fill=(30, 41, 59, 255), anchor="lm")
+
+    out_io = io.BytesIO()
+    canvas.save(out_io, format="PNG", compress_level=1)
+    out_io.seek(0)
+    return out_io
+
+
+async def generate_bf_voucher_image(
+    ref_id: str,
+    account_title: str,
+    sale_price: int,
+    warranty_label: str = "24h Basic Warranty",
+    status: str = "DELIVERED",
+    timestamp_str: str = "",
+    shop_name: str = "ASHOP",
+) -> io.BytesIO:
+    """Renders a vouch-safe Blox Fruits Account PNG voucher without login credentials."""
+    async with _RENDER_SEMAPHORE:
+        return await asyncio.to_thread(
+            _render_bf_voucher_sync,
+            ref_id,
+            account_title,
+            sale_price,
+            warranty_label,
+            status,
+            timestamp_str,
+            shop_name,
+        )
+
+
 async def generate_order_receipt_image(
     ref_id: str,
     roblox_user: str,
@@ -1412,18 +1601,35 @@ async def generate_order_receipt_image(
     bot=None,
     giftcard_code: str = "",
     timestamp_str: str = "",
+    bf_title: str = "",
+    warranty_label: str = "",
 ) -> io.BytesIO:
     """Renders high-craft 2x receipt card using pure Pillow + baked templates."""
-    if str(method or "PLUS").upper().strip() == "GIFTCARD":
-        from config_db import mask_giftcard_code
-        masked = mask_giftcard_code(giftcard_code) if giftcard_code else ""
+    method_up = str(method or "PLUS").upper().strip()
+    if method_up == "GIFTCARD":
+        from config_db import mask_giftcard_codes_list, parse_giftcard_codes
+        codes = parse_giftcard_codes(giftcard_code) if giftcard_code else []
+        masked = "\n".join(mask_giftcard_codes_list(codes)) if codes else ""
         st_up = str(status or "PENDING").upper().replace("-", "_").strip()
         v_status = "DELIVERED" if st_up == "COMPLETED" else st_up
-        return await generate_giftcard_voucher_image(
+        async with _RENDER_SEMAPHORE:
+            return await generate_giftcard_voucher_image(
+                ref_id=ref_id,
+                robux_amount=robux_amount,
+                sale_price=sale_price,
+                masked_code=masked,
+                status=v_status,
+                timestamp_str=timestamp_str,
+                shop_name=shop_name,
+            )
+    if method_up == "BLOXFRUIT":
+        st_up = str(status or "PENDING").upper().replace("-", "_").strip()
+        v_status = "DELIVERED" if st_up == "COMPLETED" else st_up
+        return await generate_bf_voucher_image(
             ref_id=ref_id,
-            robux_amount=robux_amount,
+            account_title=bf_title or roblox_user or "Blox Fruits 1-of-1 Account",
             sale_price=sale_price,
-            masked_code=masked,
+            warranty_label=warranty_label or "Standard (No Warranty)",
             status=v_status,
             timestamp_str=timestamp_str,
             shop_name=shop_name,
@@ -1446,20 +1652,21 @@ async def generate_order_receipt_image(
             f"Receipt avatar fetch failed ({ref_id})",
             "\n".join(api_errors),
         )
-    return await asyncio.to_thread(
-        _render_receipt_sync,
-        ref_id,
-        accounts,
-        avatars,
-        robux_amount,
-        sale_price,
-        status,
-        censor,
-        shop_name,
-        method,
-        list(display_names),
-        order_date_str,
-    )
+    async with _RENDER_SEMAPHORE:
+        return await asyncio.to_thread(
+            _render_receipt_sync,
+            ref_id,
+            accounts,
+            avatars,
+            robux_amount,
+            sale_price,
+            status,
+            censor,
+            shop_name,
+            method,
+            list(display_names),
+            order_date_str,
+        )
 
 
 # ==========================================

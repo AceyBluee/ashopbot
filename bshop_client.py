@@ -4,6 +4,8 @@ import os
 import random
 from typing import Any
 
+from urllib.parse import quote as _url_quote
+
 import httpx
 
 from config_db import BSHOP_API_BASE, BSHOP_WHOLESALE_KEY, BSHOP_WHOLESALE_SECRET
@@ -49,6 +51,17 @@ _ERROR_HINTS: dict[str, str] = {
     "INVALID_SANDBOX_AMOUNT": "Sandbox top-up amount is outside allowed bounds (add: 1,000-50M, set: 0-50M).",
     "SANDBOX_BALANCE_CAP_EXCEEDED": "Sandbox mock top-up would exceed 100,000,000 MMK cap. Use mode='set' with amount_mmk=0 to reset.",
     "INVALID_ORDER_STATE": "Staging sandbox action is invalid for the order's current status.",
+    "INSUFFICIENT_BALANCE_FOR_HOLD": "BShop dealer balance must cover active Blox Fruits holds plus this account price.",
+    "IDEMPOTENCY_KEY_REQUIRED": "BShop Blox Fruits order requires an X-Idempotency-Key header.",
+    "INVALID_SANDBOX_PRESET": "Unsupported sandbox seed preset (use mixed, mythic, v4_ready, or god_cdk).",
+    "RESELLER_NOT_ENTITLED": "Reseller account is not approved for Blox Fruits wholesale orders/holds.",
+    "SANDBOX_BLOX_CAP_EXCEEDED": "Staging sandbox seeded Blox Fruits accounts cap (20) reached.",
+    "ACCOUNT_NOT_FOUND": "Blox Fruits account listing was not found on BShop.",
+    "HOLD_NOT_FOUND": "No active BShop hold found for this Blox Fruits account.",
+    "ACCOUNT_SOLD": "This 1-of-1 Blox Fruits account has already been sold.",
+    "LISTING_RESERVED": "This Blox Fruits account is temporarily reserved by another buyer.",
+    "TOO_MANY_ACTIVE_HOLDS": "Maximum concurrent BShop holds (5) reached; wait for an unpaid checkout to finish or expire.",
+    "HOLD_COOLDOWN_ACTIVE": "5-minute cooldown active after recent hold release/expiry for this account.",
 }
 
 
@@ -436,6 +449,9 @@ async def create_order(
     client: httpx.AsyncClient | None = None,
 ) -> BShopResult:
     """Submits a wholesale order (Plus or Group Payout) with X-Wholesale-Secret and X-Idempotency-Key."""
+    clean_idem = (idempotency_key or "").strip()
+    if not clean_idem:
+        raise ValueError("idempotency_key is required for wholesale orders.")
     chan = (delivery_channel or "group_payout").strip().lower()
     _validate_order_recipients(recipients, chan)
     payload: dict[str, Any] = {
@@ -454,7 +470,7 @@ async def create_order(
         "/api/wholesale/robux/order",
         json_body=payload,
         use_secret=True,
-        idempotency_key=idempotency_key,
+        idempotency_key=clean_idem,
         api_base=api_base,
         api_key=api_key,
         api_secret=api_secret,
@@ -523,7 +539,7 @@ async def get_order(
     """Fetches order and per-recipient delivery progress from BShop (read-only)."""
     return await _request(
         "GET",
-        f"/api/wholesale/robux/orders/{order_number.strip()}",
+        f"/api/wholesale/robux/orders/{_url_quote(order_number.strip(), safe='')}",
         use_secret=False,
         api_base=api_base,
         api_key=api_key,
@@ -549,9 +565,10 @@ async def cancel_order(
         body = {"transfer_ids": [int(tid) for tid in transfer_ids]}
     return await _request(
         "POST",
-        f"/api/wholesale/robux/orders/{order_number.strip()}/cancel",
+        f"/api/wholesale/robux/orders/{_url_quote(order_number.strip(), safe='')}/cancel",
         json_body=body,
         use_secret=True,
+        max_retries=0,
         api_base=api_base,
         api_key=api_key,
         api_secret=api_secret,
@@ -608,6 +625,7 @@ async def sandbox_topup(
         "/api/wholesale/sandbox/balance/topup",
         json_body={"amount_mmk": int(amount_mmk), "mode": str(mode)},
         use_secret=True,
+        max_retries=0,
         api_base=api_base,
         api_key=api_key,
         api_secret=api_secret,
@@ -670,5 +688,272 @@ async def sandbox_eligibility_mock(
         use_secret=False,
         api_base=api_base,
         api_key=api_key,
+        client=client,
+    )
+
+
+# ==========================================
+# BLOX FRUITS 1-OF-1 ACCOUNTS (PRODUCTION + STAGING)
+# ==========================================
+async def bshop_bf_get_facets(
+    *,
+    api_base: str | None = None,
+    api_key: str | None = None,
+    client: httpx.AsyncClient | None = None,
+) -> BShopResult:
+    """GET /api/wholesale/blox-fruits/facets (key-only). Unwraps nested {'facets': {...}} if present."""
+    res = await _request(
+        "GET",
+        "/api/wholesale/blox-fruits/facets",
+        use_secret=False,
+        api_base=api_base,
+        api_key=api_key,
+        client=client,
+    )
+    if isinstance(res, dict) and isinstance(res.get("facets"), dict) and "total_active" not in res:
+        inner = dict(res["facets"])
+        wrapped = BShopResult(inner)
+        if getattr(res, "rate_limit", None) is not None:
+            wrapped.rate_limit = res.rate_limit
+        return wrapped
+    return res
+
+
+async def bshop_bf_get_values(
+    *,
+    api_base: str | None = None,
+    api_key: str | None = None,
+    client: httpx.AsyncClient | None = None,
+) -> BShopResult:
+    """GET /api/wholesale/blox-fruits/values (key-only)."""
+    return await _request(
+        "GET",
+        "/api/wholesale/blox-fruits/values",
+        use_secret=False,
+        api_base=api_base,
+        api_key=api_key,
+        client=client,
+    )
+
+
+async def bshop_bf_list_accounts(
+    params: dict[str, Any] | None = None,
+    *,
+    api_base: str | None = None,
+    api_key: str | None = None,
+    client: httpx.AsyncClient | None = None,
+) -> BShopResult:
+    """GET /api/wholesale/blox-fruits/accounts (key-only)."""
+    clean_params = {k: v for k, v in (params or {}).items() if v is not None and str(v).strip() != ""}
+    return await _request(
+        "GET",
+        "/api/wholesale/blox-fruits/accounts",
+        params=clean_params or None,
+        use_secret=False,
+        api_base=api_base,
+        api_key=api_key,
+        client=client,
+    )
+
+
+async def bshop_bf_get_account(
+    account_id: int,
+    include_item_values: bool = True,
+    *,
+    api_base: str | None = None,
+    api_key: str | None = None,
+    client: httpx.AsyncClient | None = None,
+) -> BShopResult:
+    """GET /api/wholesale/blox-fruits/accounts/{account_id} (key-only). Unwraps {'account': {...}} if nested."""
+    res = await _request(
+        "GET",
+        f"/api/wholesale/blox-fruits/accounts/{int(account_id)}",
+        params={"include_item_values": "true" if include_item_values else "false"},
+        use_secret=False,
+        api_base=api_base,
+        api_key=api_key,
+        client=client,
+    )
+    if isinstance(res, dict) and isinstance(res.get("account"), dict) and "account_id" not in res:
+        wrapped = BShopResult(dict(res["account"]))
+        if getattr(res, "rate_limit", None) is not None:
+            wrapped.rate_limit = res.rate_limit
+        return wrapped
+    return res
+
+
+async def bshop_bf_list_holds(
+    *,
+    api_base: str | None = None,
+    api_key: str | None = None,
+    client: httpx.AsyncClient | None = None,
+) -> BShopResult:
+    """GET /api/wholesale/blox-fruits/holds (key-only)."""
+    return await _request(
+        "GET",
+        "/api/wholesale/blox-fruits/holds",
+        use_secret=False,
+        api_base=api_base,
+        api_key=api_key,
+        client=client,
+    )
+
+
+async def bshop_bf_create_hold(
+    account_id: int,
+    *,
+    api_base: str | None = None,
+    api_key: str | None = None,
+    api_secret: str | None = None,
+    client: httpx.AsyncClient | None = None,
+) -> BShopResult:
+    """POST /api/wholesale/blox-fruits/holds (15-minute reservation, requires secret)."""
+    return await _request(
+        "POST",
+        "/api/wholesale/blox-fruits/holds",
+        json_body={"account_id": int(account_id)},
+        use_secret=True,
+        max_retries=0,
+        api_base=api_base,
+        api_key=api_key,
+        api_secret=api_secret,
+        client=client,
+    )
+
+
+async def bshop_bf_release_hold(
+    account_id: int,
+    *,
+    api_base: str | None = None,
+    api_key: str | None = None,
+    api_secret: str | None = None,
+    client: httpx.AsyncClient | None = None,
+) -> BShopResult:
+    """DELETE /api/wholesale/blox-fruits/holds/{account_id} (requires secret)."""
+    return await _request(
+        "DELETE",
+        f"/api/wholesale/blox-fruits/holds/{int(account_id)}",
+        use_secret=True,
+        api_base=api_base,
+        api_key=api_key,
+        api_secret=api_secret,
+        client=client,
+    )
+
+
+async def bshop_bf_create_order(
+    account_id: int,
+    idempotency_key: str,
+    notes: str = "",
+    *,
+    api_base: str | None = None,
+    api_key: str | None = None,
+    api_secret: str | None = None,
+    client: httpx.AsyncClient | None = None,
+) -> BShopResult:
+    """POST /api/wholesale/blox-fruits/orders (Dealer Balance-only, requires secret & idempotency key)."""
+    clean_idem = (idempotency_key or "").strip()
+    if not clean_idem:
+        raise ValueError("idempotency_key is required for Blox Fruits orders.")
+    body: dict[str, Any] = {"account_id": int(account_id)}
+    if (notes or "").strip():
+        body["notes"] = notes.strip()
+    return await _request(
+        "POST",
+        "/api/wholesale/blox-fruits/orders",
+        json_body=body,
+        use_secret=True,
+        idempotency_key=clean_idem,
+        api_base=api_base,
+        api_key=api_key,
+        api_secret=api_secret,
+        client=client,
+    )
+
+
+async def bshop_bf_list_orders(
+    status: str | None = None,
+    page: int = 1,
+    page_size: int = 20,
+    *,
+    api_base: str | None = None,
+    api_key: str | None = None,
+    client: httpx.AsyncClient | None = None,
+) -> BShopResult:
+    """GET /api/wholesale/blox-fruits/orders (key-only)."""
+    params: dict[str, Any] = {"page": max(1, int(page)), "page_size": max(1, min(100, int(page_size)))}
+    if status:
+        params["status"] = str(status).strip()
+    return await _request(
+        "GET",
+        "/api/wholesale/blox-fruits/orders",
+        params=params,
+        use_secret=False,
+        api_base=api_base,
+        api_key=api_key,
+        client=client,
+    )
+
+
+async def bshop_bf_get_order(
+    order_number: str,
+    include_credentials: bool = True,
+    *,
+    api_base: str | None = None,
+    api_key: str | None = None,
+    api_secret: str | None = None,
+    client: httpx.AsyncClient | None = None,
+) -> BShopResult:
+    """GET /api/wholesale/blox-fruits/orders/{order_number} (pass include_credentials=True to send secret)."""
+    return await _request(
+        "GET",
+        f"/api/wholesale/blox-fruits/orders/{_url_quote(order_number.strip(), safe='')}",
+        use_secret=bool(include_credentials),
+        api_base=api_base,
+        api_key=api_key,
+        api_secret=api_secret,
+        client=client,
+    )
+
+
+async def bshop_bf_sandbox_seed(
+    count: int = 5,
+    preset: str = "mixed",
+    *,
+    api_base: str | None = None,
+    api_key: str | None = None,
+    api_secret: str | None = None,
+    client: httpx.AsyncClient | None = None,
+) -> BShopResult:
+    """POST /api/wholesale/sandbox/blox-fruits/seed (Staging only, requires secret)."""
+    return await _request(
+        "POST",
+        "/api/wholesale/sandbox/blox-fruits/seed",
+        json_body={"count": max(1, min(10, int(count))), "preset": str(preset or "mixed")},
+        use_secret=True,
+        max_retries=0,
+        api_base=api_base,
+        api_key=api_key,
+        api_secret=api_secret,
+        client=client,
+    )
+
+
+async def bshop_bf_sandbox_expire_hold(
+    account_id: int,
+    *,
+    api_base: str | None = None,
+    api_key: str | None = None,
+    api_secret: str | None = None,
+    client: httpx.AsyncClient | None = None,
+) -> BShopResult:
+    """POST /api/wholesale/sandbox/blox-fruits/holds/{account_id}/expire (Staging only, requires secret)."""
+    return await _request(
+        "POST",
+        f"/api/wholesale/sandbox/blox-fruits/holds/{int(account_id)}/expire",
+        use_secret=True,
+        api_base=api_base,
+        api_key=api_key,
+        api_secret=api_secret,
         client=client,
     )

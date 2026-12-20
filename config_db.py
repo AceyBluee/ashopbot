@@ -144,6 +144,89 @@ spam_lock = asyncio.Lock()
 # Throttle duplicate ops alerts: {(category, summary_prefix): last_sent_monotonic}
 _ops_alert_throttle: dict[tuple[str, str], float] = {}
 
+from contextlib import asynccontextmanager
+
+# Unified MMT timezone helpers (always UTC+06:30 across bot, API, and DB)
+def now_mmt() -> datetime.datetime:
+    return datetime.datetime.now(MMT_TZ)
+
+
+def now_mmt_iso() -> str:
+    return datetime.datetime.now(MMT_TZ).isoformat()
+
+
+def today_mmt_str() -> str:
+    return datetime.datetime.now(MMT_TZ).strftime("%Y-%m-%d")
+
+
+def parse_mmt(ts: str | None) -> datetime.datetime | None:
+    """Parses ISO/SQLite timestamp strings into timezone-aware MMT_TZ datetimes."""
+    s = str(ts or "").strip()
+    if not s:
+        return None
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.datetime.fromisoformat(s)
+    except ValueError:
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+            try:
+                dt = datetime.datetime.strptime(s[:len(fmt) + 2], fmt)
+                break
+            except ValueError:
+                continue
+        else:
+            return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=MMT_TZ)
+    return dt.astimezone(MMT_TZ)
+
+
+# Write-through in-memory cache for bot_config (eliminates repeated SQLite opens on hot paths)
+_config_cache: dict[str, str] = {}
+_config_cache_loaded: bool = False
+_config_cache_db_path: str = ""
+
+
+def invalidate_config_cache() -> None:
+    global _config_cache_loaded, _config_cache_db_path
+    _config_cache.clear()
+    _config_cache_loaded = False
+    _config_cache_db_path = ""
+
+
+@asynccontextmanager
+async def open_db(path: str | None = None):
+    """Opens SQLite connection with consistent WAL/NORMAL/busy_timeout PRAGMAs."""
+    target = path or DB_PATH
+    async with aiosqlite.connect(target) as db:
+        await db.execute("PRAGMA synchronous = NORMAL")
+        await db.execute("PRAGMA busy_timeout = 5000")
+        yield db
+
+
+def prune_runtime_caches(max_keys: int = 500, ttl_sec: float = 1800.0) -> None:
+    """Evicts stale entries from unbounded in-memory dicts to keep 1 GB VPS RAM low."""
+    now_ts = time.time()
+    # Prune spam records older than 2 minutes
+    cutoff_spam = now_ts - 120.0
+    for uid in list(user_spam_records.keys()):
+        recs = [t for t in user_spam_records.get(uid, []) if t >= cutoff_spam]
+        if recs:
+            user_spam_records[uid] = recs
+        else:
+            user_spam_records.pop(uid, None)
+    # Cap forward cache
+    if len(admin_forward_cache) > max_keys:
+        overflow = len(admin_forward_cache) - max_keys
+        for k in list(admin_forward_cache.keys())[:overflow]:
+            admin_forward_cache.pop(k, None)
+    # Cap pending vouch reviews older than 1h
+    for cid, st in list(pending_vouch_reviews.items()):
+        if isinstance(st, dict) and st.get("expires_at", 0) and now_ts - float(st.get("expires_at", 0)) > ttl_sec:
+            pending_vouch_reviews.pop(cid, None)
+
+
 _active_telegram_bot = None
 
 
@@ -276,6 +359,29 @@ async def init_db(application: Application = None):
             await db.execute("ALTER TABLE orders ADD COLUMN checkout_id TEXT")
         if "giftcard_code" not in columns:
             await db.execute("ALTER TABLE orders ADD COLUMN giftcard_code TEXT")
+        if "bf_account_id" not in columns:
+            await db.execute("ALTER TABLE orders ADD COLUMN bf_account_id INTEGER")
+        if "bf_account_code" not in columns:
+            await db.execute("ALTER TABLE orders ADD COLUMN bf_account_code TEXT DEFAULT ''")
+        if "bf_title" not in columns:
+            await db.execute("ALTER TABLE orders ADD COLUMN bf_title TEXT DEFAULT ''")
+        if "bf_credentials_json" not in columns:
+            await db.execute("ALTER TABLE orders ADD COLUMN bf_credentials_json TEXT DEFAULT ''")
+        if "warranty_tier" not in columns:
+            await db.execute("ALTER TABLE orders ADD COLUMN warranty_tier TEXT DEFAULT 'none'")
+        if "warranty_fee_mmk" not in columns:
+            await db.execute("ALTER TABLE orders ADD COLUMN warranty_fee_mmk INTEGER DEFAULT 0")
+        if "warranty_expires_at" not in columns:
+            await db.execute("ALTER TABLE orders ADD COLUMN warranty_expires_at TEXT DEFAULT ''")
+        if "paused_at" not in columns:
+            await db.execute("ALTER TABLE orders ADD COLUMN paused_at TEXT")
+        if "paused_seconds" not in columns:
+            await db.execute("ALTER TABLE orders ADD COLUMN paused_seconds INTEGER DEFAULT 0")
+            await db.execute("UPDATE orders SET paused_seconds = 0 WHERE paused_seconds IS NULL")
+        if "kpay_txn_ids_json" not in columns:
+            await db.execute("ALTER TABLE orders ADD COLUMN kpay_txn_ids_json TEXT DEFAULT '[]'")
+        if "receipt_file_ids_json" not in columns:
+            await db.execute("ALTER TABLE orders ADD COLUMN receipt_file_ids_json TEXT DEFAULT '[]'")
 
         await db.execute('''
             CREATE TABLE IF NOT EXISTS reviews (
@@ -361,7 +467,8 @@ async def init_db(application: Application = None):
                 'TOPUP', 'CHANGE_CREDIT', 'REVIEW_CASHBACK',
                 'REFERRAL_CASHBACK', 'REFERRAL_WELCOME',
                 'CHECKOUT_CANCEL_REFUND', 'CHECKOUT_EXPIRED_REFUND',
-                'CHECKOUT_REJECT_REFUND', 'ORDER_PAY'
+                'CHECKOUT_REJECT_REFUND', 'CHECKOUT_BF_FAILED_REFUND',
+                'CHECKOUT_BF_SOLD_REFUND', 'ORDER_PAY'
             )
             """
         )
@@ -622,6 +729,10 @@ async def init_db(application: Application = None):
             await db.execute("ALTER TABLE miniapp_checkouts ADD COLUMN overpayment_credited_mmk INTEGER DEFAULT 0")
         if "client_request_id" not in ma_cols:
             await db.execute("ALTER TABLE miniapp_checkouts ADD COLUMN client_request_id TEXT DEFAULT ''")
+        if "bf_hold_account_ids_json" not in ma_cols:
+            await db.execute("ALTER TABLE miniapp_checkouts ADD COLUMN bf_hold_account_ids_json TEXT DEFAULT '[]'")
+        if "bf_hold_expires_at" not in ma_cols:
+            await db.execute("ALTER TABLE miniapp_checkouts ADD COLUMN bf_hold_expires_at TEXT DEFAULT ''")
         await db.execute(
             """
             CREATE UNIQUE INDEX IF NOT EXISTS idx_ma_checkouts_req
@@ -678,6 +789,18 @@ async def init_db(application: Application = None):
             )
         ''')
         await db.execute("CREATE INDEX IF NOT EXISTS idx_collab_dm_chat_id ON collab_dm_messages (chat_id, id)")
+        # Secondary indexes for fast order lookups, expiry sweeps, debt, and KPay dedup
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_orders_status_start ON orders (status, start_time)")
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_orders_supplier_status ON orders (supplier, status)")
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_orders_kpay_txn ON orders (kpay_txn_id)")
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_orders_cust_status_start ON orders (customer_chat_id, status, start_time DESC)")
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_orders_checkout_id ON orders (checkout_id)")
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_orders_start_time ON orders (start_time)")
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_ma_checkouts_status_exp ON miniapp_checkouts (status, expires_at)")
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_wt_topups_status_exp ON wallet_topups (status, expires_at)")
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_customers_uname_low ON customers (LOWER(username))")
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_reviews_tg_uid ON reviews (tg_user_id)")
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_reviews_pub_created ON reviews (is_public, created_at)")
 
         catalog_seeds = [
             ('robux-plus', 'robux', 'Robux', 'Robux', 'Roblox Plus Transfer', 'Roblox Plus Transfer', 'PLUS', 'Instant • 1–5 min', 'အမြန် • ၁–၅ မိနစ်', 1, 10, 'robux-coin'),
@@ -764,13 +887,15 @@ async def init_db(application: Application = None):
             ('toggle_miniapp_enabled', '1'),
             ('toggle_plus_in_stock', '1'),
             ('toggle_gp_in_stock', '1'),
-            ('dm_selfhelp_mode', 'ALLOWLIST'),
-            ('dm_selfhelp_test_users', '[]'),
-            ('dm_img_plus', ''),
-            ('dm_img_group', ''),
-            ('dm_img_giftcard', ''),
-            ('dm_img_guide', ''),
-            ('dm_img_welcome', ''),
+            ('stock_qty_plus', '-1'),
+            ('stock_qty_gp', '-1'),
+            ('stock_qty_gc', '-1'),
+            ('auto_backup_enabled', '1'),
+            ('auto_backup_interval_hours', '6'),
+            ('auto_backup_keep_count', '14'),
+            ('stale_checkout_alert_mins', '20'),
+            ('stale_order_alert_mins', '90'),
+            ('partner_balance_mmk', '0'),
             ('bshop_low_balance_mmk', '15000'),
             ('bshop_low_balance_notified', '0'),
             ('bshop_last_tx_id', ''),
@@ -785,9 +910,64 @@ async def init_db(application: Application = None):
             ('review_reward_coins', '300'),
             ('referral_reward_coins', '500'),
             ('roblox_group_ids', ''),
+            ('bf_markup_mmk', '0'),
         ]
         for k, v in default_configs:
             await db.execute("INSERT OR IGNORE INTO bot_config (key, value) VALUES (?, ?)", (k, v))
+
+        # Ensure idx_wallet_ledger_idemp covers Blox Fruits + instant checkout refund tx_types
+        bf_idx_mig = await (await db.execute("SELECT value FROM bot_config WHERE key = 'wallet_idemp_bf_v2'")).fetchone()
+        if not bf_idx_mig or bf_idx_mig[0] != '1':
+            await db.execute("DROP INDEX IF EXISTS idx_wallet_ledger_idemp")
+            await db.execute(
+                """
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_wallet_ledger_idemp
+                ON wallet_ledger (tx_type, UPPER(ref_id))
+                WHERE ref_id != '' AND tx_type IN (
+                    'TOPUP', 'CHANGE_CREDIT', 'REVIEW_CASHBACK',
+                    'REFERRAL_CASHBACK', 'REFERRAL_WELCOME',
+                    'CHECKOUT_CANCEL_REFUND', 'CHECKOUT_EXPIRED_REFUND',
+                    'CHECKOUT_REJECT_REFUND', 'CHECKOUT_BF_FAILED_REFUND',
+                    'CHECKOUT_BF_SOLD_REFUND', 'CHECKOUT_INSTANT_FAILED_REFUND',
+                    'ORDER_PAY'
+                )
+                """
+            )
+            await db.execute("INSERT OR REPLACE INTO bot_config (key, value) VALUES ('wallet_idemp_bf_v2', '1')")
+
+        # One-time Partner Debt v2 migration: fold legacy unsettled orders + offset into running partner_balance_mmk
+        p_mig = await (await db.execute("SELECT value FROM bot_config WHERE key = 'partner_balance_v2'")).fetchone()
+        if not p_mig or p_mig[0] != '1':
+            off_row = await (await db.execute("SELECT value FROM bot_config WHERE key = 'partner_balance_offset'")).fetchone()
+            try:
+                legacy_off = int(round(float((off_row[0] if off_row else "0") or 0)))
+            except ValueError:
+                legacy_off = 0
+            f_row = await (await db.execute('''
+                SELECT COALESCE(SUM(
+                    CASE WHEN COALESCE(own_stock, 0) = 1 THEN sale_price
+                         ELSE (sale_price - cost_price)
+                    END
+                ), 0)
+                FROM orders
+                WHERE status IN ('PENDING', 'COMPLETED', 'PARTIAL') AND COALESCE(settled, 1) = 0
+                  AND COALESCE(paid_to, 'ME') = 'FRIEND'
+            ''')).fetchone()
+            m_row = await (await db.execute('''
+                SELECT COALESCE(SUM(
+                    CASE WHEN COALESCE(own_stock, 0) = 1 THEN 0
+                         ELSE cost_price
+                    END
+                ), 0)
+                FROM orders
+                WHERE status IN ('PENDING', 'COMPLETED', 'PARTIAL') AND COALESCE(settled, 1) = 0
+                  AND COALESCE(paid_to, 'ME') = 'ME'
+            ''')).fetchone()
+            live_bal = int(legacy_off) + int((f_row[0] if f_row else 0) or 0) - int((m_row[0] if m_row else 0) or 0)
+            await db.execute("INSERT OR REPLACE INTO bot_config (key, value) VALUES ('partner_balance_mmk', ?)", (str(live_bal),))
+            await db.execute("INSERT OR REPLACE INTO bot_config (key, value) VALUES ('partner_balance_offset', '0')")
+            await db.execute("UPDATE orders SET settled = 1 WHERE COALESCE(settled, 0) = 0")
+            await db.execute("INSERT OR REPLACE INTO bot_config (key, value) VALUES ('partner_balance_v2', '1')")
 
         # One-time A-Coins -> AShop Wallet MMK migration (idempotent)
         mig_row = await (await db.execute("SELECT value FROM bot_config WHERE key = 'wallet_migrated_v1'")).fetchone()
@@ -810,19 +990,45 @@ async def init_db(application: Application = None):
                 _dynamic_admin_ids.add(int(aid))
 
         await db.commit()
+        invalidate_config_cache()
+
+
+async def _ensure_config_cache() -> dict[str, str]:
+    global _config_cache_loaded, _config_cache_db_path
+    if _config_cache_loaded and _config_cache_db_path == DB_PATH:
+        return _config_cache
+    async with open_db() as db:
+        cur = await db.execute("SELECT key, value FROM bot_config")
+        rows = await cur.fetchall()
+    _config_cache.clear()
+    for k, v in rows:
+        _config_cache[str(k)] = str(v) if v is not None else ""
+    _config_cache_loaded = True
+    _config_cache_db_path = DB_PATH
+    return _config_cache
 
 
 async def get_config(key: str, default: str = "") -> str:
-    async with aiosqlite.connect(DB_PATH) as db:
+    cache = await _ensure_config_cache()
+    if key in cache:
+        return cache[key]
+    async with open_db() as db:
         cursor = await db.execute("SELECT value FROM bot_config WHERE key = ?", (key,))
         row = await cursor.fetchone()
-        return row[0] if row else default
+    if row:
+        val = str(row[0]) if row[0] is not None else ""
+        cache[key] = val
+        return val
+    return default
 
 
 async def set_config(key: str, value: str):
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("INSERT OR REPLACE INTO bot_config (key, value) VALUES (?, ?)", (key, value))
+    sval = str(value)
+    async with open_db() as db:
+        await db.execute("INSERT OR REPLACE INTO bot_config (key, value) VALUES (?, ?)", (key, sval))
         await db.commit()
+    if _config_cache_loaded and _config_cache_db_path == DB_PATH:
+        _config_cache[key] = sval
 
 
 async def is_feature_enabled(key: str, default: str = '1') -> bool:
@@ -1144,6 +1350,9 @@ _IDEMPOTENT_WALLET_TX_TYPES = {
     "CHECKOUT_CANCEL_REFUND",
     "CHECKOUT_EXPIRED_REFUND",
     "CHECKOUT_REJECT_REFUND",
+    "CHECKOUT_BF_FAILED_REFUND",
+    "CHECKOUT_BF_SOLD_REFUND",
+    "CHECKOUT_INSTANT_FAILED_REFUND",
     "ORDER_PAY",
 }
 
@@ -1282,6 +1491,33 @@ async def debit_wallet_mmk(
         raise ValueError("INVALID_DEBIT_AMOUNT")
 
     await ensure_customer_row(db, uid)
+    if ref_clean and tx_u in _IDEMPOTENT_WALLET_TX_TYPES:
+        dup = await (
+            await db.execute(
+                "SELECT 1 FROM wallet_ledger WHERE tx_type = ? AND UPPER(ref_id) = UPPER(?) LIMIT 1",
+                (tx_u, ref_clean),
+            )
+        ).fetchone()
+        if dup:
+            raise ValueError("DUPLICATE_WALLET_DEBIT")
+
+    row_pre = await (await db.execute("SELECT COALESCE(wallet_balance_mmk, 0) FROM customers WHERE tg_user_id = ?", (uid,))).fetchone()
+    curr = int(row_pre[0] or 0) if row_pre else 0
+    if curr < amt:
+        raise ValueError("INSUFFICIENT_WALLET_BALANCE")
+    nxt = curr - amt
+    now_iso = datetime.datetime.now(MMT_TZ).isoformat()
+    try:
+        await db.execute(
+            """
+            INSERT INTO wallet_ledger (tg_user_id, delta_mmk, balance_after, tx_type, ref_id, note, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (uid, -amt, nxt, tx_u, ref_clean, (note or "")[:180], now_iso),
+        )
+    except sqlite3.IntegrityError:
+        raise ValueError("DUPLICATE_WALLET_DEBIT")
+
     spent_inc = amt if count_as_spent else 0
     cur = await db.execute(
         """
@@ -1297,16 +1533,7 @@ async def debit_wallet_mmk(
         raise ValueError("INSUFFICIENT_WALLET_BALANCE")
 
     row = await (await db.execute("SELECT COALESCE(wallet_balance_mmk, 0) FROM customers WHERE tg_user_id = ?", (uid,))).fetchone()
-    nxt = int(row[0] or 0) if row else 0
-    now_iso = datetime.datetime.now(MMT_TZ).isoformat()
-    await db.execute(
-        """
-        INSERT INTO wallet_ledger (tg_user_id, delta_mmk, balance_after, tx_type, ref_id, note, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
-        """,
-        (uid, -amt, nxt, tx_u, ref_clean, (note or "")[:180], now_iso),
-    )
-    return nxt
+    return int(row[0] or 0) if row else nxt
 
 
 async def adjust_user_acoins(
@@ -1346,14 +1573,15 @@ async def record_customer_completed_order(
         return None
 
     uid = int(tg_user_id)
-    now_iso = order_time or datetime.datetime.now().isoformat()
+    now_iso = order_time or now_mmt_iso()
     clean_uname = (username or "").strip().lstrip("@")
     if clean_uname.lower() == "unknown" or clean_uname.isdigit():
         clean_uname = ""
     clean_fname = (full_name or "").strip()
     new_rblx = extract_clean_roblox_names(roblox_user)
 
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with open_db() as db:
+        await db.execute("BEGIN IMMEDIATE")
         cur = await db.execute(
             "SELECT username, full_name, roblox_usernames, total_orders, total_robux, total_spent_mmk, first_order_at, has_vouched, vouch_count, last_vouched_at, COALESCE(referred_by, 0), COALESCE(referral_rewarded, 0) "
             "FROM customers WHERE tg_user_id = ?",
@@ -1362,29 +1590,33 @@ async def record_customer_completed_order(
         row = await cur.fetchone()
         referral_awarded = None
         if row:
-            ex_uname, ex_fname, ex_rblx, tot_ord, tot_rbx, tot_mmk, first_at, has_v, v_cnt, last_v, ref_by, ref_rew = row
+            ex_uname, ex_fname, ex_rblx, _tot_ord, _tot_rbx, _tot_mmk, first_at, has_v, v_cnt, last_v, ref_by, ref_rew = row
             final_uname = clean_uname or (ex_uname or "")
             final_fname = clean_fname or (ex_fname or "")
             merged_rblx = extract_clean_roblox_names(ex_rblx or "")
             for rn in new_rblx:
                 if rn.lower() not in [x.lower() for x in merged_rblx]:
                     merged_rblx.append(rn)
-            new_tot_ord = int(tot_ord or 0) + 1
-            new_tot_rbx = int(tot_rbx or 0) + int(robux_amount or 0)
-            new_tot_mmk = int(tot_mmk or 0) + int(sale_price or 0)
             first_final = first_at or now_iso
 
             await db.execute('''
                 UPDATE customers
                 SET username = ?, full_name = ?, roblox_usernames = ?,
-                    total_orders = ?, total_robux = ?, total_spent_mmk = ?,
+                    total_orders = COALESCE(total_orders, 0) + 1,
+                    total_robux = COALESCE(total_robux, 0) + ?,
+                    total_spent_mmk = COALESCE(total_spent_mmk, 0) + ?,
                     first_order_at = ?, last_order_at = ?
                 WHERE tg_user_id = ?
             ''', (
                 final_uname, final_fname, ", ".join(merged_rblx),
-                new_tot_ord, new_tot_rbx, new_tot_mmk,
+                int(robux_amount or 0), int(sale_price or 0),
                 first_final, now_iso, uid
             ))
+            tot_row = await (await db.execute(
+                "SELECT total_orders, total_robux, total_spent_mmk FROM customers WHERE tg_user_id = ?",
+                (uid,),
+            )).fetchone()
+            new_tot_ord, new_tot_rbx, new_tot_mmk = (int(tot_row[0] or 0), int(tot_row[1] or 0), int(tot_row[2] or 0)) if tot_row else (1, int(robux_amount or 0), int(sale_price or 0))
 
             if int(ref_by or 0) > 0 and int(ref_by) != uid and int(ref_rew or 0) == 0 and int(sale_price or 0) >= 3000:
                 cfg_row = await (await db.execute("SELECT value FROM bot_config WHERE key = 'referral_reward_coins'")).fetchone()
@@ -1483,7 +1715,7 @@ async def record_customer_vouch(
         return
 
     uid = int(tg_user_id)
-    now_iso = datetime.datetime.now().isoformat()
+    now_iso = now_mmt_iso()
     clean_uname = (username or "").strip().lstrip("@")
     if clean_uname.lower() == "unknown" or clean_uname.isdigit():
         clean_uname = ""
@@ -1678,12 +1910,10 @@ def is_owner_or_db_admin(user_id: int | None) -> bool:
 def is_admin(user_id: int | None, chat_id: int = 0) -> bool:
     if is_owner_or_db_admin(user_id):
         return True
+    # Fail closed: require explicit configured admin IDs (allow anonymous group admin only inside ops group)
     allowed_groups = [g for g in (PRIVATE_GROUP_ID, FALLBACK_PRIVATE_GROUP_ID) if g != 0]
-    if chat_id != 0 and chat_id in allowed_groups:
-        # Anonymous group admin (GroupAnonymousBot) or legacy unconfigured-admin fallback only.
-        # Non-admin members (such as a partner in Ops group) must never inherit admin access.
-        if user_id == 1087968824 or (not ADMIN_USER_IDS and not _dynamic_admin_ids):
-            return True
+    if chat_id != 0 and chat_id in allowed_groups and user_id == 1087968824:
+        return True
     return False
 
 
@@ -1867,30 +2097,49 @@ def get_giftcard_robux_equiv(robux_amount: int) -> int:
     return amt
 
 
+def parse_giftcard_codes(raw: str) -> list[str]:
+    """Splits one or more gift card codes separated by newlines, commas, semicolons, or whitespace."""
+    s = str(raw or "")
+    for zw in ("\u200b", "\u200c", "\u200d", "\ufeff"):
+        s = s.replace(zw, "")
+    tokens = [tok.strip() for tok in re.split(r"[\r\n,;\s]+", s) if tok.strip()]
+    return [t for t in tokens if sum(1 for c in t if c.isalnum()) >= 4]
+
+
+def mask_giftcard_codes_list(codes: list[str]) -> list[str]:
+    """Masks each gift card code individually for vouchers/logs."""
+    return [mask_giftcard_code(c) for c in codes if str(c or "").strip()]
+
+
 def format_giftcard_item_label(robux_amount: int, short: bool = False) -> str:
-    """Formats a human-readable gift card item label for receipts, cards, and logs."""
+    """Formats a human-readable gift card item label (e.g. '2x $10 Gift Card', never '$20')."""
     amt = int(robux_amount or 0)
     if 1 <= amt <= 20:
-        rbx = amt * 1000
-        if amt == 1:
-            return "$10 Gift Card (1,000 R$)" if short else "$10 Roblox Digital Gift Card - 1,000 Robux"
-        return (
-            f"{amt}x $10 Gift Card ({rbx:,} R$)"
-            if short
-            else f"{amt}x $10 Roblox Digital Gift Card - {rbx:,} Robux"
-        )
-    rbx = amt if amt > 0 else DEFAULT_GIFTCARD_ROBUX
-    if rbx % 100 == 0:
-        usd = rbx // 100
-        return (
-            f"${usd} Gift Card ({rbx:,} R$)"
-            if short
-            else f"${usd} Roblox Digital Gift Card - {rbx:,} Robux"
-        )
+        qty = amt
+        rbx = qty * 1000
+    else:
+        rbx = amt if amt > 0 else DEFAULT_GIFTCARD_ROBUX
+        if rbx >= 1000 and rbx % 1000 == 0:
+            qty = rbx // 1000
+        elif rbx % 100 == 0:
+            usd = rbx // 100
+            return (
+                f"${usd} Gift Card ({rbx:,} R$)"
+                if short
+                else f"${usd} Roblox Digital Gift Card - {rbx:,} Robux"
+            )
+        else:
+            return (
+                f"Gift Card ({rbx:,} R$)"
+                if short
+                else f"Roblox Digital Gift Card - {rbx:,} Robux"
+            )
+    if qty == 1:
+        return "$10 Gift Card (1,000 R$)" if short else "$10 Roblox Digital Gift Card - 1,000 Robux"
     return (
-        f"Gift Card ({rbx:,} R$)"
+        f"{qty}x $10 Gift Card ({rbx:,} R$)"
         if short
-        else f"Roblox Digital Gift Card - {rbx:,} Robux"
+        else f"{qty}x $10 Roblox Digital Gift Card - {rbx:,} Robux"
     )
 
 
@@ -2006,94 +2255,146 @@ async def append_debt_ledger(
         await db.commit()
 
 
+async def _apply_debt_delta_on_conn(
+    db: aiosqlite.Connection,
+    delta: int,
+    event_type: str,
+    actor_id: int = 0,
+    ref_id: str = "",
+    note: str = "",
+) -> dict:
+    """Atomically updates partner_balance_mmk and appends debt_ledger inside caller's BEGIN IMMEDIATE tx."""
+    await _ensure_debt_ledger_table(db)
+    row = await (await db.execute("SELECT value FROM bot_config WHERE key = 'partner_balance_mmk'")).fetchone()
+    try:
+        bal_before = int(round(float((row[0] if row else "0") or 0)))
+    except ValueError:
+        bal_before = 0
+    d = int(delta)
+    bal_after = bal_before + d
+    await db.execute("INSERT OR REPLACE INTO bot_config (key, value) VALUES ('partner_balance_mmk', ?)", (str(bal_after),))
+    ts = datetime.datetime.now(MMT_TZ).strftime("%Y-%m-%d %H:%M:%S")
+    await db.execute(
+        '''
+        INSERT INTO debt_ledger (timestamp, actor_id, event_type, ref_id, delta, balance_before, balance_after, note)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ''',
+        (ts, int(actor_id or 0), str(event_type), str(ref_id or ""), d, bal_before, bal_after, str(note or "")),
+    )
+    return {
+        "balance_before": bal_before,
+        "balance_after": bal_after,
+        "delta": d,
+        "new_base": bal_after,
+    }
+
+
+async def apply_partner_debt_delta(
+    delta: int,
+    event_type: str,
+    actor_id: int = 0,
+    ref_id: str = "",
+    note: str = "",
+    db: aiosqlite.Connection | None = None,
+) -> dict:
+    """Atomically adjusts running partner_balance_mmk and appends a debt_ledger row."""
+    if db is not None:
+        res = await _apply_debt_delta_on_conn(db, delta, event_type, actor_id=actor_id, ref_id=ref_id, note=note)
+        if _config_cache_loaded and _config_cache_db_path == DB_PATH:
+            _config_cache["partner_balance_mmk"] = str(res["balance_after"])
+        return res
+    async with open_db() as conn:
+        await conn.execute("BEGIN IMMEDIATE")
+        try:
+            res = await _apply_debt_delta_on_conn(conn, delta, event_type, actor_id=actor_id, ref_id=ref_id, note=note)
+            await conn.commit()
+        except Exception:
+            await conn.rollback()
+            raise
+    if _config_cache_loaded and _config_cache_db_path == DB_PATH:
+        _config_cache["partner_balance_mmk"] = str(res["balance_after"])
+    return res
+
+
 async def log_order_debt_add(
     ref_id: str,
     sale_price: int,
     cost_price: int,
     paid_to: str,
     own_stock: int | bool,
-    settled: int,
+    settled: int = 0,
     actor_id: int = 0,
     note: str = "",
+    db: aiosqlite.Connection | None = None,
 ) -> None:
-    """Logs an ORDER_ADD entry in debt_ledger when a new unsettled order changes live debt."""
-    delta = compute_order_debt_delta(sale_price, cost_price, paid_to, own_stock, settled)
+    """Applies an order's partner debt delta directly to running partner_balance_mmk + debt_ledger."""
+    if not await is_feature_enabled("toggle_partner_ledger", default="1"):
+        return
+    # Compute delta based on collector & own_stock (ignore legacy settled flag if caller passed 0)
+    if paid_to == "FRIEND":
+        delta = int(sale_price) if bool(own_stock) else (int(sale_price) - int(cost_price))
+    elif paid_to == "ME":
+        delta = 0 if bool(own_stock) else -int(cost_price)
+    else:
+        delta = 0
     if delta == 0:
         return
-    balance_after = await get_current_partner_debt()
-    balance_before = balance_after - delta
-    await append_debt_ledger(
-        "ORDER_ADD",
+    await apply_partner_debt_delta(
         delta,
-        balance_before,
-        balance_after,
+        "ORDER_ADD",
         actor_id=actor_id,
         ref_id=ref_id,
         note=note,
+        db=db,
     )
 
 
 async def get_debt_base() -> int:
-    offset_raw = await get_config('partner_balance_offset', '0')
+    return await get_current_partner_debt()
+
+
+async def get_current_partner_debt(exclude_ref: str = "") -> int:
+    raw = await get_config('partner_balance_mmk', '0')
     try:
-        return int(round(float(offset_raw)))
+        return int(round(float(raw or 0)))
     except ValueError:
         return 0
 
 
-async def get_current_partner_debt(exclude_ref: str = "") -> int:
-    offset_val = await get_debt_base()
-
-    async with aiosqlite.connect(DB_PATH) as db:
-        cur_f = await db.execute('''
-            SELECT COALESCE(SUM(
-                CASE WHEN COALESCE(own_stock, 0) = 1 THEN sale_price
-                     ELSE (sale_price - cost_price)
-                END
-            ), 0)
-            FROM orders
-            WHERE status IN ('PENDING', 'COMPLETED', 'PARTIAL') AND COALESCE(settled, 1) = 0
-              AND COALESCE(paid_to, 'ME') = 'FRIEND' AND ref_id != ?
-        ''', (exclude_ref,))
-        f_profit = (await cur_f.fetchone())[0]
-
-        cur_m = await db.execute('''
-            SELECT COALESCE(SUM(
-                CASE WHEN COALESCE(own_stock, 0) = 1 THEN 0
-                     ELSE cost_price
-                END
-            ), 0)
-            FROM orders
-            WHERE status IN ('PENDING', 'COMPLETED', 'PARTIAL') AND COALESCE(settled, 1) = 0
-              AND COALESCE(paid_to, 'ME') = 'ME' AND ref_id != ?
-        ''', (exclude_ref,))
-        m_cost = (await cur_m.fetchone())[0]
-
-    return offset_val + f_profit - m_cost
-
-
 async def set_exact_partner_debt(target_amount: int, actor_id: int = 0, note: str = "") -> dict:
-    """Sets partner_balance_offset so live total debt equals target_amount without changing orders.settled."""
-    current_total = await get_current_partner_debt()
-    current_base = await get_debt_base()
-    unsettled_delta = current_total - current_base
-    new_debt_base = int(target_amount) - unsettled_delta
-    await set_config('partner_balance_offset', str(new_debt_base))
-    delta = int(target_amount) - current_total
-    await append_debt_ledger(
-        "MANUAL_SET",
-        delta,
-        current_total,
-        int(target_amount),
-        actor_id=actor_id,
-        note=note,
-    )
+    """Atomically sets running partner_balance_mmk to target_amount and logs MANUAL_SET."""
+    async with open_db() as conn:
+        await conn.execute("BEGIN IMMEDIATE")
+        try:
+            await _ensure_debt_ledger_table(conn)
+            row = await (await conn.execute("SELECT value FROM bot_config WHERE key = 'partner_balance_mmk'")).fetchone()
+            try:
+                bal_before = int(round(float((row[0] if row else "0") or 0)))
+            except ValueError:
+                bal_before = 0
+            target = int(target_amount)
+            delta = target - bal_before
+            await conn.execute("INSERT OR REPLACE INTO bot_config (key, value) VALUES ('partner_balance_mmk', ?)", (str(target),))
+            ts = datetime.datetime.now(MMT_TZ).strftime("%Y-%m-%d %H:%M:%S")
+            await conn.execute(
+                '''
+                INSERT INTO debt_ledger (timestamp, actor_id, event_type, ref_id, delta, balance_before, balance_after, note)
+                VALUES (?, ?, 'MANUAL_SET', '', ?, ?, ?, ?)
+                ''',
+                (ts, int(actor_id or 0), delta, bal_before, target, str(note or "")),
+            )
+            await conn.commit()
+        except Exception:
+            await conn.rollback()
+            raise
+    if _config_cache_loaded and _config_cache_db_path == DB_PATH:
+        _config_cache["partner_balance_mmk"] = str(target)
     return {
-        "balance_before": current_total,
-        "balance_after": int(target_amount),
+        "balance_before": bal_before,
+        "balance_after": target,
         "delta": delta,
-        "new_base": new_debt_base,
-        "unsettled_delta": unsettled_delta,
+        "new_base": target,
+        "unsettled_delta": 0,
     }
 
 
@@ -2103,47 +2404,8 @@ async def adjust_partner_debt(
     actor_id: int = 0,
     note: str = "",
 ) -> dict:
-    """Adjusts partner_balance_offset relatively by delta without changing orders.settled."""
-    balance_before = await get_current_partner_debt()
-    current_base = await get_debt_base()
-    new_base = current_base + int(delta)
-    await set_config('partner_balance_offset', str(new_base))
-    balance_after = balance_before + int(delta)
-    await append_debt_ledger(
-        event_type,
-        int(delta),
-        balance_before,
-        balance_after,
-        actor_id=actor_id,
-        note=note,
-    )
-    return {
-        "balance_before": balance_before,
-        "balance_after": balance_after,
-        "delta": int(delta),
-        "new_base": new_base,
-    }
-
-
-async def settle_partner_debt(actor_id: int = 0, note: str = "") -> tuple[int, int]:
-    """Marks unsettled orders as settled=1, resets base to 0, and appends a SETTLE ledger row."""
-    balance_before = await get_current_partner_debt()
-    async with aiosqlite.connect(DB_PATH) as db:
-        cursor = await db.execute(
-            "UPDATE orders SET settled = 1 WHERE status IN ('PENDING', 'COMPLETED', 'PARTIAL') AND COALESCE(settled, 1) = 0"
-        )
-        count = cursor.rowcount
-        await db.execute("INSERT OR REPLACE INTO bot_config (key, value) VALUES ('partner_balance_offset', '0')")
-        await db.commit()
-    await append_debt_ledger(
-        "SETTLE",
-        -balance_before,
-        balance_before,
-        0,
-        actor_id=actor_id,
-        note=note or f"Settled {count} orders",
-    )
-    return count, balance_before
+    """Atomically adjusts running partner_balance_mmk by delta and logs event_type."""
+    return await apply_partner_debt_delta(delta, event_type, actor_id=actor_id, note=note)
 
 
 async def get_debt_ledger_entries(limit: int = 15) -> list[tuple]:
@@ -2347,36 +2609,121 @@ async def refund_checkout_acoins_if_any(db: aiosqlite.Connection, checkout_id: s
 
 
 async def expire_stale_miniapp_checkouts() -> int:
-    """Marks AWAITING_PAYMENT Mini App checkouts & wallet top-ups past expires_at as EXPIRED."""
-    now_iso = datetime.datetime.now(MMT_TZ).isoformat()
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("PRAGMA busy_timeout = 5000")
+    """Marks stale AWAITING_PAYMENT & 24h-idle REUPLOAD_REQUESTED checkouts/top-ups as EXPIRED."""
+    now_dt = now_mmt()
+    now_iso = now_dt.isoformat()
+    reupload_cutoff_iso = (now_dt - datetime.timedelta(hours=24)).isoformat()
+    hold_ids_to_release: list[int] = []
+    async with open_db() as db:
         await db.execute("BEGIN IMMEDIATE")
-        cur_rows = await db.execute(
-            "SELECT checkout_id FROM miniapp_checkouts WHERE status = 'AWAITING_PAYMENT' AND expires_at < ?",
-            (now_iso,),
-        )
-        expired_ids = [r[0] for r in await cur_rows.fetchall()]
-        for cid in expired_ids:
-            await refund_checkout_wallet_if_any(db, cid, "CHECKOUT_EXPIRED_REFUND")
-        cur = await db.execute(
-            """
-            UPDATE miniapp_checkouts
-            SET status = 'EXPIRED', updated_at = ?
-            WHERE status = 'AWAITING_PAYMENT' AND expires_at < ?
-            """,
-            (now_iso, now_iso),
-        )
-        cur_top = await db.execute(
-            """
-            UPDATE wallet_topups
-            SET status = 'EXPIRED', updated_at = ?
-            WHERE status = 'AWAITING_PAYMENT' AND expires_at < ?
-            """,
-            (now_iso, now_iso),
-        )
-        await db.commit()
-        return cur.rowcount + cur_top.rowcount
+        try:
+            cur_rows = await db.execute(
+                """
+                SELECT checkout_id, COALESCE(bf_hold_account_ids_json, '[]')
+                FROM miniapp_checkouts
+                WHERE (status = 'AWAITING_PAYMENT' AND expires_at < ?)
+                   OR (status = 'REUPLOAD_REQUESTED' AND updated_at < ?)
+                """,
+                (now_iso, reupload_cutoff_iso),
+            )
+            expired_rows = await cur_rows.fetchall()
+            for cid, holds_raw in expired_rows:
+                await refund_checkout_wallet_if_any(db, cid, "CHECKOUT_EXPIRED_REFUND")
+                try:
+                    parsed = json.loads(holds_raw or "[]")
+                    if isinstance(parsed, list):
+                        for aid in parsed:
+                            if str(aid).isdigit() and int(aid) > 0:
+                                hold_ids_to_release.append(int(aid))
+                except Exception:
+                    pass
+            cur = await db.execute(
+                """
+                UPDATE miniapp_checkouts
+                SET status = 'EXPIRED', bf_hold_account_ids_json = '[]', updated_at = ?
+                WHERE (status = 'AWAITING_PAYMENT' AND expires_at < ?)
+                   OR (status = 'REUPLOAD_REQUESTED' AND updated_at < ?)
+                """,
+                (now_iso, now_iso, reupload_cutoff_iso),
+            )
+            cur_top = await db.execute(
+                """
+                UPDATE wallet_topups
+                SET status = 'EXPIRED', updated_at = ?
+                WHERE status = 'AWAITING_PAYMENT' AND expires_at < ?
+                """,
+                (now_iso, now_iso),
+            )
+            await db.commit()
+            expired_count = cur.rowcount + cur_top.rowcount
+        except Exception:
+            await db.rollback()
+            raise
+
+    if hold_ids_to_release:
+        try:
+            from bshop_client import bshop_bf_release_hold, is_bshop_configured
+            if is_bshop_configured(require_secret=True):
+                bot = get_telegram_bot()
+                for aid in dict.fromkeys(hold_ids_to_release):
+                    try:
+                        await bshop_bf_release_hold(aid)
+                    except Exception as exc_rel:
+                        print(f"[BF HOLD RELEASE ERR] account_id={aid}: {exc_rel}")
+                        if bot is not None:
+                            await notify_ops_error(bot, "BF_HOLD_RELEASE", f"Failed to release BF hold #{aid}", str(exc_rel))
+        except Exception as exc_imp:
+            print(f"[BF HOLD RELEASE IMPORT ERR] {exc_imp}")
+    return expired_count
+
+
+def _create_online_db_backup_sync(src_path: str, dest_path: str) -> tuple[str, int]:
+    """Creates a consistent WAL-safe SQLite snapshot using the online backup API."""
+    os.makedirs(os.path.dirname(os.path.abspath(dest_path)), exist_ok=True)
+    src = sqlite3.connect(src_path, timeout=15.0)
+    dst = sqlite3.connect(dest_path)
+    try:
+        try:
+            src.execute("PRAGMA wal_checkpoint(PASSIVE)")
+        except Exception:
+            pass
+        src.backup(dst)
+        dst.execute("PRAGMA integrity_check")
+    finally:
+        dst.close()
+        src.close()
+    return dest_path, os.path.getsize(dest_path)
+
+
+async def create_online_db_backup(dest_path: str | None = None, backup_dir: str | None = None) -> tuple[str, int]:
+    """Async wrapper for creating a WAL-safe SQLite online backup."""
+    if not dest_path:
+        bdir = backup_dir or os.path.join(os.path.dirname(os.path.abspath(DB_PATH)), "backups")
+        ts = now_mmt().strftime("%Y-%m-%d_%H-%M-%S")
+        dest_path = os.path.join(bdir, f"ashop_backup_{ts}.db")
+    return await asyncio.to_thread(_create_online_db_backup_sync, DB_PATH, dest_path)
+
+
+def prune_old_backups(backup_dir: str, keep_count: int = 14) -> list[str]:
+    """Deletes oldest ashop_backup_*.db files beyond keep_count; returns deleted paths."""
+    if not backup_dir or not os.path.isdir(backup_dir):
+        return []
+    keep = max(1, int(keep_count or 14))
+    files = []
+    for name in os.listdir(backup_dir):
+        if name.startswith("ashop_backup_") and name.endswith(".db"):
+            full = os.path.join(backup_dir, name)
+            if os.path.isfile(full):
+                files.append((os.path.getmtime(full), name, full))
+    files.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    deleted: list[str] = []
+    for _, _, full in files[keep:]:
+        try:
+            os.remove(full)
+            deleted.append(full)
+        except OSError:
+            pass
+    return deleted
 
 
 async def get_roblox_group_ids() -> list[int]:
@@ -2390,85 +2737,6 @@ async def get_roblox_group_ids() -> list[int]:
             if gid not in out:
                 out.append(gid)
     return out
-
-
-async def get_dm_selfhelp_mode() -> str:
-    mode = (await get_config("dm_selfhelp_mode", "ALLOWLIST") or "ALLOWLIST").strip().upper()
-    if mode not in ("ALLOWLIST", "ALL", "OFF"):
-        return "ALLOWLIST"
-    return mode
-
-
-async def get_dm_test_users() -> set[int]:
-    raw = await get_config("dm_selfhelp_test_users", "[]")
-    try:
-        arr = json.loads(raw or "[]")
-        if isinstance(arr, list):
-            return {int(x) for x in arr if str(x).lstrip("-").isdigit() and int(x) > 0}
-    except Exception:
-        pass
-    return set()
-
-
-async def set_dm_test_users(user_ids: set[int]) -> None:
-    clean = sorted({int(x) for x in user_ids if int(x) > 0})
-    await set_config("dm_selfhelp_test_users", json.dumps(clean))
-
-
-async def is_dm_selfhelp_allowed(tg_user_id: int) -> bool:
-    if not tg_user_id or int(tg_user_id) <= 0:
-        return False
-    mode = await get_dm_selfhelp_mode()
-    if mode == "OFF":
-        return False
-    if mode == "ALL":
-        return True
-    allowed = await get_dm_test_users()
-    return int(tg_user_id) in allowed
-
-
-async def pause_dm_session(tg_user_id: int, minutes: int = 30) -> None:
-    if not tg_user_id or int(tg_user_id) <= 0:
-        return
-    uid = int(tg_user_id)
-    now_dt = datetime.datetime.now(MMT_TZ)
-    until_iso = (now_dt + datetime.timedelta(minutes=max(1, int(minutes)))).isoformat()
-    now_iso = now_dt.isoformat()
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute(
-            """
-            INSERT INTO dm_sessions (tg_user_id, state, draft_json, paused_until, updated_at)
-            VALUES (?, 'IDLE', '{}', ?, ?)
-            ON CONFLICT(tg_user_id) DO UPDATE SET
-                paused_until = excluded.paused_until,
-                updated_at = excluded.updated_at
-            """,
-            (uid, until_iso, now_iso),
-        )
-        await db.commit()
-
-
-async def rearm_dm_session_for_reupload(tg_user_id: int, checkout_id: str, b_conn_id: str = "") -> None:
-    if not tg_user_id or int(tg_user_id) <= 0:
-        return
-    uid = int(tg_user_id)
-    now_iso = datetime.datetime.now(MMT_TZ).isoformat()
-    draft_str = json.dumps({"checkout_id": checkout_id.strip().upper(), "hint_sent": False})
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute(
-            """
-            INSERT INTO dm_sessions (tg_user_id, business_connection_id, state, draft_json, paused_until, updated_at)
-            VALUES (?, ?, 'AWAITING_RECEIPT', ?, '', ?)
-            ON CONFLICT(tg_user_id) DO UPDATE SET
-                business_connection_id = CASE WHEN excluded.business_connection_id != '' THEN excluded.business_connection_id ELSE dm_sessions.business_connection_id END,
-                state = 'AWAITING_RECEIPT',
-                draft_json = excluded.draft_json,
-                paused_until = '',
-                updated_at = excluded.updated_at
-            """,
-            (uid, (b_conn_id or "").strip(), draft_str, now_iso),
-        )
-        await db.commit()
 
 
 async def get_support_group_id() -> int:

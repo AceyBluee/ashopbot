@@ -33,6 +33,10 @@ except ImportError:
 _ocr_engine = None
 _ocr_init_attempted = False
 _ocr_lock = threading.Lock()
+# Global concurrency semaphore shared by ALL OCR/enhance callers to protect 1 GB VPS RAM
+OCR_SEMAPHORE = asyncio.Semaphore(1)
+Image.MAX_IMAGE_PIXELS = 25_000_000
+_MAX_INPUT_PIXELS = 20_000_000
 
 KBZPAY_EPOCH = datetime.date(2015, 1, 1)
 
@@ -208,7 +212,8 @@ def enhance_kpay_receipt_photo(image_bytes: bytes) -> dict:
 
 
 async def enhance_kpay_receipt_photo_async(image_bytes: bytes) -> dict:
-    return await asyncio.to_thread(enhance_kpay_receipt_photo, image_bytes)
+    async with OCR_SEMAPHORE:
+        return await asyncio.to_thread(enhance_kpay_receipt_photo, image_bytes)
 
 
 async def ensure_kpay_column():
@@ -241,14 +246,22 @@ async def ensure_kpay_column():
 
 
 async def check_duplicate_txn_id(txn_id: str) -> tuple[bool, str | None, str | None]:
-    """Checks if a KPay Transaction ID was already used in orders, Mini App receipts, or Wallet top-ups."""
+    """Checks if a KPay Transaction ID was already used in orders (incl. multi-slip JSON), Mini App receipts, or Wallet top-ups."""
     if not txn_id:
         return False, None, None
-    await ensure_kpay_column()
+    clean_tid = str(txn_id).strip()
+    if not clean_tid:
+        return False, None, None
     async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("PRAGMA busy_timeout = 5000")
         cursor = await db.execute(
-            "SELECT ref_id, customer FROM orders WHERE kpay_txn_id = ? LIMIT 1",
-            (txn_id,),
+            """
+            SELECT ref_id, customer FROM orders
+            WHERE kpay_txn_id = ?
+               OR COALESCE(kpay_txn_ids_json, '[]') LIKE ?
+            LIMIT 1
+            """,
+            (clean_tid, f'%"{clean_tid}"%'),
         )
         row = await cursor.fetchone()
         if row:
@@ -268,7 +281,7 @@ async def check_duplicate_txn_id(txn_id: str) -> tuple[bool, str | None, str | N
                   AND COALESCE(c.status, '') NOT IN ('REJECTED', 'EXPIRED', 'CANCELLED')
                 LIMIT 1
                 """,
-                (txn_id,),
+                (clean_tid,),
             )
             ma_row = await cur_ma.fetchone()
             if ma_row:
@@ -287,7 +300,7 @@ async def check_duplicate_txn_id(txn_id: str) -> tuple[bool, str | None, str | N
                   AND status NOT IN ('REJECTED', 'EXPIRED', 'CANCELLED')
                 LIMIT 1
                 """,
-                (txn_id,),
+                (clean_tid,),
             )
             wt_row = await cur_wt.fetchone()
             if wt_row:
@@ -511,15 +524,14 @@ def _extract_all_mmk_amounts(lines: list[str]) -> tuple[int | None, list[int]]:
                 out.append(x)
         return out
 
+    # Merge ALL amount sources so editing only header or only detail row always triggers AMOUNT_DUAL_MISMATCH
+    all_unique = _uniq(neg_vals + dec_vals + ks_vals)
     if neg_vals:
-        uniq_neg = _uniq(neg_vals)
-        return neg_vals[0], uniq_neg
+        return neg_vals[0], all_unique
     if dec_vals:
-        uniq_dec = _uniq(dec_vals)
-        return max(uniq_dec), uniq_dec
+        return max(_uniq(dec_vals)), all_unique
     if ks_vals:
-        uniq_ks = _uniq(ks_vals)
-        return max(uniq_ks), uniq_ks
+        return max(_uniq(ks_vals)), all_unique
     return None, []
 
 
@@ -740,22 +752,32 @@ def _matches_candidate_name(
     *,
     last4_matches: bool = False,
 ) -> tuple[bool, str | None]:
-    """Returns (matched, canonical_name_if_confirmed)."""
+    """Returns (matched, canonical_name_if_confirmed). Prevents short single-token spoofing."""
     nc = _normalize_name(candidate)
     if not nc:
         return False, None
     max_d = 2 if last4_matches else 1
     nc_nospace = _normalize_nospace(candidate)
-    if nc in norm_rec or norm_rec in nc:
+    # Full candidate name inside recipient string (never allow short norm_rec inside nc!)
+    if nc in norm_rec:
         return True, (candidate.strip() if (rec_nospace == nc_nospace or last4_matches) else None)
-    if nc_nospace and (nc_nospace == rec_nospace or _levenshtein_le(rec_nospace, nc_nospace, max_d)):
+    if nc_nospace and len(rec_nospace) >= 6 and (
+        nc_nospace == rec_nospace or _levenshtein_le(rec_nospace, nc_nospace, max_d)
+    ):
         return True, (candidate.strip() if (rec_nospace == nc_nospace or last4_matches) else None)
 
     nc_no_title = re.sub(r"^(?:mg|ma|u|daw|ko)\s+", "", nc).strip()
     nc_no_title_ns = _normalize_nospace(nc_no_title)
-    if len(nc_no_title_ns) >= 6:
+    if len(nc_no_title_ns) >= 6 and len(rec_nospace) >= 6:
         if nc_no_title in norm_rec or nc_no_title_ns in rec_nospace or _levenshtein_le(rec_nospace, nc_no_title_ns, max_d):
             return True, (candidate.strip() if (rec_nospace == nc_no_title_ns or last4_matches) else None)
+
+    # Multi-token overlap (at least 2 distinct significant tokens, never single-token 'Mg'/'Aung')
+    ignore_titles = {"mg", "ma", "u", "daw", "ko", "sayar"}
+    cand_toks = {t for t in nc.split() if len(t) >= 2 and t not in ignore_titles}
+    rec_toks = {t for t in norm_rec.split() if len(t) >= 2 and t not in ignore_titles}
+    if len(cand_toks) >= 2 and len(cand_toks & rec_toks) >= 2:
+        return True, (candidate.strip() if last4_matches else None)
     return False, None
 
 
@@ -930,13 +952,20 @@ def _decode_qr_multipass(img_rgb: np.ndarray) -> tuple[str, str]:
             except Exception:
                 pass
 
-            # Pass 3 & 4: Bottom half crop with 2x & 3x Lanczos4 upscaling + binarization
+            # Pass 3 & 4: Bottom half crop with bounded 2x & 3x Lanczos4 upscaling + binarization
             try:
-                h = img_rgb.shape[0]
-                if h >= 120:
+                h, w = img_rgb.shape[:2]
+                if h >= 120 and w >= 120:
                     bottom_gray = cv2.cvtColor(img_rgb[int(h * 0.48) :, :], cv2.COLOR_RGB2GRAY)
+                    bh, bw = bottom_gray.shape[:2]
                     for scale in (2, 3):
-                        up = cv2.resize(bottom_gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_LANCZOS4)
+                        if max(bw * scale, bh * scale) > 3000:
+                            eff_scale = min(3000.0 / max(bw, bh), float(scale))
+                            if eff_scale <= 1.05:
+                                continue
+                        else:
+                            eff_scale = float(scale)
+                        up = cv2.resize(bottom_gray, None, fx=eff_scale, fy=eff_scale, interpolation=cv2.INTER_LANCZOS4)
                         txt = _try_zxing(up)
                         if txt:
                             del up, bottom_gray
@@ -1539,17 +1568,18 @@ async def verify_kpay_receipt_cross_check_async(
         except Exception:
             my_last4 = my_last4 or "2010"
             friend_last4 = friend_last4 or "1232"
-    return await asyncio.to_thread(
-        verify_kpay_receipt_cross_check,
-        image_bytes,
-        my_names=my_names,
-        friend_names=friend_names,
-        my_last4=my_last4,
-        friend_last4=friend_last4,
-        expected_amount_mmk=expected_amount_mmk,
-        reference_dt=reference_dt,
-        raw_metadata_bytes=raw_metadata_bytes,
-    )
+    async with OCR_SEMAPHORE:
+        return await asyncio.to_thread(
+            verify_kpay_receipt_cross_check,
+            image_bytes,
+            my_names=my_names,
+            friend_names=friend_names,
+            my_last4=my_last4,
+            friend_last4=friend_last4,
+            expected_amount_mmk=expected_amount_mmk,
+            reference_dt=reference_dt,
+            raw_metadata_bytes=raw_metadata_bytes,
+        )
 
 
 def scan_kpay_receipt_bytes(

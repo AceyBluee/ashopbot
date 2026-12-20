@@ -39,6 +39,7 @@ from config_db import (
     DISCORD_URL,
     FACEBOOK_URL,
     FAQ_URL,
+    MMT_TZ,
     POST_CHANNEL_ID,
     PUBLIC_RECEIPT_CHANNEL_ID,
     TEST_CHANNEL_ID,
@@ -52,6 +53,7 @@ from config_db import (
     can_fulfill_orders,
     censor_roblox_name,
     check_anti_spam,
+    create_online_db_backup,
     expire_stale_miniapp_checkouts,
     get_admin_dm_url,
     get_admin_handle,
@@ -61,6 +63,7 @@ from config_db import (
     get_friend_id,
     get_kpay_label,
     get_method_rates,
+    get_noti_group_id,
     get_ops_chat_id,
     get_partner_name,
     get_shop_name,
@@ -74,13 +77,18 @@ from config_db import (
     log_order_debt_add,
     normalize_channel_id,
     notify_ops_error,
+    now_mmt,
+    now_mmt_iso,
+    open_db,
     parse_debt_amount,
+    parse_mmt,
+    prune_old_backups,
+    prune_runtime_caches,
     remove_db_admin,
     render_custom_emojis,
     set_config,
     set_exact_partner_debt,
     set_telegram_bot,
-    settle_partner_debt,
     set_user_lang,
     toggle_db_admin,
     user_states,
@@ -132,7 +140,10 @@ from orders_crm import (
     cmd_order,
     cmd_orders,
     cmd_ownstock,
+    cmd_addkpay,
+    cmd_autobackup,
     cmd_partner,
+    cmd_pause,
     cmd_pending,
     cmd_ping,
     cmd_preorder,
@@ -141,8 +152,11 @@ from orders_crm import (
     cmd_receipt,
     cmd_refund,
     cmd_removeadmin,
+    cmd_resume,
     cmd_sale,
     cmd_scan,
+    cmd_search,
+    cmd_setbfmarkup,
     cmd_setdebt,
     cmd_setdonetext,
     cmd_setfriend,
@@ -162,7 +176,6 @@ from orders_crm import (
     cmd_setstock,
     cmd_setsupportgp,
     cmd_settings,
-    cmd_settle,
     cmd_setvouchcount,
     cmd_setvouchpost,
     cmd_stats,
@@ -194,6 +207,8 @@ from orders_crm import (
     handle_vouch_callback,
     handle_vouch_comment_counter,
     parse_quick_forward_code,
+    pause_order_timer_by_ref,
+    refund_failed_bf_checkout_to_wallet,
     reject_miniapp_checkout,
     reject_wallet_topup,
     render_admin_settings,
@@ -209,6 +224,7 @@ from orders_crm import (
     render_pending_orders_view,
     request_miniapp_reupload,
     resume_held_order_by_ref,
+    resume_order_timer_by_ref,
     resolve_order_debt_fields,
     run_enhance_receipt_action,
     submit_order_to_bshop,
@@ -216,20 +232,7 @@ from orders_crm import (
     toggle_own_stock_status,
 )
 
-_bshop_sending_refs: set[str] = set()
 from receipt_gen import close_roblox_http_client, generate_stats_card_image
-from ai_assistant import (
-    cmd_ai,
-    cmd_aikey,
-    cmd_aitest,
-    cmd_aikpay,
-    handle_ai_callback,
-)
-from dm_selfhelp import (
-    cmd_setdmimg,
-    cmd_testuser,
-    handle_dm_selfhelp_callback,
-)
 
 async def _build_public_redirect_reply():
     shop_name = await get_shop_name()
@@ -803,24 +806,37 @@ async def handle_user_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             user_states.pop(user_id, None)
             pts = raw_text.split()
             if len(pts) >= 3:
-                await set_config('tier1_rate', pts[0])
-                await set_config('tier2_rate', pts[1])
-                await set_config('tier3_rate', pts[2])
+                try:
+                    r1, r2, r3 = float(pts[0]), float(pts[1]), float(pts[2])
+                    if not (0 < r1 <= 10000 and 0 < r2 <= 10000 and 0 < r3 <= 10000):
+                        raise ValueError
+                    bc = float(pts[3]) if len(pts) >= 4 else None
+                    if bc is not None and not (0 < bc <= 10000):
+                        raise ValueError
+                except ValueError:
+                    await msg.reply_text("❌ Rates must be valid positive numbers (e.g. <code>59 58 57 49</code>).", parse_mode="HTML")
+                    return
+                await set_config('tier1_rate', str(r1))
+                await set_config('tier2_rate', str(r2))
+                await set_config('tier3_rate', str(r3))
                 cost_info = ""
-                if len(pts) >= 4:
-                    await set_config('plus_buy_rate', pts[3])
-                    cost_info = f" | Buy Cost: <code>{pts[3]} Ks</code>"
-                await msg.reply_text(f"✅ Plus Tiers updated: <code>{pts[0]} / {pts[1]} / {pts[2]} Ks</code>{cost_info}", parse_mode="HTML")
+                if bc is not None:
+                    await set_config('plus_buy_rate', str(bc))
+                    cost_info = f" | Buy Cost: <code>{bc:g} Ks</code>"
+                await msg.reply_text(f"✅ Plus Tiers updated: <code>{r1:g} / {r2:g} / {r3:g} Ks</code>{cost_info}", parse_mode="HTML")
             else:
                 await msg.reply_text("❌ Send 3 numbers (e.g. <code>59 58 57</code>) or 4 with buy cost (e.g. <code>59 58 57 49</code>).", parse_mode="HTML")
             return
 
         elif current_state == "WAITING_SET_PLUS_COST":
             user_states.pop(user_id, None)
-            if raw_text.replace(".", "").isdigit():
-                await set_config('plus_buy_rate', raw_text)
-                await msg.reply_text(f"✅ Plus Buy Cost updated to: <code>{raw_text} Ks</code>", parse_mode="HTML")
-            else:
+            try:
+                cv = float(raw_text)
+                if not (0 < cv <= 10000):
+                    raise ValueError
+                await set_config('plus_buy_rate', str(cv))
+                await msg.reply_text(f"✅ Plus Buy Cost updated to: <code>{cv:g} Ks</code>", parse_mode="HTML")
+            except ValueError:
                 await msg.reply_text("❌ Invalid number.")
             return
 
@@ -828,9 +844,16 @@ async def handle_user_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             user_states.pop(user_id, None)
             pts = raw_text.split()
             if len(pts) >= 2:
-                await set_config('gp_sell_rate', pts[0])
-                await set_config('gp_buy_rate', pts[1])
-                await msg.reply_text(f"✅ Group Rates updated: Sell <code>{pts[0]}</code> / Buy <code>{pts[1]} Ks</code>", parse_mode="HTML")
+                try:
+                    gs, gb = float(pts[0]), float(pts[1])
+                    if not (0 < gs <= 10000 and 0 < gb <= 10000):
+                        raise ValueError
+                except ValueError:
+                    await msg.reply_text("❌ Rates must be valid positive numbers (e.g. <code>46 36</code>).", parse_mode="HTML")
+                    return
+                await set_config('gp_sell_rate', str(gs))
+                await set_config('gp_buy_rate', str(gb))
+                await msg.reply_text(f"✅ Group Rates updated: Sell <code>{gs:g}</code> / Buy <code>{gb:g} Ks</code>", parse_mode="HTML")
             else:
                 await msg.reply_text("❌ Send 2 numbers (e.g. <code>46 36</code>).", parse_mode="HTML")
             return
@@ -1001,14 +1024,6 @@ async def handle_user_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await msg.reply_text(await render_debt_ledger_log(limit), parse_mode="HTML")
             return
 
-        if dot_cmd == ".settle":
-            count, bal_before = await settle_partner_debt(actor_id=user_id)
-            await msg.reply_text(
-                f"✅ Settled {count} orders (cleared <code>{bal_before:,} MMK</code>) &amp; reset debt to 0 MMK.",
-                parse_mode="HTML",
-            )
-            return
-
     if raw_text.strip().lower() == ".enhance" and await is_friend_or_admin(user_id, chat_id):
         await run_enhance_receipt_action(context.bot, msg, chat_id)
         return
@@ -1086,7 +1101,7 @@ async def handle_user_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
             if is_pending_order:
                 ref_id = f"#ORD-{date_compact}-{random.randint(1000, 9999)}"
-                now_iso = datetime.datetime.now().isoformat()
+                now_iso = now_mmt_iso()
                 async with aiosqlite.connect(DB_PATH) as db:
                     await db.execute('''
                         INSERT INTO orders (ref_id, customer, roblox_user, robux_amount, sale_price, cost_price, start_time, status, method, paid_to, settled, receipt_file_id, customer_chat_id, kpay_txn_id, own_stock, source)
@@ -1275,13 +1290,7 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             pass
         return
 
-    if await handle_dm_selfhelp_callback(query, context):
-        return
-
     if await handle_vouch_callback(query, context):
-        return
-
-    if await handle_ai_callback(query, context):
         return
 
     if data.startswith("stats_view:"):
@@ -1689,6 +1698,74 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             pass
         return
 
+    if data.startswith("ma_bf_refund_wallet:"):
+        if not user_is_admin:
+            try:
+                await query.answer("Admin only.", show_alert=True)
+            except Exception:
+                pass
+            return
+        cid = data.split(":", 1)[1].strip().upper()
+        rf_res = await refund_failed_bf_checkout_to_wallet(context.bot, cid, actor_id=user_id)
+        if rf_res.get("ok"):
+            try:
+                await query.answer(f"Refunded {rf_res.get('refunded_mmk', 0):,} Ks to wallet!")
+            except Exception:
+                pass
+            try:
+                await query.edit_message_text(
+                    f"✅ <b>Refunded to AShop Wallet</b>\n• Checkout: <code>{html.escape(cid)}</code>\n• Amount: <b>+{int(rf_res.get('refunded_mmk', 0)):,} MMK</b>",
+                    parse_mode="HTML",
+                )
+            except Exception:
+                pass
+        else:
+            try:
+                await query.answer(str(rf_res.get("error") or "Already refunded"), show_alert=True)
+            except Exception:
+                pass
+        return
+
+    if data.startswith("order_pause_"):
+        if not user_is_admin:
+            try:
+                await query.answer("Admin only.", show_alert=True)
+            except Exception:
+                pass
+            return
+        ref_id = data.replace("order_pause_", "", 1).strip()
+        ok_p, msg_p = await pause_order_timer_by_ref(ref_id, actor_id=user_id)
+        try:
+            await query.answer("⏸ Timer paused" if ok_p else "Could not pause", show_alert=not ok_p)
+        except Exception:
+            pass
+        if ok_p and query.message:
+            try:
+                await query.message.reply_text(msg_p, parse_mode="HTML")
+            except Exception:
+                pass
+        return
+
+    if data.startswith("order_resume_"):
+        if not user_is_admin:
+            try:
+                await query.answer("Admin only.", show_alert=True)
+            except Exception:
+                pass
+            return
+        ref_id = data.replace("order_resume_", "", 1).strip()
+        ok_r, msg_r = await resume_order_timer_by_ref(ref_id, actor_id=user_id)
+        try:
+            await query.answer("▶️ Timer resumed" if ok_r else "Could not resume", show_alert=not ok_r)
+        except Exception:
+            pass
+        if ok_r and query.message:
+            try:
+                await query.message.reply_text(msg_r, parse_mode="HTML")
+            except Exception:
+                pass
+        return
+
     if data.startswith("hold_resume_"):
         if not user_is_admin:
             try:
@@ -1845,38 +1922,28 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
                 pass
             return
         ref_id = data.replace("bshop_send_", "").strip()
-        if ref_id in _bshop_sending_refs:
-            try:
-                await query.answer("⏳ Already submitting to BShop...", show_alert=True)
-            except Exception:
-                pass
-            return
-        _bshop_sending_refs.add(ref_id)
         try:
+            await query.answer(f"🤖 Sending {ref_id} via BShop Plus...")
+        except Exception:
+            pass
+        ok_bs, bs_msg = await submit_order_to_bshop(context.bot, ref_id)
+        if ok_bs:
+            caption_or_text = query.message.caption_html if query.message.caption else query.message.text_html
+            new_text = f"{caption_or_text}\n\n🤖 <b>Queued on BShop Plus (Auto-Polling)</b>"
+            queued_markup = InlineKeyboardMarkup([[
+                InlineKeyboardButton("🔄 Check BShop Status", callback_data=f"bshop_check_{ref_id}"),
+                InlineKeyboardButton("✅ Done Manually", callback_data=f"fulfill_{ref_id}"),
+            ]])
             try:
-                await query.answer(f"🤖 Sending {ref_id} via BShop Plus...")
+                if query.message.caption:
+                    await query.edit_message_caption(caption=new_text, parse_mode="HTML", reply_markup=queued_markup)
+                else:
+                    await query.edit_message_text(text=new_text, parse_mode="HTML", reply_markup=queued_markup)
             except Exception:
                 pass
-            ok_bs, bs_msg = await submit_order_to_bshop(context.bot, ref_id)
-            if ok_bs:
-                caption_or_text = query.message.caption_html if query.message.caption else query.message.text_html
-                new_text = f"{caption_or_text}\n\n🤖 <b>Queued on BShop Plus (Auto-Polling)</b>"
-                queued_markup = InlineKeyboardMarkup([[
-                    InlineKeyboardButton("🔄 Check BShop Status", callback_data=f"bshop_check_{ref_id}"),
-                    InlineKeyboardButton("✅ Done Manually", callback_data=f"fulfill_{ref_id}"),
-                ]])
-                try:
-                    if query.message.caption:
-                        await query.edit_message_caption(caption=new_text, parse_mode="HTML", reply_markup=queued_markup)
-                    else:
-                        await query.edit_message_text(text=new_text, parse_mode="HTML", reply_markup=queued_markup)
-                except Exception:
-                    pass
-                await context.bot.send_message(chat_id=chat_id, text=bs_msg, parse_mode="HTML")
-            else:
-                await context.bot.send_message(chat_id=chat_id, text=bs_msg, parse_mode="HTML")
-        finally:
-            _bshop_sending_refs.discard(ref_id)
+            await context.bot.send_message(chat_id=chat_id, text=bs_msg, parse_mode="HTML")
+        else:
+            await context.bot.send_message(chat_id=chat_id, text=bs_msg, parse_mode="HTML")
         return
 
     if data.startswith("bshop_check_"):
@@ -1978,25 +2045,26 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
     elif data.startswith("ordtbl:"):
         if not user_is_admin:
             return
+        try:
+            await query.answer()
+        except Exception:
+            pass
         _, flt, page_str = data.split(":")
         await render_orders_table(query, filter_mode=flt, page=int(page_str), is_edit=True)
-        return
-
-    elif data == "partner_settle_confirm":
-        if not user_is_admin:
-            return
-        count, bal_before = await settle_partner_debt(actor_id=user_id)
-        await render_partner_ledger(query, is_edit=True, banner=f"✅ Settled {count} orders ({bal_before:,} MMK) & reset debt to 0!")
         return
 
     elif data == "partner_debt_log":
         if not user_is_admin:
             return
+        try:
+            await query.answer()
+        except Exception:
+            pass
         log_text = await render_debt_ledger_log(15)
         log_markup = InlineKeyboardMarkup([
             [
                 InlineKeyboardButton("🔄 Refresh Log", callback_data="partner_debt_log"),
-                InlineKeyboardButton("⬅️ Back to Ledger", callback_data="partner_refresh"),
+                InlineKeyboardButton("⬅️ Back to Balance", callback_data="partner_refresh"),
             ]
         ])
         await query.edit_message_text(log_text, parse_mode="HTML", reply_markup=log_markup)
@@ -2005,12 +2073,20 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
     elif data == "partner_refresh":
         if not user_is_admin:
             return
+        try:
+            await query.answer()
+        except Exception:
+            pass
         await render_partner_ledger(query, is_edit=True)
         return
 
     elif data == "partner_toggle_own_stock":
         if not user_is_admin:
             return
+        try:
+            await query.answer()
+        except Exception:
+            pass
         status_text = await toggle_own_stock_status()
         await render_partner_ledger(query, is_edit=True, banner=status_text.split(chr(10))[0].replace("<b>", "").replace("</b>", ""))
         return
@@ -2018,6 +2094,10 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
     elif data == "switch_collector_default":
         if not user_is_admin:
             return
+        try:
+            await query.answer()
+        except Exception:
+            pass
         curr = await get_config('default_payment_collector', 'FRIEND')
         new_col = 'ME' if curr == 'FRIEND' else 'FRIEND'
         await set_config('default_payment_collector', new_col)
@@ -2027,14 +2107,18 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
     elif data.startswith("cfg_prompt:"):
         if not user_is_admin:
             return
+        try:
+            await query.answer()
+        except Exception:
+            pass
         action = data.split(":", 1)[1]
         cancel_btn = InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data="cancel_input")]])
 
         partner_name = await get_partner_name()
         prompts = {
-            "DEBT": ("WAITING_SET_DEBT", f"✏️ Send the <b>exact total live debt</b> (e.g. <code>900k</code>, <code>0</code> if {html.escape(partner_name)} owes you, or <code>-15k</code> if you owe them) + optional note.\n<i>Never changes unsettled order flags.</i>"),
-            "ADD_DEBT": ("WAITING_ADD_DEBT", "➕ Send the positive amount to <b>add</b> to debt + optional note (e.g. <code>50k cash correction</code>):"),
-            "SUB_DEBT": ("WAITING_SUB_DEBT", "➖ Send the positive amount to <b>subtract</b> from debt + optional note (e.g. <code>200k KPay received</code>):"),
+            "DEBT": ("WAITING_SET_DEBT", f"✏️ Send the <b>exact running balance</b> (e.g. <code>900k</code>, <code>0</code> if {html.escape(partner_name)} holds your funds, or <code>-15k</code> if you owe them) + optional note."),
+            "ADD_DEBT": ("WAITING_ADD_DEBT", "➕ Send the positive amount to <b>add</b> to balance + optional note (e.g. <code>50k cash correction</code>):"),
+            "SUB_DEBT": ("WAITING_SUB_DEBT", "➖ Send the positive amount to <b>subtract</b> from balance + optional note (e.g. <code>500k buy robux</code>):"),
             "PLUS_TIERS": ("WAITING_SET_PLUS_TIERS", "✏️ Send the 3 Plus Tier rates separated by spaces for <b>100 / 200 / 500+</b> (e.g. <code>59 58 57</code> or <code>59 58 57 49</code> with buy cost):"),
             "PLUS_COST": ("WAITING_SET_PLUS_COST", "✏️ Send your Plus wholesale buy cost per 1 Robux (e.g. <code>46</code> or <code>49</code>):"),
             "GP_RATES": ("WAITING_SET_GP_RATES", "✏️ Send Group Payout <b>Sell</b> and <b>Buy</b> rates (e.g. <code>46 36</code>):"),
@@ -2051,6 +2135,16 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         return
 
     if data == "cancel_input":
+        if not user_is_admin:
+            try:
+                await query.answer("Admin only.", show_alert=True)
+            except Exception:
+                pass
+            return
+        try:
+            await query.answer("Cancelled")
+        except Exception:
+            pass
         user_states.pop(user_id, None)
         await query.edit_message_text("❌ Operation cancelled.")
         return
@@ -2058,6 +2152,10 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
     elif data.startswith("tgl_"):
         if not user_is_admin:
             return
+        try:
+            await query.answer()
+        except Exception:
+            pass
         tgl_key = data.replace("tgl_", "").strip()
         default_val = '0' if tgl_key in ('toggle_auto_dispatch_gp_friend', 'toggle_partner_can_complete', 'toggle_own_stock', 'toggle_kpay_group', 'toggle_order_group', 'toggle_maintenance') else '1'
         curr_val = await get_config(tgl_key, default_val)
@@ -2067,6 +2165,12 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         return
 
     elif data.startswith("toggle_btn_"):
+        if not user_is_admin:
+            return
+        try:
+            await query.answer()
+        except Exception:
+            pass
         btn_id = int(data.split("_")[2])
         draft = admin_post_drafts.get(user_id)
         if draft:
@@ -2077,12 +2181,24 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             await show_or_update_post_preview(context.bot, user_id, query.message.chat_id, query_msg=query.message)
 
     elif data == "toggle_post_layout":
+        if not user_is_admin:
+            return
+        try:
+            await query.answer()
+        except Exception:
+            pass
         draft = admin_post_drafts.get(user_id)
         if draft:
             draft["layout"] = "2_col" if draft.get("layout", "1_col") == "1_col" else "1_col"
             await show_or_update_post_preview(context.bot, user_id, query.message.chat_id, query_msg=query.message)
 
     elif data == "toggle_post_target":
+        if not user_is_admin:
+            return
+        try:
+            await query.answer()
+        except Exception:
+            pass
         draft = admin_post_drafts.get(user_id)
         if draft:
             current_t = draft.get("target", "main")
@@ -2090,22 +2206,46 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             await show_or_update_post_preview(context.bot, user_id, query.message.chat_id, query_msg=query.message)
 
     elif data == "set_custom_post_target":
+        if not user_is_admin:
+            return
+        try:
+            await query.answer()
+        except Exception:
+            pass
         user_states[user_id] = {"state": "WAITING_POST_CUSTOM_TARGET"}
         cancel_btn = InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data="cancel_input")]])
         await query.message.reply_text("🎯 Send the custom Channel ID (e.g. <code>-100...</code>) or <code>@username</code>:", parse_mode="HTML", reply_markup=cancel_btn)
 
     elif data == "toggle_link_preview":
+        if not user_is_admin:
+            return
+        try:
+            await query.answer()
+        except Exception:
+            pass
         draft = admin_post_drafts.get(user_id)
         if draft:
             draft["disable_preview"] = not draft.get("disable_preview", True)
             await show_or_update_post_preview(context.bot, user_id, query.message.chat_id, query_msg=query.message)
 
     elif data == "edit_post_text":
+        if not user_is_admin:
+            return
+        try:
+            await query.answer()
+        except Exception:
+            pass
         user_states[user_id] = {"state": "WAITING_POST_EDIT_TEXT"}
         cancel_btn = InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data="cancel_input")]])
         await query.message.reply_text("✏️ Send the updated text for your post caption below:", reply_markup=cancel_btn)
 
     elif data == "publish_channel_post":
+        if not user_is_admin:
+            return
+        try:
+            await query.answer()
+        except Exception:
+            pass
         draft = admin_post_drafts.get(user_id)
         if not draft:
             await query.message.reply_text("❌ No active draft found.")
@@ -2126,7 +2266,7 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             dest_label = "Main Channel"
 
         if not chosen_dest:
-            await query.message.reply_text(f"❌ {dest_label} is not configured.", parse_mode="HTML")
+            await query.message.reply_text(f"❌ {html.escape(dest_label)} is not configured.", parse_mode="HTML")
             return
 
         post_markup = await build_channel_post_markup(draft["selected"], draft.get("layout", "1_col"))
@@ -2149,20 +2289,26 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
                     disable_web_page_preview=draft.get("disable_preview", True)
                 )
             admin_post_drafts.pop(user_id, None)
-            await query.message.reply_text(f"✅ Post published to <b>{dest_label}</b> successfully.", parse_mode="HTML")
+            await query.message.reply_text(f"✅ Post published to <b>{html.escape(dest_label)}</b> successfully.", parse_mode="HTML")
             try:
                 await query.message.delete()
             except Exception:
                 pass
         except Exception as e:
             await query.message.reply_text(
-                f"❌ <b>Failed to post:</b> {e}\n\n"
-                f"• Target: <code>{chosen_dest}</code>\n"
+                f"❌ <b>Failed to post:</b> {html.escape(str(e))}\n\n"
+                f"• Target: <code>{html.escape(str(chosen_dest))}</code>\n"
                 "• Ensure the bot is an <b>Administrator</b> in this channel with 'Post Messages' enabled.",
                 parse_mode="HTML"
             )
 
     elif data == "cancel_channel_post":
+        if not user_is_admin:
+            return
+        try:
+            await query.answer("Cancelled")
+        except Exception:
+            pass
         admin_post_drafts.pop(user_id, None)
         try:
             await query.message.delete()
@@ -2202,16 +2348,18 @@ def main():
 
     _api_server = None
     _api_task = None
-    _cf_supervisor_task = None
     _bshop_poll_task = None
     _expiry_sweep_task = None
-    _cf_process = None
+    _auto_backup_task = None
+    _stale_alert_task = None
     _stop_event = asyncio.Event()
+    _alerted_stale_refs: set[str] = set()
 
     async def _run_miniapp_expiry_sweeper():
         while not _stop_event.is_set():
             try:
                 await expire_stale_miniapp_checkouts()
+                prune_runtime_caches()
             except asyncio.CancelledError:
                 break
             except Exception as exc:
@@ -2220,6 +2368,101 @@ def main():
                 await asyncio.wait_for(_stop_event.wait(), timeout=120.0)
             except asyncio.TimeoutError:
                 pass
+
+    async def _run_stale_order_alerter(bot):
+        while not _stop_event.is_set():
+            try:
+                await asyncio.wait_for(_stop_event.wait(), timeout=600.0)
+            except asyncio.TimeoutError:
+                pass
+            if _stop_event.is_set():
+                break
+            try:
+                ops_chat = await get_ops_chat_id() or await get_noti_group_id()
+                if not ops_chat:
+                    continue
+                chk_mins = max(5, int(await get_config("stale_checkout_alert_mins", "20") or 20))
+                ord_mins = max(15, int(await get_config("stale_order_alert_mins", "90") or 90))
+                now_dt = now_mmt()
+                alerts: list[str] = []
+                async with open_db() as db:
+                    c_rows = await (await db.execute(
+                        "SELECT checkout_id, quoted_total_mmk, updated_at FROM miniapp_checkouts WHERE status = 'PENDING_REVIEW'"
+                    )).fetchall()
+                    for cid, q_mmk, upd_at in c_rows:
+                        if cid in _alerted_stale_refs:
+                            continue
+                        dt = parse_mmt(upd_at)
+                        if dt and (now_dt - dt).total_seconds() >= chk_mins * 60:
+                            mins = int((now_dt - dt).total_seconds() // 60)
+                            alerts.append(f"• Checkout <code>{html.escape(cid)}</code> waiting <b>{mins}m</b> ({int(q_mmk or 0):,} Ks)")
+                            _alerted_stale_refs.add(cid)
+                    o_rows = await (await db.execute(
+                        "SELECT ref_id, roblox_user, start_time FROM orders WHERE status = 'PENDING' AND paused_at IS NULL"
+                    )).fetchall()
+                    for ref_id, rblx_u, st_at in o_rows:
+                        if ref_id in _alerted_stale_refs:
+                            continue
+                        dt = parse_mmt(st_at)
+                        if dt and (now_dt - dt).total_seconds() >= ord_mins * 60:
+                            mins = int((now_dt - dt).total_seconds() // 60)
+                            alerts.append(f"• Order <code>{html.escape(ref_id)}</code> (<code>{html.escape(rblx_u or '')}</code>) waiting <b>{mins}m</b>")
+                            _alerted_stale_refs.add(ref_id)
+                if len(_alerted_stale_refs) > 500:
+                    _alerted_stale_refs.clear()
+                if alerts:
+                    await bot.send_message(
+                        chat_id=ops_chat,
+                        text="⏰ <b>Stale Orders / Reviews Reminder</b>\n\n" + "\n".join(alerts[:10]),
+                        parse_mode="HTML",
+                    )
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                print(f"[STALE ALERT ERR] {exc}")
+
+    async def _run_auto_db_backup(bot):
+        while not _stop_event.is_set():
+            try:
+                hrs = max(1, min(72, int(await get_config("auto_backup_interval_hours", "6") or 6)))
+            except ValueError:
+                hrs = 6
+            try:
+                await asyncio.wait_for(_stop_event.wait(), timeout=float(hrs * 3600))
+            except asyncio.TimeoutError:
+                pass
+            if _stop_event.is_set():
+                break
+            try:
+                if await get_config("auto_backup_enabled", "1") != "1":
+                    continue
+                if not os.path.exists(DB_PATH):
+                    continue
+                backup_path, size_bytes = await create_online_db_backup()
+                bdir = os.path.dirname(backup_path)
+                try:
+                    keep_n = max(3, min(60, int(await get_config("auto_backup_keep_count", "14") or 14)))
+                except ValueError:
+                    keep_n = 14
+                deleted = prune_old_backups(bdir, keep_count=keep_n)
+                ts_lbl = now_mmt().strftime("%Y-%m-%d %H:%M:%S MMT")
+                noti_chat = await get_noti_group_id() or await get_ops_chat_id()
+                if noti_chat:
+                    del_note = f"\n🧹 Pruned {len(deleted)} older backup(s)" if deleted else ""
+                    caption = (
+                        f"🗄️ <b>AShop Database Backed Up</b>\n"
+                        f"🕒 Time: <code>{ts_lbl}</code>\n"
+                        f"📦 Size: <code>{size_bytes / 1024:.1f} KB</code> (keeping last {keep_n}){del_note}"
+                    )
+                    if size_bytes <= 45 * 1024 * 1024:
+                        with open(backup_path, "rb") as fh:
+                            await bot.send_document(document=fh, chat_id=noti_chat, filename=os.path.basename(backup_path), caption=caption, parse_mode="HTML")
+                    else:
+                        await bot.send_message(chat_id=noti_chat, text=caption, parse_mode="HTML")
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                print(f"[AUTO BACKUP ERR] {exc}")
 
     async def _run_bshop_poller(bot):
         last_bal_check = 0.0
@@ -2243,41 +2486,8 @@ def main():
             except asyncio.TimeoutError:
                 pass
 
-    async def _run_cloudflared_supervisor(cf_bin: str, token: str):
-        nonlocal _cf_process
-        while not _stop_event.is_set():
-            try:
-                _cf_process = await asyncio.create_subprocess_exec(
-                    cf_bin,
-                    "tunnel",
-                    "--no-autoupdate",
-                    "run",
-                    "--token",
-                    token,
-                    stdout=asyncio.subprocess.DEVNULL,
-                    stderr=asyncio.subprocess.PIPE,
-                )
-                print(f"[CLOUDFLARED] Started tunnel connector (pid={_cf_process.pid})")
-                _, stderr_data = await _cf_process.communicate()
-                if not _stop_event.is_set():
-                    err_tail = (stderr_data or b"").decode("utf-8", errors="replace").strip()[-300:]
-                    print(f"[CLOUDFLARED] Exited (code={_cf_process.returncode}): {err_tail}. Restarting in 5s...")
-            except asyncio.CancelledError:
-                break
-            except Exception as exc:
-                if not _stop_event.is_set():
-                    print(f"[CLOUDFLARED] Launch error: {exc}. Retrying in 10s...")
-            finally:
-                _cf_process = None
-
-            if not _stop_event.is_set():
-                try:
-                    await asyncio.wait_for(_stop_event.wait(), timeout=5.0)
-                except asyncio.TimeoutError:
-                    pass
-
     async def on_startup(application):
-        nonlocal _api_server, _api_task, _cf_supervisor_task, _bshop_poll_task, _expiry_sweep_task
+        nonlocal _api_server, _api_task, _bshop_poll_task, _expiry_sweep_task, _auto_backup_task, _stale_alert_task
         await init_db(application)
         set_telegram_bot(application.bot)
 
@@ -2301,58 +2511,23 @@ def main():
         except Exception as exc:
             print(f"[WEB API] Failed to start: {exc}")
 
-        base_dir = os.path.dirname(os.path.abspath(__file__))
-        cf_bin = os.path.join(base_dir, "cloudflared")
-        token = os.getenv("CLOUDFLARE_TUNNEL_TOKEN", "").strip()
-        token_file = os.path.join(base_dir, ".tunnel_token")
-        if not token and os.path.isfile(token_file):
-            try:
-                with open(token_file, "r", encoding="utf-8") as fh:
-                    token = fh.read().strip()
-            except Exception as exc:
-                print(f"[CLOUDFLARED] Could not read .tunnel_token: {exc}")
-
-        if token and os.path.isfile(cf_bin) and os.access(cf_bin, os.X_OK):
-            _cf_supervisor_task = asyncio.create_task(_run_cloudflared_supervisor(cf_bin, token))
-        elif token or os.path.isfile(cf_bin):
-            print("[CLOUDFLARED] Waiting for both executable ./cloudflared and .tunnel_token to start tunnel")
-
         if is_bshop_configured(require_secret=False):
             _bshop_poll_task = asyncio.create_task(_run_bshop_poller(application.bot))
             print("[BSHOP] Plus wholesale poller started")
 
         _expiry_sweep_task = asyncio.create_task(_run_miniapp_expiry_sweeper())
+        _auto_backup_task = asyncio.create_task(_run_auto_db_backup(application.bot))
+        _stale_alert_task = asyncio.create_task(_run_stale_order_alerter(application.bot))
 
     async def on_shutdown(application):
         _stop_event.set()
-        if _expiry_sweep_task is not None and not _expiry_sweep_task.done():
-            _expiry_sweep_task.cancel()
-            try:
-                await _expiry_sweep_task
-            except BaseException:
-                pass
-        if _bshop_poll_task is not None and not _bshop_poll_task.done():
-            _bshop_poll_task.cancel()
-            try:
-                await _bshop_poll_task
-            except BaseException:
-                pass
-        if _cf_process is not None and _cf_process.returncode is None:
-            try:
-                _cf_process.terminate()
-                await asyncio.wait_for(_cf_process.wait(), timeout=3.0)
-            except Exception:
+        for t in (_expiry_sweep_task, _bshop_poll_task, _auto_backup_task, _stale_alert_task):
+            if t is not None and not t.done():
+                t.cancel()
                 try:
-                    _cf_process.kill()
-                except Exception:
+                    await t
+                except BaseException:
                     pass
-
-        if _cf_supervisor_task is not None and not _cf_supervisor_task.done():
-            _cf_supervisor_task.cancel()
-            try:
-                await _cf_supervisor_task
-            except BaseException:
-                pass
 
         if _api_server is not None:
             _api_server.should_exit = True
@@ -2416,24 +2591,23 @@ def main():
     app.add_handler(CommandHandler("setkpayphone", cmd_setkpayphone))
     app.add_handler(CommandHandler("setkpayqr", cmd_setkpayqr))
     app.add_handler(CommandHandler("setstock", cmd_setstock))
+    app.add_handler(CommandHandler("setbfmarkup", cmd_setbfmarkup))
     app.add_handler(CommandHandler("setminiapp", cmd_setminiapp))
     app.add_handler(CommandHandler("setrblxgroups", cmd_setrblxgroups))
     app.add_handler(CommandHandler("walletadd", cmd_walletadd))
-    app.add_handler(CommandHandler("testuser", cmd_testuser))
-    app.add_handler(CommandHandler("setdmimg", cmd_setdmimg))
-    app.add_handler(CommandHandler("ai", cmd_ai))
-    app.add_handler(CommandHandler("aikey", cmd_aikey))
-    app.add_handler(CommandHandler("aitest", cmd_aitest))
-    app.add_handler(CommandHandler("aikpay", cmd_aikpay))
+    app.add_handler(CommandHandler("autobackup", cmd_autobackup))
 
     app.add_handler(CommandHandler(["orders", "table"], cmd_orders))
+    app.add_handler(CommandHandler("search", cmd_search))
+    app.add_handler(CommandHandler("pause", cmd_pause))
+    app.add_handler(CommandHandler("resume", cmd_resume))
+    app.add_handler(CommandHandler("addkpay", cmd_addkpay))
     app.add_handler(CommandHandler(["partner", "debt"], cmd_partner))
     app.add_handler(CommandHandler("setdebt", cmd_setdebt))
     app.add_handler(CommandHandler("adddebt", cmd_adddebt))
     app.add_handler(CommandHandler("subdebt", cmd_subdebt))
     app.add_handler(CommandHandler("debtlog", cmd_debtlog))
     app.add_handler(CommandHandler("ownstock", cmd_ownstock))
-    app.add_handler(CommandHandler("settle", cmd_settle))
 
     app.add_handler(CommandHandler("buttons", cmd_buttons))
     app.add_handler(CommandHandler("addbtn", cmd_addbtn))

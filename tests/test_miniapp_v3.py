@@ -27,6 +27,7 @@ if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
 os.environ.setdefault("BOT_TOKEN", "123456:TEST_BOT_TOKEN_FOR_HMAC")
+os.environ.setdefault("DOWNLOAD_TOKEN_SECRET", "unit-test-download-signing-secret")
 
 import config_db
 import kpay_ocr
@@ -64,6 +65,7 @@ class _FakeUploadFile:
 
 class _FakeRequest:
     headers = {"host": "staging-api.ashopmyanmar.com", "x-forwarded-proto": "https"}
+    client = None
 
     class _Url:
         scheme = "https"
@@ -417,10 +419,10 @@ class TestMiniAppV3SecurityAndFeatures(unittest.IsolatedAsyncioTestCase):
         # Signed download token security check
         dl_meta = await miniapp_api.get_order_receipt_download_url("#ORD-20261216-1001", request=_FakeRequest(), user=self.user_a)
         tok = dl_meta["url"].rsplit("/", 1)[-1]
-        resp = await miniapp_api.download_signed_asset(tok)
+        resp = await miniapp_api.download_signed_asset(tok, request=_FakeRequest())
         self.assertEqual(resp.media_type, "image/png")
         with self.assertRaises(miniapp_api.HTTPException) as ctx_tamp:
-            await miniapp_api.download_signed_asset(tok[:-2] + "00")
+            await miniapp_api.download_signed_asset(tok[:-2] + "00", request=_FakeRequest())
         self.assertEqual(ctx_tamp.exception.status_code, 403)
 
 

@@ -1,20 +1,11 @@
-from ai_assistant import (
-    cmd_ai,
-    cmd_aikpay,
-    cmd_aikey,
-    cmd_aitest,
-    handle_ai_callback,
-    handle_customer_ai_media_or_text,
-    queue_customer_ai_message,
-    record_admin_dm_activity,
-    render_ai_control_panel,
-)
 import asyncio
+from collections import OrderedDict
 import ctypes
 import datetime
 import html
 import io
 import json
+import math
 import os
 import random
 import re
@@ -30,6 +21,8 @@ from telegram.ext import ContextTypes
 
 from bshop_client import (
     BShopAPIError,
+    bshop_bf_create_order,
+    bshop_bf_release_hold,
     cancel_order as bshop_cancel_order,
     get_balance as bshop_get_balance,
     get_balance_transactions as bshop_get_balance_transactions,
@@ -45,6 +38,7 @@ from bshop_client import (
 
 from receipt_gen import (
     fetch_roblox_profile,
+    generate_bf_voucher_image,
     generate_giftcard_voucher_image,
     generate_order_receipt_image,
     generate_stats_card_image,
@@ -90,10 +84,12 @@ from config_db import (
     adjust_partner_debt,
     admin_forward_cache,
     append_debt_ledger,
+    apply_partner_debt_delta,
     calculate_robux_price,
     can_fulfill_orders,
     censor_roblox_name,
     clean_giftcard_code,
+    create_online_db_backup,
     credit_wallet_mmk,
     debit_wallet_mmk,
     ensure_customer_row,
@@ -123,7 +119,6 @@ from config_db import (
     get_shop_name,
     get_support_group_id,
     is_admin,
-    is_dm_selfhelp_allowed,
     is_feature_enabled,
     is_friend_or_admin,
     is_order_group_enforced,
@@ -133,14 +128,19 @@ from config_db import (
     log_order_debt_add,
     lookup_customer_profile,
     mask_giftcard_code,
+    mask_giftcard_codes_list,
     normalize_channel_id,
     notify_ops_error,
+    now_mmt,
+    now_mmt_iso,
+    open_db,
     parse_debt_amount,
+    parse_giftcard_codes,
+    parse_mmt,
     parse_multi_account_tokens,
     parse_order_args_async,
-    pause_dm_session,
     pending_vouch_reviews,
-    rearm_dm_session_for_reupload,
+    prune_old_backups,
     record_customer_completed_order,
     record_customer_vouch,
     refund_checkout_acoins_if_any,
@@ -150,11 +150,78 @@ from config_db import (
     revert_customer_completed_order,
     set_config,
     set_exact_partner_debt,
-    settle_partner_debt,
+    today_mmt_str,
     toggle_db_admin,
     user_states,
     validate_and_clean_username,
 )
+
+# Shared BShop locks so background poller and manual commands/buttons never race
+_bshop_sync_lock = asyncio.Lock()
+_bshop_sending_refs: set[str] = set()
+
+# Bounded cache of recent customer Business DM photos for 2nd KPay receipt detection:
+# {chat_id: [(photo_file_id, ts_monotonic), ...]}
+_recent_dm_kpay_photos: OrderedDict[int, list[tuple[str, float]]] = OrderedDict()
+_RECENT_DM_PHOTOS_MAX_CHATS = 128
+_RECENT_DM_PHOTOS_TTL_SEC = 900.0
+
+
+def _record_dm_customer_photo(chat_id: int, photo_file_id: str) -> None:
+    if not chat_id or not photo_file_id:
+        return
+    now_m = time.monotonic()
+    items = [(pid, ts) for pid, ts in _recent_dm_kpay_photos.get(chat_id, []) if (now_m - ts) < _RECENT_DM_PHOTOS_TTL_SEC]
+    items.append((photo_file_id, now_m))
+    _recent_dm_kpay_photos[chat_id] = items[-5:]
+    _recent_dm_kpay_photos.move_to_end(chat_id)
+    while len(_recent_dm_kpay_photos) > _RECENT_DM_PHOTOS_MAX_CHATS:
+        _recent_dm_kpay_photos.popitem(last=False)
+
+
+def _has_other_recent_dm_photo(chat_id: int, used_photo_id: str | None, within_sec: float = 300.0) -> bool:
+    now_m = time.monotonic()
+    for pid, ts in _recent_dm_kpay_photos.get(chat_id, []):
+        if pid != used_photo_id and (now_m - ts) <= within_sec:
+            return True
+    return False
+
+
+def _calc_active_duration_seconds(
+    start_time_str: str | None,
+    end_dt: datetime.datetime,
+    paused_seconds: int = 0,
+    paused_at_str: str | None = None,
+) -> int:
+    """Computes timezone-safe active fulfillment seconds excluding any paused/hold time."""
+    st_dt = parse_mmt(start_time_str)
+    if st_dt is None:
+        return 1
+    end_mmt = end_dt.astimezone(MMT_TZ) if end_dt.tzinfo is not None else end_dt.replace(tzinfo=MMT_TZ)
+    total_paused = max(0, int(paused_seconds or 0))
+    if paused_at_str:
+        p_dt = parse_mmt(paused_at_str)
+        if p_dt is not None and end_mmt > p_dt:
+            total_paused += int((end_mmt - p_dt).total_seconds())
+    raw_elapsed = int((end_mmt - st_dt).total_seconds())
+    return max(1, raw_elapsed - total_paused)
+
+
+def _format_order_age_label(start_time_str: str | None, paused_at_str: str | None = None) -> str:
+    st_dt = parse_mmt(start_time_str)
+    if st_dt is None:
+        return ""
+    now_dt = now_mmt()
+    secs = max(0, int((now_dt - st_dt).total_seconds()))
+    if secs < 60:
+        age = f"{secs}s"
+    elif secs < 3600:
+        age = f"{secs // 60}m"
+    elif secs < 86400:
+        age = f"{secs // 3600}h {(secs % 3600) // 60}m"
+    else:
+        age = f"{secs // 86400}d {(secs % 86400) // 3600}h"
+    return f"⏸ {age}" if paused_at_str else f"{age} ago"
 
 # Tracks completed review keys so customers cannot submit duplicate reviews from old buttons
 submitted_vouch_keys: set[str] = set()
@@ -493,7 +560,7 @@ def parse_quick_forward_code(text: str):
 # ==========================================
 async def should_dispatch_method_to_friend(method: str) -> bool:
     m = str(method or "PLUS").upper().strip()
-    if m == "GIFTCARD":
+    if m in ("GIFTCARD", "BLOXFRUIT"):
         return False
     if m == "GROUP":
         return await is_feature_enabled('toggle_auto_dispatch_gp_friend', default='0')
@@ -553,6 +620,8 @@ def format_method_dot(method: str | None) -> str:
     m = str(method or "PLUS").upper().strip()
     if m == "GIFTCARD":
         return "🎁"
+    if m == "BLOXFRUIT":
+        return "🍎"
     return "🟠" if m == "GROUP" else "🟣"
 
 
@@ -560,6 +629,8 @@ def format_method_badge(method: str | None) -> str:
     m = str(method or "PLUS").upper().strip()
     if m == "GIFTCARD":
         return "🎁 GIFT CARD"
+    if m == "BLOXFRUIT":
+        return "🍎 BLOX FRUITS"
     if m == "GROUP":
         return "🟠 GROUP PAYOUT"
     return "🟣 PLUS"
@@ -612,7 +683,7 @@ async def build_friend_dispatch_text(
         own_stock = await is_feature_enabled('toggle_own_stock', default='0')
 
     display_names: dict[str, str] = {}
-    if str(method or "").upper().strip() != "GIFTCARD" and roblox_user and roblox_user.strip().upper() not in ("N/A", "GIFT_CARD"):
+    if str(method or "").upper().strip() not in ("GIFTCARD", "BLOXFRUIT") and roblox_user and roblox_user.strip().upper() not in ("N/A", "GIFT_CARD"):
         usernames: list[str] = []
         seen_u: set[str] = set()
         raw_parts = roblox_user.split(",") if (":" in roblox_user and "," in roblox_user) else [roblox_user]
@@ -718,9 +789,12 @@ async def forward_kpay_receipt_to_friend(
 
     method_badge = format_method_badge(method)
     mode_lbl = f"Own Stock • {method_badge}" if own_stock else method_badge
-    if str(method or "").upper().strip() == "GIFTCARD":
+    m_up_k = str(method or "").upper().strip()
+    if m_up_k == "GIFTCARD":
         gc_lbl = format_giftcard_item_label(robux_amount, short=True)
         item_line = f"\nItem: <code>{html.escape(gc_lbl)}</code>"
+    elif m_up_k == "BLOXFRUIT":
+        item_line = f"\nItem: 🍎 <code>{html.escape(roblox_user or 'Blox Fruits Account')}</code>"
     else:
         item_line = f"\nItem: <code>{html.escape(roblox_user)}</code> ({robux_amount:,} R$)" if (roblox_user and robux_amount) else ""
     txn_line = f" | Txn: <code>{html.escape(str(kpay_txn_id))}</code>" if kpay_txn_id else ""
@@ -1057,6 +1131,7 @@ async def approve_wallet_topup(
             print(f"[TOPUP BUYER DM ERR] {exc_dm}")
 
     return {
+        "ok": True,
         "status": "approved",
         "topup_id": tid,
         "tg_user_id": int(tg_uid),
@@ -1112,7 +1187,7 @@ async def reject_wallet_topup(bot, topup_id: str, actor_id: int, reason: str) ->
             )
         except Exception:
             pass
-    return {"status": "rejected", "topup_id": tid, "reason": reason}
+    return {"ok": True, "status": "rejected", "topup_id": tid, "reason": reason}
 
 
 async def cmd_setrblxgroups(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1296,7 +1371,7 @@ async def post_vouch_to_discussion_group(
     if clean_quote:
         comment_html = (
             f"{star_icons} ({int(stars)}/5)\n\n"
-            f'"{html.escape(clean_quote)}"\n\n'
+            f"<blockquote>{html.escape(clean_quote)}</blockquote>\n\n"
             f"{PREMIUM_MONEY_TAG} Item: {item_disp}\n"
             f"{PREMIUM_BUYER_TAG} Buyer: {buyer_disp}"
         )
@@ -2063,77 +2138,84 @@ async def close_partial_order_with_refund(
 ) -> tuple[bool, str]:
     """
     Closes a PARTIAL (or PENDING) order when the customer wants a refund for the remaining Robux.
-    Leaves sale_price, cost_price, paid_to, and settled untouched so Partner Debt is NOT changed.
+    Leaves sale_price, cost_price, paid_to, and Partner Debt untouched.
     """
-    await ensure_kpay_column()
-    async with aiosqlite.connect(DB_PATH) as db:
-        if ref_id:
-            clean_ref = ref_id.strip()
-            if not clean_ref.startswith("#"):
-                clean_ref = f"#{clean_ref}"
-            cur = await db.execute(
-                "SELECT ref_id, customer, roblox_user, robux_amount, sale_price, cost_price, start_time, duration_seconds, status, COALESCE(method, 'PLUS'), customer_chat_id, customer_bconn_id, COALESCE(delivered_robux, 0), first_done_time "
-                "FROM orders WHERE ref_id = ? OR ref_id = ?",
-                (clean_ref, ref_id.strip())
-            )
-            order = await cur.fetchone()
-        elif target_chat_id:
-            cur = await db.execute(
-                "SELECT ref_id, customer, roblox_user, robux_amount, sale_price, cost_price, start_time, duration_seconds, status, COALESCE(method, 'PLUS'), customer_chat_id, customer_bconn_id, COALESCE(delivered_robux, 0), first_done_time "
-                "FROM orders WHERE customer_chat_id = ? AND status IN ('PARTIAL', 'PENDING') ORDER BY start_time DESC LIMIT 1",
-                (target_chat_id,)
-            )
-            order = await cur.fetchone()
-        else:
-            cur = await db.execute(
-                "SELECT ref_id, customer, roblox_user, robux_amount, sale_price, cost_price, start_time, duration_seconds, status, COALESCE(method, 'PLUS'), customer_chat_id, customer_bconn_id, COALESCE(delivered_robux, 0), first_done_time "
-                "FROM orders WHERE status = 'PARTIAL' ORDER BY start_time DESC LIMIT 1"
-            )
-            order = await cur.fetchone()
+    async with open_db() as db:
+        await db.execute("BEGIN IMMEDIATE")
+        try:
+            if ref_id:
+                clean_ref = ref_id.strip()
+                if not clean_ref.startswith("#"):
+                    clean_ref = f"#{clean_ref}"
+                cur = await db.execute(
+                    "SELECT ref_id, customer, roblox_user, robux_amount, sale_price, cost_price, start_time, duration_seconds, status, COALESCE(method, 'PLUS'), customer_chat_id, customer_bconn_id, COALESCE(delivered_robux, 0), first_done_time, COALESCE(paused_seconds, 0), paused_at "
+                    "FROM orders WHERE UPPER(ref_id) = UPPER(?) OR UPPER(ref_id) = UPPER(?)",
+                    (clean_ref, ref_id.strip())
+                )
+                order = await cur.fetchone()
+            elif target_chat_id:
+                cur = await db.execute(
+                    "SELECT ref_id, customer, roblox_user, robux_amount, sale_price, cost_price, start_time, duration_seconds, status, COALESCE(method, 'PLUS'), customer_chat_id, customer_bconn_id, COALESCE(delivered_robux, 0), first_done_time, COALESCE(paused_seconds, 0), paused_at "
+                    "FROM orders WHERE customer_chat_id = ? AND status IN ('PARTIAL', 'PENDING') ORDER BY start_time DESC LIMIT 1",
+                    (target_chat_id,)
+                )
+                order = await cur.fetchone()
+            else:
+                cur = await db.execute(
+                    "SELECT ref_id, customer, roblox_user, robux_amount, sale_price, cost_price, start_time, duration_seconds, status, COALESCE(method, 'PLUS'), customer_chat_id, customer_bconn_id, COALESCE(delivered_robux, 0), first_done_time, COALESCE(paused_seconds, 0), paused_at "
+                    "FROM orders WHERE status = 'PARTIAL' ORDER BY start_time DESC LIMIT 1"
+                )
+                order = await cur.fetchone()
 
-        if not order:
-            return False, "❌ No active partial/pending order found to refund."
+            if not order:
+                await db.rollback()
+                return False, "❌ No active partial/pending order found to refund."
 
-        (
-            o_ref, o_cust, o_rblx, orig_rbx, orig_sale, orig_cost,
-            st_time, dur_sec, o_status, o_method, db_chat_id, db_bconn_id,
-            deliv_rbx, first_done_iso
-        ) = order
+            (
+                o_ref, o_cust, o_rblx, orig_rbx, orig_sale, orig_cost,
+                st_time, dur_sec, o_status, o_method, db_chat_id, db_bconn_id,
+                deliv_rbx, first_done_iso, p_secs, p_at
+            ) = order
 
-        if o_status == "COMPLETED":
-            return False, f"❌ Order <code>{html.escape(o_ref)}</code> is already completed."
+            if o_status == "COMPLETED":
+                await db.rollback()
+                return False, f"❌ Order <code>{html.escape(o_ref)}</code> is already completed."
 
-        delivered = int(deliv_rbx or 0)
-        rem_rbx = max(0, int(orig_rbx) - delivered)
-        if rem_rbx <= 0:
-            return False, f"❌ Order <code>{html.escape(o_ref)}</code> has 0 remaining Robux to refund."
+            delivered = int(deliv_rbx or 0)
+            rem_rbx = max(0, int(orig_rbx) - delivered)
+            if rem_rbx <= 0:
+                await db.rollback()
+                return False, f"❌ Order <code>{html.escape(o_ref)}</code> has 0 remaining Robux to refund."
 
-        # Calculate proportional refund MMK for display & store net profit only (sale_price & cost_price stay untouched)
-        if refund_mmk_override is not None:
-            refund_mmk = max(0, int(refund_mmk_override))
-        else:
-            kept_sale_est = int(round(orig_sale * (delivered / orig_rbx))) if orig_rbx > 0 else 0
-            refund_mmk = max(0, int(orig_sale) - kept_sale_est)
+            if refund_mmk_override is not None:
+                refund_mmk = max(0, int(refund_mmk_override))
+            else:
+                kept_sale_est = int(round(orig_sale * (delivered / orig_rbx))) if orig_rbx > 0 else 0
+                refund_mmk = max(0, int(orig_sale) - kept_sale_est)
 
-        kept_sale = max(0, int(orig_sale) - refund_mmk)
-        adj_profit = kept_sale - int(orig_cost)
+            kept_sale = max(0, int(orig_sale) - refund_mmk)
+            adj_profit = kept_sale - int(orig_cost)
 
-        now_dt = datetime.datetime.now()
-        if dur_sec is not None:
-            final_dur = dur_sec
-        else:
-            st_dt = datetime.datetime.fromisoformat(st_time)
-            final_dur = max(1, int((now_dt - st_dt).total_seconds()))
+            now_dt = now_mmt()
+            if dur_sec is not None:
+                final_dur = int(dur_sec)
+            else:
+                final_dur = _calc_active_duration_seconds(st_time, now_dt, paused_seconds=p_secs, paused_at_str=p_at)
 
-        # Keep sale_price, cost_price, paid_to, settled untouched so Partner Debt is not altered
-        await db.execute('''
-            UPDATE orders
-            SET robux_amount = ?, delivered_robux = ?, profit = ?,
-                end_time = ?, duration_seconds = ?, first_done_time = COALESCE(first_done_time, ?),
-                status = 'COMPLETED'
-            WHERE ref_id = ?
-        ''', (delivered, delivered, adj_profit, now_dt.isoformat(), final_dur, first_done_iso or now_dt.isoformat(), o_ref))
-        await db.commit()
+            upd = await db.execute('''
+                UPDATE orders
+                SET robux_amount = ?, delivered_robux = ?, profit = ?,
+                    end_time = ?, duration_seconds = ?, first_done_time = COALESCE(first_done_time, ?),
+                    paused_at = NULL, status = 'COMPLETED'
+                WHERE ref_id = ? AND status IN ('PARTIAL', 'PENDING', 'ON_HOLD')
+            ''', (delivered, delivered, adj_profit, now_dt.isoformat(), final_dur, first_done_iso or now_dt.isoformat(), o_ref))
+            if upd.rowcount != 1:
+                await db.rollback()
+                return False, f"❌ Order <code>{html.escape(o_ref)}</code> status already changed."
+            await db.commit()
+        except Exception:
+            await db.rollback()
+            raise
 
     dest_chat_id = target_chat_id or db_chat_id
     dest_bconn_id = target_bconn_id or db_bconn_id
@@ -2170,7 +2252,7 @@ async def close_partial_order_with_refund(
 
     summary = (
         f"✅ <b>Partial Order Closed with Refund</b>\n\n"
-        f"• Ref: <code>{html.escape(o_ref)}</code> (@{html.escape(o_cust)})\n"
+        f"• Ref: <code>{html.escape(o_ref or '')}</code> (@{html.escape(o_cust or '')})\n"
         f"• Final Delivered: <b>{delivered:,} R$</b> (of {orig_rbx:,} R$)\n"
         f"• Refunded Remainder: <b>{rem_rbx:,} R$</b> (<code>{refund_mmk:,} MMK</code>)\n"
         f"• Adjusted Store Profit: <code>{adj_profit:,} MMK</code>\n"
@@ -2834,22 +2916,13 @@ async def handle_business_message(update: Update, context: ContextTypes.DEFAULT_
                 pass
             return
 
-    # Route non-admin customer Business DM messages: whitelisted self-help first, else existing frontline AI
+    # Record recent customer photos for 2nd KPay receipt attach (.addkpay)
     if msg.chat and not is_admin(sender_id) and sender_id != f_id:
-        if await is_dm_selfhelp_allowed(msg.chat.id):
-            from dm_selfhelp import handle_dm_selfhelp_message
-            await handle_dm_selfhelp_message(context.bot, msg, b_conn_id or "")
-            return
-        if msg.photo or msg.text:
-            await handle_customer_ai_media_or_text(context.bot, msg, b_conn_id)
+        if msg.photo:
+            _record_dm_customer_photo(msg.chat.id, msg.photo[-1].file_id)
         return
 
-    if is_admin(sender_id) and not (text.startswith(".") or text.startswith("/")):
-        record_admin_dm_activity(msg.chat.id)
-        await pause_dm_session(msg.chat.id, minutes=30)
-        return
-
-    if not text:
+    if not text or not (text.startswith(".") or text.startswith("/")):
         return
 
     parts = text.split()
@@ -3147,14 +3220,14 @@ async def handle_business_message(update: Update, context: ContextTypes.DEFAULT_
         new_col = 'ME' if curr == 'FRIEND' else 'FRIEND'
         await set_config('default_payment_collector', new_col)
         k_label = await get_kpay_label(new_col)
-        await _send_in_dm(f"💳 Default KPay switched to: <b>kpay - {html.escape(k_label)}</b>")
+        await context.bot.send_message(chat_id=ops_chat_id, text=f"💳 Default KPay switched to: <b>kpay - {html.escape(k_label)}</b>", parse_mode="HTML")
         return
 
     if cmd in (".debt", ".partner"):
         await _del_trigger()
         class _DummyTarget:
             async def reply_text(self, t, parse_mode=None, reply_markup=None):
-                await _send_in_dm(t, reply_markup=reply_markup)
+                await context.bot.send_message(chat_id=ops_chat_id, text=t, parse_mode=parse_mode or "HTML", reply_markup=reply_markup)
         await render_partner_ledger(_DummyTarget(), is_edit=False)
         return
 
@@ -3162,53 +3235,56 @@ async def handle_business_message(update: Update, context: ContextTypes.DEFAULT_
         await _del_trigger()
         if not args:
             cur_d = await get_current_partner_debt()
-            await _send_in_dm(
-                f"⚠️ <b>Usage:</b> <code>.setdebt 900k [optional note]</code>\n"
-                f"• Current Live Debt: <code>{cur_d:,} MMK</code>\n"
-                f"<i>Sets exact live total debt (supports negatives like <code>-15k</code>). Never wipes unsettled orders.</i>"
+            await context.bot.send_message(
+                chat_id=ops_chat_id,
+                text=(
+                    f"⚠️ <b>Usage:</b> <code>.setdebt 900k [optional note]</code>\n"
+                    f"• Current Balance: <code>{cur_d:,} MMK</code>"
+                ),
+                parse_mode="HTML",
             )
             return
         int_val = parse_debt_amount(args[0], allow_negative=True, allow_zero=True)
         if int_val is None:
-            await _send_in_dm("❌ Invalid number (e.g. <code>.setdebt 900k</code>, <code>.setdebt -15k</code>, <code>.setdebt 0</code>).")
+            await context.bot.send_message(chat_id=ops_chat_id, text="❌ Invalid number (e.g. <code>.setdebt 900k</code>, <code>.setdebt -15k</code>, <code>.setdebt 0</code>).", parse_mode="HTML")
             return
         note = " ".join(args[1:]).strip()
         res = await set_exact_partner_debt(int_val, actor_id=sender_id, note=note)
         p_name = await get_partner_name()
         m_name = await get_kpay_label("ME")
-        await _send_in_dm(format_debt_change_reply("Exact Partner Debt Set", res, p_name, m_name, note=note))
+        await context.bot.send_message(chat_id=ops_chat_id, text=format_debt_change_reply("Exact Partner Balance Set", res, p_name, m_name, note=note), parse_mode="HTML")
         return
 
     if cmd == ".adddebt":
         await _del_trigger()
         if not args:
-            await _send_in_dm("⚠️ <b>Usage:</b> <code>.adddebt &lt;amount&gt; [optional note]</code>\n<i>Example:</i> <code>.adddebt 50k cash correction</code>")
+            await context.bot.send_message(chat_id=ops_chat_id, text="⚠️ <b>Usage:</b> <code>.adddebt &lt;amount&gt; [optional note]</code>", parse_mode="HTML")
             return
         int_val = parse_debt_amount(args[0], allow_negative=False, allow_zero=False)
         if int_val is None:
-            await _send_in_dm("❌ Enter a positive amount (e.g. <code>.adddebt 50k [note]</code>).")
+            await context.bot.send_message(chat_id=ops_chat_id, text="❌ Enter a positive amount (e.g. <code>.adddebt 50k [note]</code>).", parse_mode="HTML")
             return
         note = " ".join(args[1:]).strip()
         res = await adjust_partner_debt(int_val, "MANUAL_ADD", actor_id=sender_id, note=note)
         p_name = await get_partner_name()
         m_name = await get_kpay_label("ME")
-        await _send_in_dm(format_debt_change_reply("Added to Partner Debt", res, p_name, m_name, note=note))
+        await context.bot.send_message(chat_id=ops_chat_id, text=format_debt_change_reply("Added to Partner Balance", res, p_name, m_name, note=note), parse_mode="HTML")
         return
 
     if cmd == ".subdebt":
         await _del_trigger()
         if not args:
-            await _send_in_dm("⚠️ <b>Usage:</b> <code>.subdebt &lt;amount&gt; [optional note]</code>\n<i>Example:</i> <code>.subdebt 200k KPay transfer received</code>")
+            await context.bot.send_message(chat_id=ops_chat_id, text="⚠️ <b>Usage:</b> <code>.subdebt &lt;amount&gt; [optional note]</code>\n<i>Example:</i> <code>.subdebt 500k buy robux</code>", parse_mode="HTML")
             return
         int_val = parse_debt_amount(args[0], allow_negative=False, allow_zero=False)
         if int_val is None:
-            await _send_in_dm("❌ Enter a positive amount (e.g. <code>.subdebt 200k [note]</code>).")
+            await context.bot.send_message(chat_id=ops_chat_id, text="❌ Enter a positive amount (e.g. <code>.subdebt 500k buy robux</code>).", parse_mode="HTML")
             return
         note = " ".join(args[1:]).strip()
         res = await adjust_partner_debt(-int_val, "MANUAL_SUB", actor_id=sender_id, note=note)
         p_name = await get_partner_name()
         m_name = await get_kpay_label("ME")
-        await _send_in_dm(format_debt_change_reply("Subtracted from Partner Debt", res, p_name, m_name, note=note))
+        await context.bot.send_message(chat_id=ops_chat_id, text=format_debt_change_reply("Subtracted from Partner Balance", res, p_name, m_name, note=note), parse_mode="HTML")
         return
 
     if cmd == ".debtlog":
@@ -3218,22 +3294,41 @@ async def handle_business_message(update: Update, context: ContextTypes.DEFAULT_
             try:
                 limit = max(1, min(50, int(args[0])))
             except ValueError:
-                await _send_in_dm("⚠️ <b>Usage:</b> <code>.debtlog [limit 1-50]</code>")
+                await context.bot.send_message(chat_id=ops_chat_id, text="⚠️ <b>Usage:</b> <code>.debtlog [limit 1-50]</code>", parse_mode="HTML")
                 return
-        await _send_in_dm(await render_debt_ledger_log(limit))
-        return
-
-    if cmd == ".settle":
-        await _del_trigger()
-        count, bal_before = await settle_partner_debt(actor_id=sender_id)
-        await _send_in_dm(f"✅ Settled {count} orders (cleared <code>{bal_before:,} MMK</code>) &amp; reset debt to 0 MMK.")
+        await context.bot.send_message(chat_id=ops_chat_id, text=await render_debt_ledger_log(limit), parse_mode="HTML")
         return
 
     if cmd == ".pending":
         await _del_trigger()
         show_all = bool(args and args[0].strip().lower() == "all")
         text_view, markup_view = await render_pending_orders_view(show_all=show_all)
-        await _send_in_dm(text_view, reply_markup=markup_view)
+        await context.bot.send_message(chat_id=ops_chat_id, text=text_view, parse_mode="HTML", reply_markup=markup_view)
+        return
+
+    if cmd == ".pause":
+        await _del_trigger()
+        ref_arg = args[0] if args else None
+        _, p_msg = await pause_order_timer_by_ref(ref_arg, customer_chat_id=customer_chat.id, actor_id=sender_id)
+        await context.bot.send_message(chat_id=order_chat_id, text=p_msg, parse_mode="HTML")
+        return
+
+    if cmd == ".resume":
+        await _del_trigger()
+        ref_arg = args[0] if args else None
+        _, r_msg = await resume_order_timer_by_ref(ref_arg, customer_chat_id=customer_chat.id, actor_id=sender_id)
+        await context.bot.send_message(chat_id=order_chat_id, text=r_msg, parse_mode="HTML")
+        return
+
+    if cmd == ".addkpay":
+        replied_pid = _get_replied_photo_id(msg)
+        await _del_trigger()
+        ref_arg = args[0] if args else None
+        if not replied_pid:
+            await context.bot.send_message(chat_id=ops_chat_id, text="⚠️ Reply to the 2nd KPay screenshot with <code>.addkpay [#ORD-ID]</code>.", parse_mode="HTML")
+            return
+        _, ak_msg = await attach_second_kpay_receipt(context.bot, replied_pid, ref_id=ref_arg, customer_chat_id=customer_chat.id, actor_id=sender_id)
+        await context.bot.send_message(chat_id=ops_chat_id, text=ak_msg, parse_mode="HTML")
         return
 
     if cmd in (".holds", ".onholds"):
@@ -3265,7 +3360,7 @@ async def handle_business_message(update: Update, context: ContextTypes.DEFAULT_
         await _del_trigger()
         class _DummyTarget:
             async def reply_text(self, t, parse_mode=None, reply_markup=None):
-                await _send_in_dm(t, reply_markup=reply_markup)
+                await context.bot.send_message(chat_id=ops_chat_id, text=t, parse_mode=parse_mode or "HTML", reply_markup=reply_markup)
         await render_orders_table(_DummyTarget(), filter_mode="ALL", page=1, is_edit=False)
         return
 
@@ -3273,44 +3368,70 @@ async def handle_business_message(update: Update, context: ContextTypes.DEFAULT_
         await _del_trigger()
         class _DummyTarget:
             async def reply_text(self, t, parse_mode=None, reply_markup=None):
-                await _send_in_dm(t, reply_markup=reply_markup)
+                await context.bot.send_message(chat_id=ops_chat_id, text=t, parse_mode=parse_mode or "HTML", reply_markup=reply_markup)
         await render_admin_settings(_DummyTarget(), is_edit=False)
         return
 
     if cmd == ".setrate":
         await _del_trigger()
         if len(args) < 3:
-            await _send_in_dm("⚠️ <b>Usage:</b> <code>.setrate 59 58 57 [buy_cost]</code>")
+            await context.bot.send_message(chat_id=ops_chat_id, text="⚠️ <b>Usage:</b> <code>.setrate 59 58 57 [buy_cost]</code>", parse_mode="HTML")
             return
-        await set_config('tier1_rate', str(args[0]))
-        await set_config('tier2_rate', str(args[1]))
-        await set_config('tier3_rate', str(args[2]))
+        try:
+            r1, r2, r3 = float(args[0]), float(args[1]), float(args[2])
+            if not (0 < r1 <= 10000 and 0 < r2 <= 10000 and 0 < r3 <= 10000):
+                raise ValueError
+            bc = float(args[3]) if len(args) >= 4 else None
+            if bc is not None and not (0 < bc <= 10000):
+                raise ValueError
+        except ValueError:
+            await context.bot.send_message(chat_id=ops_chat_id, text="❌ Rates must be valid positive numbers.", parse_mode="HTML")
+            return
+        await set_config('tier1_rate', str(r1))
+        await set_config('tier2_rate', str(r2))
+        await set_config('tier3_rate', str(r3))
         cost_str = ""
-        if len(args) >= 4:
-            await set_config('plus_buy_rate', str(args[3]))
-            cost_str = f" | Buy Cost: {args[3]} Ks"
-        await _send_in_dm(f"✅ Plus Tiers: {args[0]} / {args[1]} / {args[2]} Ks{cost_str}")
+        if bc is not None:
+            await set_config('plus_buy_rate', str(bc))
+            cost_str = f" | Buy Cost: {bc:g} Ks"
+        await context.bot.send_message(chat_id=ops_chat_id, text=f"✅ Plus Tiers: {r1:g} / {r2:g} / {r3:g} Ks{cost_str}", parse_mode="HTML")
         return
 
     if cmd == ".setplus":
         await _del_trigger()
         if not args:
-            await _send_in_dm("⚠️ <b>Usage:</b> <code>.setplus &lt;buy_cost&gt;</code> (or <code>.setplus &lt;base_rate&gt; &lt;buy_cost&gt;</code>)")
+            await context.bot.send_message(chat_id=ops_chat_id, text="⚠️ <b>Usage:</b> <code>.setplus &lt;buy_cost&gt;</code> (or <code>.setplus &lt;base_rate&gt; &lt;buy_cost&gt;</code>)", parse_mode="HTML")
             return
-        if len(args) == 1:
-            await set_config('plus_buy_rate', str(args[0]))
-            await _send_in_dm(f"✅ Plus Buy Cost: {args[0]} Ks")
-        else:
-            await set_config('tier3_rate', str(args[0]))
-            await set_config('plus_buy_rate', str(args[1]))
-            await _send_in_dm(f"✅ Plus Base: {args[0]} Ks | Buy Cost: {args[1]} Ks")
+        try:
+            if len(args) == 1:
+                v0 = float(args[0])
+                if not (0 < v0 <= 10000):
+                    raise ValueError
+                await set_config('plus_buy_rate', str(v0))
+                await context.bot.send_message(chat_id=ops_chat_id, text=f"✅ Plus Buy Cost: {v0:g} Ks", parse_mode="HTML")
+            else:
+                v0, v1 = float(args[0]), float(args[1])
+                if not (0 < v0 <= 10000 and 0 < v1 <= 10000):
+                    raise ValueError
+                await set_config('tier3_rate', str(v0))
+                await set_config('plus_buy_rate', str(v1))
+                await context.bot.send_message(chat_id=ops_chat_id, text=f"✅ Plus Base: {v0:g} Ks | Buy Cost: {v1:g} Ks", parse_mode="HTML")
+        except ValueError:
+            await context.bot.send_message(chat_id=ops_chat_id, text="❌ Rates must be valid positive numbers.", parse_mode="HTML")
         return
 
     if cmd == ".setgp" and len(args) >= 2:
         await _del_trigger()
-        await set_config('gp_sell_rate', str(args[0]))
-        await set_config('gp_buy_rate', str(args[1]))
-        await context.bot.send_message(chat_id=order_chat_id, text=f"✅ Group Sell: {args[0]} Ks | Buy Cost: {args[1]} Ks", parse_mode="HTML")
+        try:
+            gs, gb = float(args[0]), float(args[1])
+            if not (0 < gs <= 10000 and 0 < gb <= 10000):
+                raise ValueError
+        except ValueError:
+            await context.bot.send_message(chat_id=ops_chat_id, text="❌ Group rates must be valid positive numbers.", parse_mode="HTML")
+            return
+        await set_config('gp_sell_rate', str(gs))
+        await set_config('gp_buy_rate', str(gb))
+        await context.bot.send_message(chat_id=ops_chat_id, text=f"✅ Group Sell: {gs:g} Ks | Buy Cost: {gb:g} Ks", parse_mode="HTML")
         return
 
     if cmd == ".setgc":
@@ -3343,16 +3464,15 @@ async def handle_business_message(update: Update, context: ContextTypes.DEFAULT_
             card_buf = await generate_stats_card_image(stats_data, shop_name=shop_name)
         except Exception as e_st:
             await notify_ops_error(context.bot, "RECEIPT_GEN", "Stats card render failed (.today)", str(e_st))
-            await _send_in_dm(f"❌ Failed to render stats card: <code>{html.escape(str(e_st))}</code>")
+            await context.bot.send_message(chat_id=ops_chat_id, text=f"❌ Failed to render stats card: <code>{html.escape(str(e_st))}</code>", parse_mode="HTML")
             return
         markup = build_stats_keyboard("TODAY")
         await context.bot.send_photo(
-            chat_id=customer_chat.id,
+            chat_id=ops_chat_id,
             photo=card_buf,
             caption=format_stats_breakdown_caption(stats_data),
             parse_mode="HTML",
             reply_markup=markup,
-            business_connection_id=b_conn_id,
         )
         return
 
@@ -3365,48 +3485,50 @@ async def handle_business_message(update: Update, context: ContextTypes.DEFAULT_
             card_buf = await generate_stats_card_image(stats_data, shop_name=shop_name)
         except Exception as e_st:
             await notify_ops_error(context.bot, "RECEIPT_GEN", "Stats card render failed (.monthly)", str(e_st))
-            await _send_in_dm(f"❌ Failed to render monthly stats card: <code>{html.escape(str(e_st))}</code>")
+            await context.bot.send_message(chat_id=ops_chat_id, text=f"❌ Failed to render monthly stats card: <code>{html.escape(str(e_st))}</code>", parse_mode="HTML")
             return
         markup = build_stats_keyboard("MONTH")
         await context.bot.send_photo(
-            chat_id=customer_chat.id,
+            chat_id=ops_chat_id,
             photo=card_buf,
             caption=format_stats_breakdown_caption(stats_data),
             parse_mode="HTML",
             reply_markup=markup,
-            business_connection_id=b_conn_id,
         )
         return
 
     if cmd == ".stats":
         await _del_trigger()
-        await _send_in_dm(await build_command_directory_text())
+        await context.bot.send_message(chat_id=ops_chat_id, text=await build_command_directory_text(), parse_mode="HTML")
         return
 
     if cmd == ".check" and args:
         await _del_trigger()
         ref_arg = args[0].strip()
         ref_id = ref_arg if ref_arg.startswith("#") else f"#{ref_arg}"
-        await ensure_kpay_column()
-        async with aiosqlite.connect(DB_PATH) as db:
+        async with open_db() as db:
             cursor = await db.execute(
-                "SELECT ref_id, customer, roblox_user, robux_amount, sale_price, cost_price, profit, status, COALESCE(paid_to, 'ME'), COALESCE(settled, 1), kpay_txn_id, COALESCE(source, 'TELEGRAM') FROM orders WHERE ref_id = ? OR ref_id = ?",
+                "SELECT ref_id, customer, roblox_user, robux_amount, sale_price, cost_price, profit, status, COALESCE(paid_to, 'ME'), COALESCE(method, 'PLUS'), kpay_txn_id, COALESCE(source, 'TELEGRAM'), COALESCE(bf_title, '') FROM orders WHERE UPPER(ref_id) = UPPER(?) OR UPPER(ref_id) = UPPER(?)",
                 (ref_id, ref_arg)
             )
             order = await cursor.fetchone()
         if not order:
-            await _send_in_dm("❌ Order not found.")
+            await context.bot.send_message(chat_id=ops_chat_id, text="❌ Order not found.", parse_mode="HTML")
             return
         kpay_lbl = await get_kpay_label(order[8])
-        settled_str = "Settled" if order[9] == 1 else "Unsettled"
         profit = order[6] if order[6] is not None else (order[4] - order[5])
         txn_line = f" | Txn: <code>{html.escape(str(order[10]))}</code>" if order[10] else ""
         src_lbl = order[11] or "TELEGRAM"
-        await _send_in_dm(
-            f"<code>{html.escape(order[2])}</code> — <b>{order[3]:,} R$</b> [{html.escape(src_lbl)}]\n"
-            f"KPay: {html.escape(kpay_lbl)} ({settled_str}) | {order[4]:,} - {order[5]:,} = {profit:,} Ks\n"
-            f"Customer: @{html.escape(order[1])} | Status: <b>{order[7]}</b>\n"
-            f"Ref: <code>{html.escape(order[0])}</code>{txn_line}"
+        item_disp = (f"🍎 {html.escape(order[12] or order[2])}" if order[9] == "BLOXFRUIT" else f"<code>{html.escape(order[2])}</code> — <b>{order[3]:,} R$</b>")
+        await context.bot.send_message(
+            chat_id=ops_chat_id,
+            text=(
+                f"{item_disp} [{html.escape(src_lbl)}]\n"
+                f"KPay: {html.escape(kpay_lbl)} | {order[4]:,} - {order[5]:,} = {profit:,} Ks\n"
+                f"Customer: @{html.escape(order[1])} | Status: <b>{order[7]}</b>\n"
+                f"Ref: <code>{html.escape(order[0])}</code>{txn_line}"
+            ),
+            parse_mode="HTML",
         )
         return
 
@@ -3449,28 +3571,8 @@ async def handle_business_message(update: Update, context: ContextTypes.DEFAULT_
 
     if cmd == ".delete" and args:
         await _del_trigger()
-        ref_arg = args[0].strip()
-        ref_id = ref_arg if ref_arg.startswith("#") else f"#{ref_arg}"
-        bal_before = await get_current_partner_debt()
-        async with aiosqlite.connect(DB_PATH) as db:
-            await db.execute("DELETE FROM orders WHERE UPPER(ref_id) = UPPER(?) OR UPPER(ref_id) = UPPER(?)", (ref_id, ref_arg))
-            await db.commit()
-        bal_after = await get_current_partner_debt()
-        if bal_after != bal_before:
-            await append_debt_ledger(
-                "CANCEL",
-                bal_after - bal_before,
-                bal_before,
-                bal_after,
-                actor_id=sender_id,
-                ref_id=ref_id,
-                note="Order deleted (.delete)",
-            )
-        await context.bot.send_message(
-            chat_id=order_chat_id,
-            text=f"🗑️ Deleted <code>{html.escape(ref_id)}</code>.",
-            parse_mode="HTML",
-        )
+        ok_del, del_msg = await delete_order_by_ref(args[0], actor_id=sender_id, source_tag=".delete")
+        await context.bot.send_message(chat_id=ops_chat_id, text=del_msg, parse_mode="HTML")
         return
 
     if cmd == ".undo":
@@ -3511,7 +3613,6 @@ async def handle_business_message(update: Update, context: ContextTypes.DEFAULT_
             await cmd_export(dummy_upd, context)
         else:
             await cmd_backup(dummy_upd, context)
-        await _send_in_dm(f"📤 Sent {cmd} file to Ops group.")
         return
 
     if cmd in (".receipt", ".rec"):
@@ -3871,11 +3972,17 @@ async def handle_business_message(update: Update, context: ContextTypes.DEFAULT_
 
         mistake_warn = (await build_order_mistake_warnings(robux_amount, sale_price, cost_price, method, ocr_mmk=ocr_mmk)) + kpay_warn_html
 
-        now_dt = datetime.datetime.now()
+        now_dt = now_mmt()
         today_str = now_dt.strftime("%Y%m%d")
         now_iso = now_dt.isoformat()
 
         own_stock_on = await is_feature_enabled('toggle_own_stock', default='0')
+        has_second_photo_hint = _has_other_recent_dm_photo(customer_chat.id, replied_pid, within_sec=300.0)
+        second_photo_note = (
+            "\n💡 <i>Another recent photo detected in this DM — reply <code>.addkpay</code> to attach it as Slip 2.</i>"
+            if has_second_photo_hint
+            else ""
+        )
         await ensure_kpay_column()
 
         if is_silent:
@@ -4061,7 +4168,7 @@ async def handle_forwarded_customer_message(update: Update, context: ContextType
     ocr_lines = ""
     if meta.get("photo_id"):
         ocr_res, dup_err = await _download_and_scan_kpay_photo(
-            context.bot, meta["photo_id"], err_label="Forwarded KPay", reference_dt=meta.get("orig_dt")
+            context.bot, meta["photo_id"], err_label="Forwarded KPay", reference_dt=meta.get("timestamp_dt")
         )
         if ocr_res:
             mmk_val = ocr_res.get("amount_mmk")
@@ -4159,7 +4266,7 @@ async def mark_order_exclude_timer(ref_id: str | None = None, customer_chat_id: 
     if target and not target.startswith("#"):
         target = f"#{target}"
 
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with open_db() as db:
         if target:
             cur = await db.execute(
                 "SELECT ref_id, status FROM orders WHERE UPPER(ref_id) = UPPER(?) LIMIT 1",
@@ -4180,13 +4287,103 @@ async def mark_order_exclude_timer(ref_id: str | None = None, customer_chat_id: 
 
         if not row:
             return False, "❌ No matching active order found."
-        found_ref = row[0]
+        found_ref, found_status = row[0], str(row[1] or "").upper()
+        if found_status == "COMPLETED":
+            return False, f"⚠️ <code>{html.escape(found_ref)}</code> is already <b>COMPLETED</b> — timer cannot be excluded."
         await db.execute(
-            "UPDATE orders SET exclude_timer = 1, duration_seconds = NULL WHERE ref_id = ?",
+            "UPDATE orders SET exclude_timer = 1, duration_seconds = NULL WHERE ref_id = ? AND status != 'COMPLETED'",
             (found_ref,),
         )
         await db.commit()
-    return True, f"⏱️ <b>Timer Paused:</b> <code>{html.escape(found_ref)}</code> remains <b>{html.escape(row[1])}</b> and is excluded from median delivery time."
+    return True, f"⏱️ <b>Timer Excluded:</b> <code>{html.escape(found_ref)}</code> remains <b>{html.escape(found_status)}</b> and is excluded from median delivery time."
+
+
+async def pause_order_timer_by_ref(
+    ref_id: str | None = None,
+    customer_chat_id: int | None = None,
+    actor_id: int = 0,
+) -> tuple[bool, str]:
+    """Manually pauses an active order's fulfillment timer without changing order status."""
+    target = (ref_id or "").strip()
+    if target and not target.startswith("#"):
+        target = f"#{target}"
+    now_iso = now_mmt_iso()
+    async with open_db() as db:
+        await db.execute("BEGIN IMMEDIATE")
+        if target:
+            row = await (await db.execute(
+                "SELECT ref_id, status, paused_at FROM orders WHERE UPPER(ref_id) = UPPER(?) OR UPPER(ref_id) = UPPER(?) LIMIT 1",
+                (target, target.lstrip("#")),
+            )).fetchone()
+        elif customer_chat_id:
+            row = await (await db.execute(
+                "SELECT ref_id, status, paused_at FROM orders WHERE customer_chat_id = ? AND status IN ('PENDING', 'PARTIAL', 'ON_HOLD') ORDER BY start_time DESC LIMIT 1",
+                (customer_chat_id,),
+            )).fetchone()
+        else:
+            row = await (await db.execute(
+                "SELECT ref_id, status, paused_at FROM orders WHERE status IN ('PENDING', 'PARTIAL') ORDER BY start_time DESC LIMIT 1"
+            )).fetchone()
+        if not row:
+            await db.rollback()
+            return False, "❌ No matching active order found to pause."
+        found_ref, found_status, cur_paused = row[0], str(row[1] or "").upper(), row[2]
+        if found_status == "COMPLETED":
+            await db.rollback()
+            return False, f"⚠️ <code>{html.escape(found_ref)}</code> is already COMPLETED."
+        if cur_paused:
+            await db.rollback()
+            return True, f"⏸️ Timer for <code>{html.escape(found_ref)}</code> is already paused."
+        await db.execute(
+            "UPDATE orders SET paused_at = ? WHERE ref_id = ? AND status != 'COMPLETED'",
+            (now_iso, found_ref),
+        )
+        await db.commit()
+    return True, f"⏸️ <b>Timer Paused:</b> <code>{html.escape(found_ref)}</code> ({html.escape(found_status)}). Use <code>/resume {html.escape(found_ref)}</code> when ready."
+
+
+async def resume_order_timer_by_ref(
+    ref_id: str | None = None,
+    customer_chat_id: int | None = None,
+    actor_id: int = 0,
+) -> tuple[bool, str]:
+    """Resumes a manually paused order timer and banks elapsed pause time into paused_seconds."""
+    target = (ref_id or "").strip()
+    if target and not target.startswith("#"):
+        target = f"#{target}"
+    now_dt = now_mmt()
+    async with open_db() as db:
+        await db.execute("BEGIN IMMEDIATE")
+        if target:
+            row = await (await db.execute(
+                "SELECT ref_id, status, paused_at, COALESCE(paused_seconds, 0) FROM orders WHERE UPPER(ref_id) = UPPER(?) OR UPPER(ref_id) = UPPER(?) LIMIT 1",
+                (target, target.lstrip("#")),
+            )).fetchone()
+        elif customer_chat_id:
+            row = await (await db.execute(
+                "SELECT ref_id, status, paused_at, COALESCE(paused_seconds, 0) FROM orders WHERE customer_chat_id = ? AND paused_at IS NOT NULL ORDER BY start_time DESC LIMIT 1",
+                (customer_chat_id,),
+            )).fetchone()
+        else:
+            row = await (await db.execute(
+                "SELECT ref_id, status, paused_at, COALESCE(paused_seconds, 0) FROM orders WHERE paused_at IS NOT NULL ORDER BY start_time DESC LIMIT 1"
+            )).fetchone()
+        if not row:
+            await db.rollback()
+            return False, "ℹ️ No paused order timer found."
+        found_ref, found_status, cur_paused, prev_psec = row[0], str(row[1] or "").upper(), row[2], int(row[3] or 0)
+        if not cur_paused:
+            await db.rollback()
+            return True, f"▶️ Timer for <code>{html.escape(found_ref)}</code> is already running."
+        p_dt = parse_mmt(cur_paused)
+        added = max(0, int((now_dt - p_dt).total_seconds())) if p_dt is not None else 0
+        total_p = prev_psec + added
+        await db.execute(
+            "UPDATE orders SET paused_at = NULL, paused_seconds = ? WHERE ref_id = ?",
+            (total_p, found_ref),
+        )
+        await db.commit()
+    return True, f"▶️ <b>Timer Resumed:</b> <code>{html.escape(found_ref)}</code> (total paused: {format_duration(total_p)})."
 
 
 async def complete_order_by_ref(
@@ -4197,82 +4394,79 @@ async def complete_order_by_ref(
     fallback_bconn_id: str = None,
     partial_amount: int | None = None
 ) -> tuple[bool, str, tuple | None]:
-    await ensure_kpay_column()
-    async with aiosqlite.connect(DB_PATH) as db:
-        cursor = await db.execute(
-            "SELECT ref_id, customer, roblox_user, robux_amount, sale_price, cost_price, profit, start_time, end_time, duration_seconds, status, COALESCE(method, 'GROUP'), COALESCE(paid_to, 'ME'), COALESCE(settled, 1), customer_chat_id, customer_bconn_id, kpay_txn_id, COALESCE(delivered_robux, 0), first_done_time, COALESCE(own_stock, 0), COALESCE(source, 'TELEGRAM'), COALESCE(exclude_timer, 0) FROM orders WHERE ref_id = ?",
-            (ref_id,)
-        )
-        order = await cursor.fetchone()
-
-        if not order or order[10] == "COMPLETED":
-            return False, "❌ Order not found or already completed.", None
-
-        if str(order[11] or "").upper().strip() == "GIFTCARD":
-            return False, (
-                f"❌ <b>Gift Card Code Required!</b>\n\n"
-                f"Order <code>{html.escape(order[0])}</code> is a Gift Card order and cannot be completed without the code.\n"
-                f"Please rerun with the code:\n<code>/done {html.escape(order[0])} &lt;giftcard_code&gt;</code>"
-            ), order
-
-        if partial_amount is not None and partial_amount <= 0:
-            return False, "❌ Invalid partial Robux amount.", order
-
-        total_robux = order[3]
-        cur_delivered = order[17] or 0
-        rem = max(0, total_robux - cur_delivered)
-
-        is_preorder = order[0].startswith("#PRE") or order[10] == "PREORDER"
-        is_timer_excluded = bool(order[21]) if len(order) > 21 else False
-        now_dt = datetime.datetime.now()
-        start_time_dt = datetime.datetime.fromisoformat(order[7])
-        end_calc_dt = datetime.datetime.now(start_time_dt.tzinfo) if start_time_dt.tzinfo is not None else now_dt
-
-        was_on_hold = order[10] == "ON_HOLD"
-        resumed_settled = order[13]
-        bal_before_hold = None
-        if was_on_hold:
-            bal_before_hold = await get_current_partner_debt()
-            _, _, resumed_settled, _ = await resolve_order_debt_fields(
-                order[11], order[4], order[5], order[12]
+    async with open_db() as db:
+        await db.execute("BEGIN IMMEDIATE")
+        try:
+            cursor = await db.execute(
+                "SELECT ref_id, customer, roblox_user, robux_amount, sale_price, cost_price, profit, start_time, end_time, duration_seconds, status, COALESCE(method, 'GROUP'), COALESCE(paid_to, 'ME'), COALESCE(settled, 1), customer_chat_id, customer_bconn_id, kpay_txn_id, COALESCE(delivered_robux, 0), first_done_time, COALESCE(own_stock, 0), COALESCE(source, 'TELEGRAM'), COALESCE(exclude_timer, 0), COALESCE(paused_seconds, 0), paused_at FROM orders WHERE ref_id = ?",
+                (ref_id,)
             )
-            if bool(order[19]):
-                debt_on = await is_feature_enabled('toggle_partner_ledger', default='1')
-                resumed_settled = 0 if (debt_on and order[12] == "FRIEND") else 1
+            order = await cursor.fetchone()
 
-        if partial_amount is not None and partial_amount < rem:
-            new_delivered = cur_delivered + partial_amount
-            rem_after = total_robux - new_delivered
+            if not order or order[10] == "COMPLETED":
+                await db.rollback()
+                return False, "❌ Order not found or already completed.", None
 
-            if not order[18]:
-                first_done_iso = now_dt.isoformat()
-                if is_preorder:
-                    duration_seconds = None
-                    duration_str = "Pre-Order"
-                elif is_timer_excluded:
-                    duration_seconds = None
-                    duration_str = "Paused"
+            m_up = str(order[11] or "").upper().strip()
+            if m_up == "GIFTCARD":
+                await db.rollback()
+                return False, (
+                    f"❌ <b>Gift Card Code Required!</b>\n\n"
+                    f"Order <code>{html.escape(order[0])}</code> is a Gift Card order and cannot be completed without the code.\n"
+                    f"Please rerun with the code(s):\n<code>/done {html.escape(order[0])} &lt;giftcard_code&gt;</code>"
+                ), order
+            if m_up == "BLOXFRUIT":
+                await db.rollback()
+                return False, f"ℹ️ <code>{html.escape(order[0])}</code> is a Blox Fruits Vault order and is fulfilled automatically on approval.", order
+
+            if partial_amount is not None and partial_amount <= 0:
+                await db.rollback()
+                return False, "❌ Invalid partial Robux amount.", order
+
+            total_robux = order[3]
+            cur_delivered = order[17] or 0
+            rem = max(0, total_robux - cur_delivered)
+
+            is_preorder = order[0].startswith("#PRE") or order[10] == "PREORDER"
+            is_timer_excluded = bool(order[21])
+            p_secs = int(order[22] or 0)
+            p_at = order[23]
+            now_dt = now_mmt()
+            now_iso = now_dt.isoformat()
+            was_on_hold = order[10] == "ON_HOLD"
+
+            if partial_amount is not None and partial_amount < rem:
+                new_delivered = cur_delivered + partial_amount
+                rem_after = total_robux - new_delivered
+
+                if not order[18]:
+                    first_done_iso = now_iso
+                    if is_preorder:
+                        duration_seconds = None
+                        duration_str = "Pre-Order"
+                    elif is_timer_excluded:
+                        duration_seconds = None
+                        duration_str = "Paused"
+                    else:
+                        duration_seconds = _calc_active_duration_seconds(order[7], now_dt, paused_seconds=p_secs, paused_at_str=p_at)
+                        duration_str = format_duration(duration_seconds)
                 else:
-                    duration_seconds = max(1, int((end_calc_dt - start_time_dt).total_seconds()))
-                    duration_str = format_duration(duration_seconds)
-            else:
-                first_done_iso = order[18]
-                duration_seconds = None if is_timer_excluded else order[9]
-                duration_str = "Paused" if is_timer_excluded else (format_duration(duration_seconds) if duration_seconds else "N/A")
+                    first_done_iso = order[18]
+                    duration_seconds = None if is_timer_excluded else order[9]
+                    duration_str = "Paused" if is_timer_excluded else (format_duration(duration_seconds) if duration_seconds else "N/A")
 
-            if was_on_hold:
-                await db.execute('''
-                    UPDATE orders 
-                    SET prev_status = ?, prev_delivered_robux = ?, status = 'PARTIAL', delivered_robux = ?, first_done_time = COALESCE(first_done_time, ?), duration_seconds = COALESCE(duration_seconds, ?), settled = ?
-                    WHERE ref_id = ?
-                ''', (order[10], cur_delivered, new_delivered, first_done_iso, duration_seconds, resumed_settled, ref_id))
-            else:
-                await db.execute('''
-                    UPDATE orders 
-                    SET prev_status = ?, prev_delivered_robux = ?, status = 'PARTIAL', delivered_robux = ?, first_done_time = COALESCE(first_done_time, ?), duration_seconds = COALESCE(duration_seconds, ?)
-                    WHERE ref_id = ?
+                upd_p = await db.execute('''
+                    UPDATE orders
+                    SET prev_status = ?, prev_delivered_robux = ?, status = 'PARTIAL',
+                        delivered_robux = ?, first_done_time = COALESCE(first_done_time, ?),
+                        duration_seconds = COALESCE(duration_seconds, ?),
+                        paused_at = NULL
+                    WHERE ref_id = ? AND status != 'COMPLETED'
                 ''', (order[10], cur_delivered, new_delivered, first_done_iso, duration_seconds, ref_id))
-            await db.commit()
+                if upd_p.rowcount != 1:
+                    await db.rollback()
+                    return False, "❌ Order was already updated concurrently.", None
+                await db.commit()
             if was_on_hold and bal_before_hold is not None:
                 bal_after_hold = await get_current_partner_debt()
                 if bal_after_hold != bal_before_hold:
@@ -4342,56 +4536,47 @@ async def complete_order_by_ref(
 
             return True, f"🔹 Partial Done: <code>{safe_ref}</code> ({new_delivered:,}/{total_robux:,} R$ delivered, {rem_after:,} R$ left)", order
 
-        # Full completion
-        end_time_dt = now_dt
-        if is_timer_excluded:
-            duration_seconds = None
-            duration_str = "Paused"
-            first_done_iso = order[18] or end_time_dt.isoformat()
-        elif order[18] and order[9] is not None:
-            duration_seconds = order[9]
-            duration_str = format_duration(duration_seconds)
-            first_done_iso = order[18]
-        elif is_preorder:
-            duration_seconds = None
-            duration_str = "Pre-Order"
-            first_done_iso = end_time_dt.isoformat()
-        else:
-            duration_seconds = max(1, int((end_calc_dt - start_time_dt).total_seconds()))
-            duration_str = format_duration(duration_seconds)
-            first_done_iso = end_time_dt.isoformat()
+            # Full completion
+            end_time_dt = now_dt
+            if is_timer_excluded:
+                duration_seconds = None
+                duration_str = "Paused"
+                first_done_iso = order[18] or end_time_dt.isoformat()
+            elif order[18] and order[9] is not None:
+                duration_seconds = order[9]
+                duration_str = format_duration(duration_seconds)
+                first_done_iso = order[18]
+            elif is_preorder:
+                duration_seconds = None
+                duration_str = "Pre-Order"
+                first_done_iso = end_time_dt.isoformat()
+            else:
+                duration_seconds = _calc_active_duration_seconds(order[7], now_dt, paused_seconds=p_secs, paused_at_str=p_at)
+                duration_str = format_duration(duration_seconds)
+                first_done_iso = end_time_dt.isoformat()
 
-        profit = order[4] - order[5]
-        order_method = order[11]
-        paid_to = order[12]
-        cust_chat_id = order[14] or fallback_chat_id
-        cust_bconn_id = order[15] or fallback_bconn_id
-        kpay_txn_id = order[16]
+            profit = order[4] - order[5]
+            order_method = order[11]
+            paid_to = order[12]
+            cust_chat_id = order[14] or fallback_chat_id
+            cust_bconn_id = order[15] or fallback_bconn_id
+            kpay_txn_id = order[16]
 
-        if was_on_hold:
-            await db.execute('''
-                UPDATE orders 
-                SET prev_status = ?, prev_delivered_robux = ?, end_time = ?, duration_seconds = CASE WHEN COALESCE(exclude_timer, 0) = 1 THEN NULL ELSE COALESCE(duration_seconds, ?) END, first_done_time = COALESCE(first_done_time, ?), delivered_robux = ?, profit = ?, status = 'COMPLETED', settled = ?
-                WHERE ref_id = ?
-            ''', (order[10], cur_delivered, end_time_dt.isoformat(), duration_seconds, first_done_iso, total_robux, profit, resumed_settled, ref_id))
-        else:
-            await db.execute('''
-                UPDATE orders 
-                SET prev_status = ?, prev_delivered_robux = ?, end_time = ?, duration_seconds = CASE WHEN COALESCE(exclude_timer, 0) = 1 THEN NULL ELSE COALESCE(duration_seconds, ?) END, first_done_time = COALESCE(first_done_time, ?), delivered_robux = ?, profit = ?, status = 'COMPLETED'
-                WHERE ref_id = ?
+            upd_c = await db.execute('''
+                UPDATE orders
+                SET prev_status = ?, prev_delivered_robux = ?, end_time = ?,
+                    duration_seconds = CASE WHEN COALESCE(exclude_timer, 0) = 1 THEN NULL ELSE COALESCE(duration_seconds, ?) END,
+                    first_done_time = COALESCE(first_done_time, ?), delivered_robux = ?, profit = ?,
+                    paused_at = NULL, status = 'COMPLETED'
+                WHERE ref_id = ? AND status != 'COMPLETED'
             ''', (order[10], cur_delivered, end_time_dt.isoformat(), duration_seconds, first_done_iso, total_robux, profit, ref_id))
-        await db.commit()
-    if was_on_hold and bal_before_hold is not None:
-        bal_after_hold = await get_current_partner_debt()
-        if bal_after_hold != bal_before_hold:
-            await append_debt_ledger(
-                "RESUME",
-                bal_after_hold - bal_before_hold,
-                bal_before_hold,
-                bal_after_hold,
-                ref_id=ref_id,
-                note=f"Completed from ON_HOLD ({triggered_by})",
-            )
+            if upd_c.rowcount != 1:
+                await db.rollback()
+                return False, "❌ Order was already completed concurrently.", None
+            await db.commit()
+        except Exception:
+            await db.rollback()
+            raise
 
     cust_profile = None
     if cust_chat_id:
@@ -4568,25 +4753,17 @@ async def hold_order_by_ref(
             return False, "❌ No pending order found to put on hold."
 
         o_ref, o_cust, o_rblx, o_rbx, o_sale, o_status, o_method, db_chat_id, db_bconn_id = order
+        if str(o_status or "").upper() not in ("PENDING", "PARTIAL"):
+            return False, f"⚠️ Order <code>{html.escape(o_ref)}</code> is <b>{html.escape(str(o_status))}</b> and cannot be put on hold."
         dest_chat_id = target_chat_id or db_chat_id
         dest_bconn_id = target_bconn_id or db_bconn_id
 
-        bal_before = await get_current_partner_debt()
+        now_hold_iso = now_mmt_iso()
         await db.execute(
-            "UPDATE orders SET status = 'ON_HOLD', settled = 1 WHERE ref_id = ?",
-            (o_ref,)
+            "UPDATE orders SET status = 'ON_HOLD', paused_at = COALESCE(paused_at, ?) WHERE ref_id = ? AND status IN ('PENDING', 'PARTIAL')",
+            (now_hold_iso, o_ref)
         )
         await db.commit()
-    bal_after = await get_current_partner_debt()
-    if bal_after != bal_before:
-        await append_debt_ledger(
-            "HOLD",
-            bal_after - bal_before,
-            bal_before,
-            bal_after,
-            ref_id=o_ref,
-            note=custom_note or "Order put ON_HOLD",
-        )
 
     shop_name = await get_shop_name()
     banner_png = await generate_order_receipt_image(
@@ -4615,7 +4792,7 @@ async def hold_order_by_ref(
             if dest_bconn_id:
                 send_kwargs["business_connection_id"] = dest_bconn_id
             await bot.send_photo(**send_kwargs)
-            return True, f"⚠️ Order <code>{o_ref}</code> put ON HOLD and notice sent to @{html.escape(o_cust)}."
+            return True, f"⚠️ Order <code>{o_ref}</code> put ON HOLD and notice sent to @{html.escape(o_cust or '')}."
         except Exception as e:
             print(f"[HOLD DM SEND ERR] {e}")
             await notify_ops_error(bot, "DM_DELIVERY", f"Hold DM send failed for {o_ref}", str(e))
@@ -4669,9 +4846,9 @@ def _is_order_today_mmt(ts_str: str | None, today_mmt_str: str) -> bool:
 
 
 async def render_pending_orders_view(show_all: bool = False) -> tuple[str, InlineKeyboardMarkup | None]:
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with open_db() as db:
         cursor = await db.execute(
-            "SELECT ref_id, roblox_user, robux_amount, COALESCE(method, 'GROUP'), status, COALESCE(delivered_robux, 0), customer, start_time "
+            "SELECT ref_id, roblox_user, robux_amount, COALESCE(method, 'GROUP'), status, COALESCE(delivered_robux, 0), customer, start_time, paused_at "
             "FROM orders WHERE status IN ('PENDING', 'PARTIAL') ORDER BY start_time ASC"
         )
         all_rows = await cursor.fetchall()
@@ -4713,13 +4890,15 @@ async def render_pending_orders_view(show_all: bool = False) -> tuple[str, Inlin
             return
         lines.append(f"\n<b>{section_title} ({len(section_rows)})</b>")
         for r in section_rows:
-            ref_id, r_user, r_amt, r_meth, r_stat, r_deliv, r_cust, r_time = r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]
+            ref_id, r_user, r_amt, r_meth, r_stat, r_deliv, r_cust, r_time, r_paused = r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8]
             dot = format_method_dot(r_meth)
+            age_tag = _format_order_age_label(r_time, r_paused)
+            age_s = f" <i>({age_tag})</i>" if age_tag else ""
             date_tag = f"[{str(r_time)[5:10]}] " if (show_all and r_time and len(str(r_time)) >= 10) else ""
             if str(r_meth or "").upper() == "GIFTCARD":
                 gc_lbl = format_giftcard_item_label(r_amt, short=True)
                 lines.append(
-                    f"• {dot} {date_tag}@{html.escape(r_cust or 'Buyer')} — <b>{html.escape(gc_lbl)}</b> · "
+                    f"• {dot} {date_tag}@{html.escape(r_cust or 'Buyer')} — <b>{html.escape(gc_lbl)}</b>{age_s} · "
                     f"<code>{html.escape(ref_id)}</code> (use <code>/done {html.escape(ref_id)} CODE</code>)"
                 )
                 continue
@@ -4728,7 +4907,7 @@ async def render_pending_orders_view(show_all: bool = False) -> tuple[str, Inlin
                 rem = max(0, r_amt - r_deliv)
                 lines.append(
                     f"• {dot} {date_tag}<code>{html.escape(r_user)}</code> — <b>{r_deliv:,}/{r_amt:,} R$</b> "
-                    f"(left {rem:,} R$) <i>[PARTIAL]</i> · <code>{ref_id}</code>"
+                    f"(left {rem:,} R$) <i>[PARTIAL]</i>{age_s} · <code>{ref_id}</code>"
                 )
                 buttons.append([InlineKeyboardButton(
                     f"✅ {dot} {btn_user} (left {rem:,} R$)",
@@ -4736,7 +4915,7 @@ async def render_pending_orders_view(show_all: bool = False) -> tuple[str, Inlin
                 )])
             else:
                 lines.append(
-                    f"• {dot} {date_tag}<code>{html.escape(r_user)}</code> — <b>{r_amt:,} R$</b> · <code>{ref_id}</code>"
+                    f"• {dot} {date_tag}<code>{html.escape(r_user)}</code> — <b>{r_amt:,} R$</b>{age_s} · <code>{ref_id}</code>"
                 )
                 buttons.append([InlineKeyboardButton(
                     f"✅ {dot} {btn_user} ({r_amt:,} R$)",
@@ -4766,50 +4945,39 @@ async def render_pending_orders_view(show_all: bool = False) -> tuple[str, Inlin
 
 
 async def resume_held_order_by_ref(ref_id: str, actor_id: int = 0) -> tuple[bool, str]:
-    """Resumes an ON_HOLD order back to PENDING (or PARTIAL) and restores Partner debt tracking."""
+    """Resumes an ON_HOLD order back to PENDING (or PARTIAL), banking elapsed hold time into paused_seconds."""
     clean_ref = ref_id.strip()
     if not clean_ref.startswith("#"):
         clean_ref = f"#{clean_ref}"
 
-    bal_before = await get_current_partner_debt()
-    async with aiosqlite.connect(DB_PATH) as db:
+    now_dt = now_mmt()
+    async with open_db() as db:
+        await db.execute("BEGIN IMMEDIATE")
         cur = await db.execute(
-            "SELECT ref_id, roblox_user, robux_amount, sale_price, cost_price, COALESCE(method, 'PLUS'), "
-            "COALESCE(paid_to, 'ME'), COALESCE(delivered_robux, 0), COALESCE(own_stock, 0), status "
-            "FROM orders WHERE ref_id = ? OR ref_id = ?",
+            "SELECT ref_id, roblox_user, robux_amount, COALESCE(delivered_robux, 0), status, paused_at, COALESCE(paused_seconds, 0) "
+            "FROM orders WHERE UPPER(ref_id) = UPPER(?) OR UPPER(ref_id) = UPPER(?)",
             (clean_ref, ref_id.strip()),
         )
         row = await cur.fetchone()
         if not row:
+            await db.rollback()
             return False, f"❌ Order <code>{html.escape(clean_ref)}</code> not found."
-        o_ref, r_user, r_amt, sale_p, cost_p, o_meth, paid_to, deliv, own_st, o_stat = row
+        o_ref, r_user, r_amt, deliv, o_stat, cur_paused, prev_psec = row
         if o_stat != "ON_HOLD":
+            await db.rollback()
             return False, f"ℹ️ <code>{html.escape(o_ref)}</code> is not on hold (status: {o_stat})."
 
         new_status = "PARTIAL" if int(deliv or 0) > 0 else "PENDING"
-        if bool(own_st):
-            debt_on = await is_feature_enabled('toggle_partner_ledger', default='1')
-            settled_val = 0 if (debt_on and paid_to == "FRIEND") else 1
-        else:
-            _, _, settled_val, _ = await resolve_order_debt_fields(o_meth, sale_p, cost_p, paid_to)
-
+        added_p = 0
+        if cur_paused:
+            p_dt = parse_mmt(cur_paused)
+            if p_dt is not None and now_dt > p_dt:
+                added_p = int((now_dt - p_dt).total_seconds())
         await db.execute(
-            "UPDATE orders SET status = ?, settled = ? WHERE ref_id = ?",
-            (new_status, settled_val, o_ref),
+            "UPDATE orders SET status = ?, paused_at = NULL, paused_seconds = ? WHERE ref_id = ?",
+            (new_status, int(prev_psec or 0) + added_p, o_ref),
         )
         await db.commit()
-
-    bal_after = await get_current_partner_debt()
-    if bal_after != bal_before:
-        await append_debt_ledger(
-            "RESUME",
-            bal_after - bal_before,
-            bal_before,
-            bal_after,
-            actor_id=actor_id,
-            ref_id=o_ref,
-            note=f"Resumed to {new_status}",
-        )
 
     return True, f"▶️ Resumed <code>{html.escape(r_user)}</code> ({r_amt:,} R$) → <b>{new_status}</b>."
 
@@ -4979,9 +5147,9 @@ async def _create_pending_order(
 
     cost_price, profit, settled_val, own_stock_val = await resolve_order_debt_fields(method, sale_price, base_cost_price, paid_to)
     mistake_warn = (await build_order_mistake_warnings(robux_amount, sale_price, cost_price, method, ocr_mmk=ocr_mmk)) + kpay_warn_html
-    today_str = datetime.datetime.now().strftime("%Y%m%d")
+    today_str = now_mmt().strftime("%Y%m%d")
     ref_id = f"#ORD-{today_str}-{random.randint(1000, 9999)}"
-    start_time = datetime.datetime.now().isoformat()
+    start_time = now_mmt_iso()
 
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute('''
@@ -5092,9 +5260,9 @@ async def _create_silent_sale(
 
     cost_price, profit, settled_val, own_stock_val = await resolve_order_debt_fields(method, sale_price, base_cost_price, paid_to)
     mistake_warn = (await build_order_mistake_warnings(robux_amount, sale_price, cost_price, method, ocr_mmk=ocr_mmk)) + kpay_warn_html
-    today_str = datetime.datetime.now().strftime("%Y%m%d")
+    today_str = now_mmt().strftime("%Y%m%d")
     ref_id = f"#SAL-{today_str}-{random.randint(1000, 9999)}"
-    now_iso = datetime.datetime.now().isoformat()
+    now_iso = now_mmt_iso()
 
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute('''
@@ -5215,24 +5383,25 @@ async def _handle_group_giftcard_order(update: Update, context: ContextTypes.DEF
 
     cost_price, profit, settled_val, own_stock_val = await resolve_order_debt_fields("GIFTCARD", sale_price, base_cost_price, paid_to)
     mistake_warn = (await build_order_mistake_warnings(qty, sale_price, cost_price, "GIFTCARD", ocr_mmk=ocr_mmk)) + kpay_warn_html
-    today_str = datetime.datetime.now().strftime("%Y%m%d")
-    now_iso = datetime.datetime.now().isoformat()
+    today_str = now_mmt().strftime("%Y%m%d")
+    now_iso = now_mmt_iso()
+    gc_rbx_equiv = qty * 1000
 
     if is_silent:
         ref_id = f"#SAL-{today_str}-{random.randint(1000, 9999)}"
-        async with aiosqlite.connect(DB_PATH) as db:
+        async with open_db() as db:
             await db.execute('''
                 INSERT INTO orders (ref_id, customer, roblox_user, robux_amount, sale_price, cost_price, profit, start_time, end_time, duration_seconds, status, method, paid_to, settled, receipt_file_id, kpay_txn_id, own_stock, source, exclude_timer)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'COMPLETED', 'GIFTCARD', ?, ?, ?, ?, ?, 'TELEGRAM', ?)
-            ''', (ref_id, customer, roblox_user, qty, sale_price, cost_price, profit, now_iso, now_iso, paid_to, settled_val, replied_pid, kpay_txn_id, own_stock_val, exclude_timer))
+            ''', (ref_id, customer, roblox_user, gc_rbx_equiv, sale_price, cost_price, profit, now_iso, now_iso, paid_to, settled_val, replied_pid, kpay_txn_id, own_stock_val, exclude_timer))
             await db.commit()
     else:
         ref_id = f"#ORD-{today_str}-{random.randint(1000, 9999)}"
-        async with aiosqlite.connect(DB_PATH) as db:
+        async with open_db() as db:
             await db.execute('''
                 INSERT INTO orders (ref_id, customer, roblox_user, robux_amount, sale_price, cost_price, start_time, status, method, paid_to, settled, receipt_file_id, kpay_txn_id, own_stock, source, exclude_timer)
                 VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING', 'GIFTCARD', ?, ?, ?, ?, ?, 'TELEGRAM', ?)
-            ''', (ref_id, customer, roblox_user, qty, sale_price, cost_price, now_iso, paid_to, settled_val, replied_pid, kpay_txn_id, own_stock_val, exclude_timer))
+            ''', (ref_id, customer, roblox_user, gc_rbx_equiv, sale_price, cost_price, now_iso, paid_to, settled_val, replied_pid, kpay_txn_id, own_stock_val, exclude_timer))
             await db.commit()
     await log_order_debt_add(
         ref_id, sale_price, cost_price, paid_to, own_stock_val, settled_val,
@@ -5244,20 +5413,19 @@ async def _handle_group_giftcard_order(update: Update, context: ContextTypes.DEF
         await forward_kpay_receipt_to_friend(
             context.bot, ref_id, sale_price, paid_to, photo_list, kpay_txn_id,
             cost_price=cost_price, profit=profit, own_stock=own_stock_on,
-            method="GIFTCARD", roblox_user=roblox_user, robux_amount=qty, settled=settled_val,
+            method="GIFTCARD", roblox_user=roblox_user, robux_amount=gc_rbx_equiv, settled=settled_val,
         )
 
     card_text = await build_friend_dispatch_text(
-        ref_id, roblox_user, qty, sale_price, cost_price, profit, paid_to,
+        ref_id, roblox_user, gc_rbx_equiv, sale_price, cost_price, profit, paid_to,
         kpay_txn_id=kpay_txn_id, own_stock=own_stock_on, source="TELEGRAM", method="GIFTCARD",
     )
     if is_silent:
         await update.message.reply_text(f"✅ <b>Gift Card Silent Sale Logged</b>\n{card_text}{mistake_warn}", parse_mode="HTML")
     else:
-        btn_amt = "$10 GC" if qty == 1 else f"{qty}x $10 GC"
-        btn = InlineKeyboardMarkup([[InlineKeyboardButton(f"✅ 🎁 {btn_amt}", callback_data=f"fulfill_{ref_id}")]])
         nt_note = "\n⏱️ <i>Timer Paused</i>" if exclude_timer else ""
-        await update.message.reply_text(f"{card_text}{nt_note}{mistake_warn}", parse_mode="HTML", reply_markup=btn)
+        gc_hint = f"\n<i>Complete with: <code>/done {html.escape(ref_id)} &lt;{qty} code(s)&gt;</code></i>"
+        await update.message.reply_text(f"{card_text}{nt_note}{gc_hint}{mistake_warn}", parse_mode="HTML")
 
 
 async def cmd_gcorder(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -5337,6 +5505,14 @@ def parse_giftcard_order_args(
         if t_low in ("fr", "friend", "partner"):
             paid_to = "FRIEND"
             explicit_paid_to = True
+            continue
+
+        # Multi-giftcard quantity token: e.g. '2', '2x', '3x' (1..20)
+        m_qty = re.match(r"^(\d{1,2})x?$", t_low)
+        if m_qty and 1 <= int(m_qty.group(1)) <= 20 and not numeric_vals:
+            qty_v = int(m_qty.group(1))
+            robux_amount = qty_v * 1000
+            scale = float(qty_v)
             continue
 
         usd_val = _parse_dollar_tier_token(tok)
@@ -5556,7 +5732,7 @@ async def cmd_giftcard(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
     mistake_warn = (await build_order_mistake_warnings(robux_amount, sale_price, cost_price, "GIFTCARD", ocr_mmk=ocr_mmk)) + kpay_warn_html
 
-    now_dt = datetime.datetime.now()
+    now_dt = now_mmt()
     today_str = now_dt.strftime("%Y%m%d")
     now_iso = now_dt.isoformat()
     await ensure_kpay_column()
@@ -5695,11 +5871,10 @@ async def complete_giftcard_order_by_ref(
     fallback_chat_id: int | None = None,
     fallback_bconn_id: str | None = None,
 ) -> tuple[bool, str, dict | None]:
-    """Completes a GIFTCARD order, saves the cleaned code, generates a masked voucher PNG, and delivers it."""
-    clean_code = clean_giftcard_code(raw_code)
-    alnum_cnt = sum(1 for c in clean_code if c.isalnum())
-    if alnum_cnt < 4:
-        return False, "❌ Invalid gift card code. Please provide the full voucher code.", None
+    """Completes a GIFTCARD order (supports multiple $10 codes in one order), saves codes, sends masked voucher PNG + single-message codes spaced by blank line."""
+    codes_list = parse_giftcard_codes(raw_code)
+    if not codes_list:
+        return False, "❌ Invalid gift card code(s). Provide the full voucher code(s).", None
 
     clean_ref = (ref_arg or "").strip()
     if not clean_ref:
@@ -5707,116 +5882,94 @@ async def complete_giftcard_order_by_ref(
     norm_ref = clean_ref if clean_ref.startswith("#") else f"#{clean_ref}"
     no_hash_ref = norm_ref.lstrip("#")
 
-    await ensure_kpay_column()
-    masked_code = mask_giftcard_code(clean_code)
+    joined_clean_codes = "\n".join(codes_list)
+    masked_lines = mask_giftcard_codes_list(codes_list)
+    masked_code_display = "\n".join(masked_lines)
 
-    async with aiosqlite.connect(DB_PATH) as db:
-        cur = await db.execute(
-            """
-            SELECT ref_id, customer, roblox_user, robux_amount, sale_price, cost_price, profit,
-                   start_time, duration_seconds, status, COALESCE(method, 'GROUP'),
-                   COALESCE(paid_to, 'ME'), COALESCE(settled, 1), customer_chat_id,
-                   customer_bconn_id, kpay_txn_id, COALESCE(delivered_robux, 0),
-                   first_done_time, COALESCE(own_stock, 0), COALESCE(source, 'TELEGRAM'),
-                   COALESCE(exclude_timer, 0)
-            FROM orders
-            WHERE UPPER(ref_id) = UPPER(?) OR UPPER(ref_id) = UPPER(?)
-            LIMIT 1
-            """,
-            (norm_ref, no_hash_ref),
-        )
-        order = await cur.fetchone()
-
-        if not order:
-            return False, f"❌ Order <code>{html.escape(norm_ref)}</code> not found.", None
-
-        (
-            ref_id, customer, roblox_user, robux_amount, sale_price, cost_price, _,
-            start_time_str, prev_dur, cur_status, order_method,
-            paid_to, cur_settled, cust_chat_id,
-            cust_bconn_id, kpay_txn_id, cur_delivered,
-            first_done_time, order_own_stock, order_source,
-            is_timer_excluded,
-        ) = order
-
-        if str(order_method or "").upper().strip() != "GIFTCARD":
-            return False, (
-                f"⚠️ <code>{html.escape(ref_id)}</code> is a <b>{html.escape(order_method)}</b> order. "
-                "Use <code>/done</code> without a gift card code."
-            ), None
-
-        if cur_status == "COMPLETED":
-            return False, f"❌ Order <code>{html.escape(ref_id)}</code> is already completed.", None
-
-        now_dt = datetime.datetime.now()
+    async with open_db() as db:
+        await db.execute("BEGIN IMMEDIATE")
         try:
-            start_dt = datetime.datetime.fromisoformat(start_time_str)
-            if start_dt.tzinfo is not None:
-                end_calc_dt = datetime.datetime.now(start_dt.tzinfo)
+            cur = await db.execute(
+                """
+                SELECT ref_id, customer, roblox_user, robux_amount, sale_price, cost_price, profit,
+                       start_time, duration_seconds, status, COALESCE(method, 'GROUP'),
+                       COALESCE(paid_to, 'ME'), COALESCE(settled, 1), customer_chat_id,
+                       customer_bconn_id, kpay_txn_id, COALESCE(delivered_robux, 0),
+                       first_done_time, COALESCE(own_stock, 0), COALESCE(source, 'TELEGRAM'),
+                       COALESCE(exclude_timer, 0), COALESCE(paused_seconds, 0), paused_at
+                FROM orders
+                WHERE UPPER(ref_id) = UPPER(?) OR UPPER(ref_id) = UPPER(?)
+                LIMIT 1
+                """,
+                (norm_ref, no_hash_ref),
+            )
+            order = await cur.fetchone()
+
+            if not order:
+                await db.rollback()
+                return False, f"❌ Order <code>{html.escape(norm_ref)}</code> not found.", None
+
+            (
+                ref_id, customer, roblox_user, robux_amount, sale_price, cost_price, _,
+                start_time_str, prev_dur, cur_status, order_method,
+                paid_to, cur_settled, cust_chat_id,
+                cust_bconn_id, kpay_txn_id, cur_delivered,
+                first_done_time, order_own_stock, order_source,
+                is_timer_excluded, p_secs, p_at,
+            ) = order
+
+            if str(order_method or "").upper().strip() != "GIFTCARD":
+                await db.rollback()
+                return False, (
+                    f"⚠️ <code>{html.escape(ref_id)}</code> is a <b>{html.escape(order_method)}</b> order. "
+                    "Use <code>/done</code> without a gift card code."
+                ), None
+
+            if cur_status == "COMPLETED":
+                await db.rollback()
+                return False, f"❌ Order <code>{html.escape(ref_id)}</code> is already completed.", None
+
+            expected_qty = max(1, get_giftcard_robux_equiv(robux_amount) // 1000)
+            if len(codes_list) != expected_qty:
+                await db.rollback()
+                return False, (
+                    f"⚠️ This order expects <b>{expected_qty}x</b> $10 Gift Card code(s), "
+                    f"but you sent <b>{len(codes_list)}</b>.\n"
+                    f"Send all {expected_qty} code(s) separated by space/comma/newline:\n"
+                    f"<code>/done {html.escape(ref_id)} CODE1 CODE2</code>"
+                ), None
+
+            now_dt = now_mmt()
+            if bool(is_timer_excluded):
+                duration_seconds = None
+                duration_str = "Paused"
             else:
-                end_calc_dt = now_dt
+                duration_seconds = _calc_active_duration_seconds(start_time_str, now_dt, paused_seconds=p_secs, paused_at_str=p_at)
+                duration_str = format_duration(duration_seconds)
+
+            profit = int(sale_price or 0) - int(cost_price or 0)
+            end_iso = now_dt.isoformat()
+            first_done_iso = first_done_time or end_iso
+
+            upd = await db.execute(
+                """
+                UPDATE orders
+                SET prev_status = ?, prev_delivered_robux = ?, end_time = ?,
+                    duration_seconds = CASE WHEN COALESCE(exclude_timer, 0) = 1 THEN NULL ELSE ? END,
+                    first_done_time = COALESCE(first_done_time, ?),
+                    delivered_robux = ?, profit = ?, status = 'COMPLETED',
+                    paused_at = NULL, giftcard_code = ?
+                WHERE ref_id = ? AND status != 'COMPLETED'
+                """,
+                (cur_status, cur_delivered, end_iso, duration_seconds, first_done_iso, robux_amount, profit, joined_clean_codes, ref_id),
+            )
+            if upd.rowcount != 1:
+                await db.rollback()
+                return False, f"❌ Order <code>{html.escape(ref_id)}</code> was already completed concurrently.", None
+            await db.commit()
         except Exception:
-            start_dt = now_dt
-            end_calc_dt = now_dt
-
-        if bool(is_timer_excluded):
-            duration_seconds = None
-            duration_str = "Paused"
-        else:
-            duration_seconds = max(1, int((end_calc_dt - start_dt).total_seconds()))
-            duration_str = format_duration(duration_seconds)
-
-        was_on_hold = cur_status == "ON_HOLD"
-        resumed_settled = cur_settled
-        bal_before_hold = None
-        if was_on_hold:
-            bal_before_hold = await get_current_partner_debt()
-            _, _, resumed_settled, _ = await resolve_order_debt_fields("GIFTCARD", sale_price, cost_price, paid_to)
-            if bool(order_own_stock):
-                debt_on = await is_feature_enabled("toggle_partner_ledger", default="1")
-                resumed_settled = 0 if (debt_on and paid_to == "FRIEND") else 1
-
-        profit = int(sale_price or 0) - int(cost_price or 0)
-        end_iso = now_dt.isoformat()
-        first_done_iso = first_done_time or end_iso
-
-        if was_on_hold:
-            await db.execute(
-                """
-                UPDATE orders
-                SET prev_status = ?, prev_delivered_robux = ?, end_time = ?,
-                    duration_seconds = CASE WHEN COALESCE(exclude_timer, 0) = 1 THEN NULL ELSE ? END,
-                    first_done_time = COALESCE(first_done_time, ?),
-                    delivered_robux = ?, profit = ?, status = 'COMPLETED', settled = ?, giftcard_code = ?
-                WHERE ref_id = ?
-                """,
-                (cur_status, cur_delivered, end_iso, duration_seconds, first_done_iso, robux_amount, profit, resumed_settled, clean_code, ref_id),
-            )
-        else:
-            await db.execute(
-                """
-                UPDATE orders
-                SET prev_status = ?, prev_delivered_robux = ?, end_time = ?,
-                    duration_seconds = CASE WHEN COALESCE(exclude_timer, 0) = 1 THEN NULL ELSE ? END,
-                    first_done_time = COALESCE(first_done_time, ?),
-                    delivered_robux = ?, profit = ?, status = 'COMPLETED', giftcard_code = ?
-                WHERE ref_id = ?
-                """,
-                (cur_status, cur_delivered, end_iso, duration_seconds, first_done_iso, robux_amount, profit, clean_code, ref_id),
-            )
-        await db.commit()
-
-    if was_on_hold and bal_before_hold is not None:
-        bal_after_hold = await get_current_partner_debt()
-        if bal_after_hold != bal_before_hold:
-            await append_debt_ledger(
-                "RESUME",
-                bal_after_hold - bal_before_hold,
-                bal_before_hold,
-                bal_after_hold,
-                ref_id=ref_id,
-                note=f"Completed gift card from ON_HOLD ({triggered_by})",
-            )
+            await db.rollback()
+            raise
 
     dest_chat_id = cust_chat_id or fallback_chat_id
     dest_bconn_id = cust_bconn_id or fallback_bconn_id
@@ -5831,22 +5984,25 @@ async def complete_giftcard_order_by_ref(
             order_time=end_iso,
         )
 
-    now_mmt = datetime.datetime.now(MMT_TZ)
-    ts_display = now_mmt.strftime("%b %d, %Y  •  %I:%M %p").replace("  0", "  ")
+    now_mmt_dt = now_mmt()
+    ts_display = now_mmt_dt.strftime("%b %d, %Y  •  %I:%M %p").replace("  0", "  ")
     shop_name = await get_shop_name()
 
     voucher_buf = await generate_giftcard_voucher_image(
         ref_id=ref_id,
         robux_amount=robux_amount,
         sale_price=sale_price,
-        masked_code=masked_code,
+        masked_code=masked_code_display,
         status="DELIVERED",
         timestamp_str=ts_display,
         shop_name=shop_name,
     )
     voucher_bytes = voucher_buf.getvalue()
 
-    code_html = f"<code>{html.escape(clean_code)}</code>"
+    # Single message containing ALL codes separated by one blank line
+    code_html = "\n\n".join(f"<code>{html.escape(c)}</code>" for c in codes_list)
+    masked_code = masked_lines[0] if len(masked_lines) == 1 else f"{masked_lines[0]} (+{len(masked_lines) - 1} more)"
+    clean_code = joined_clean_codes
     reminder_html = build_giftcard_redemption_reminder(robux_amount)
 
     async def _send_buyer_bundle(target_id: int, b_conn: str | None = None, with_review: bool = False):
@@ -6074,7 +6230,7 @@ async def cmd_batchsale(update: Update, context: ContextTypes.DEFAULT_TYPE):
     method = "GROUP" if any(p in ("group", "gp") for p in header_parts) else "PLUS"
     source = "TIKTOK" if any(p in ("tt", "tiktok") for p in header_parts) else "TELEGRAM"
 
-    now_dt = datetime.datetime.now()
+    now_dt = now_mmt()
 
     records_to_insert = []
     failed_lines = []
@@ -6186,9 +6342,9 @@ async def cmd_preorder(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     customer, roblox_user, robux_amount, sale_price, cost_price, paid_to = parsed
     profit = sale_price - cost_price
-    today_str = datetime.datetime.now().strftime("%Y%m%d")
+    today_str = now_mmt().strftime("%Y%m%d")
     ref_id = f"#PRE-{today_str}-{random.randint(1000, 9999)}"
-    start_time = datetime.datetime.now().isoformat()
+    start_time = now_mmt_iso()
     settled_val = 1
 
     async with aiosqlite.connect(DB_PATH) as db:
@@ -6667,33 +6823,64 @@ async def cmd_check(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
     await update.message.reply_text(msg, parse_mode="HTML")
 
+async def delete_order_by_ref(ref_arg: str, actor_id: int = 0, source_tag: str = "/delete") -> tuple[bool, str]:
+    """Deletes an order safely (case-insensitive, rowcount-checked), reversing partner balance and customer stats if completed."""
+    clean = (ref_arg or "").strip()
+    if not clean:
+        return False, "⚠️ Missing order ID."
+    norm_ref = clean if clean.startswith("#") else f"#{clean}"
+    async with open_db() as db:
+        await db.execute("BEGIN IMMEDIATE")
+        try:
+            row = await (await db.execute(
+                """
+                SELECT ref_id, status, COALESCE(method, 'PLUS'), robux_amount, sale_price, cost_price,
+                       COALESCE(paid_to, 'ME'), COALESCE(own_stock, 0), COALESCE(customer_chat_id, 0)
+                FROM orders
+                WHERE UPPER(ref_id) = UPPER(?) OR UPPER(ref_id) = UPPER(?)
+                LIMIT 1
+                """,
+                (norm_ref, clean),
+            )).fetchone()
+            if not row:
+                await db.rollback()
+                return False, f"❌ Order <code>{html.escape(norm_ref)}</code> not found."
+            o_ref, o_stat, o_meth, o_rbx, o_sale, o_cost, o_paid, o_own, o_cid = row
+            cur = await db.execute("DELETE FROM orders WHERE ref_id = ?", (o_ref,))
+            if cur.rowcount != 1:
+                await db.rollback()
+                return False, f"❌ Could not delete <code>{html.escape(o_ref)}</code>."
+            # Reverse running partner balance delta if ledger tracking is enabled
+            if await is_feature_enabled("toggle_partner_ledger", default="1"):
+                if o_paid == "FRIEND":
+                    orig_delta = int(o_sale or 0) if bool(o_own) else (int(o_sale or 0) - int(o_cost or 0))
+                elif o_paid == "ME":
+                    orig_delta = 0 if bool(o_own) else -int(o_cost or 0)
+                else:
+                    orig_delta = 0
+                if orig_delta != 0:
+                    await apply_partner_debt_delta(-orig_delta, "CANCEL", actor_id=actor_id, ref_id=o_ref, note=f"Order deleted ({source_tag})", db=db)
+            await db.commit()
+        except Exception:
+            await db.rollback()
+            raise
+
+    if o_cid and str(o_stat).upper() == "COMPLETED":
+        try:
+            await revert_customer_completed_order(o_cid, 0 if str(o_meth).upper() in ("GIFTCARD", "BLOXFRUIT") else int(o_rbx or 0), int(o_sale or 0))
+        except Exception:
+            pass
+    return True, f"🗑️ Deleted <code>{html.escape(o_ref)}</code>."
+
+
 async def cmd_delete(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user.id, update.effective_chat.id):
         return
     if not context.args:
         await update.message.reply_text("⚠️ <b>Usage:</b> <code>/delete #REF-ID</code>", parse_mode="HTML")
         return
-
-    ref_arg = context.args[0].strip()
-    ref_id = ref_arg if ref_arg.startswith("#") else f"#{ref_arg}"
-
-    bal_before = await get_current_partner_debt()
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("DELETE FROM orders WHERE ref_id = ? OR ref_id = ?", (ref_id, ref_arg))
-        await db.commit()
-    bal_after = await get_current_partner_debt()
-    if bal_after != bal_before:
-        await append_debt_ledger(
-            "CANCEL",
-            bal_after - bal_before,
-            bal_before,
-            bal_after,
-            actor_id=update.effective_user.id,
-            ref_id=ref_id,
-            note="Order deleted (/delete)",
-        )
-
-    await update.message.reply_text(f"🗑️ Deleted <code>{html.escape(ref_id)}</code>.", parse_mode="HTML")
+    _, out_msg = await delete_order_by_ref(context.args[0], actor_id=update.effective_user.id, source_tag="/delete")
+    await update.message.reply_text(out_msg, parse_mode="HTML")
 
 async def cmd_pending(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await can_fulfill_orders(update.effective_user.id, update.effective_chat.id):
@@ -6734,14 +6921,18 @@ async def render_orders_table(target, filter_mode: str = "ALL", page: int = 1, i
     where_clauses = []
     if filter_mode == "PENDING":
         where_clauses.append("status IN ('PENDING', 'PREORDER', 'PARTIAL')")
+    elif filter_mode == "ON_HOLD":
+        where_clauses.append("status = 'ON_HOLD'")
     elif filter_mode == "PLUS":
         where_clauses.append("COALESCE(method, 'GROUP') = 'PLUS'")
     elif filter_mode == "GROUP":
         where_clauses.append("COALESCE(method, 'GROUP') = 'GROUP'")
     elif filter_mode == "GIFTCARD":
         where_clauses.append("COALESCE(method, 'GROUP') = 'GIFTCARD'")
-    elif filter_mode == "UNSETTLED":
-        where_clauses.append("status IN ('PENDING', 'COMPLETED', 'PARTIAL') AND COALESCE(settled, 1) = 0")
+    elif filter_mode == "BLOXFRUIT":
+        where_clauses.append("COALESCE(method, 'GROUP') = 'BLOXFRUIT'")
+    elif filter_mode == "MINIAPP":
+        where_clauses.append("UPPER(COALESCE(source, 'TELEGRAM')) = 'MINIAPP'")
     elif filter_mode == "TIKTOK":
         where_clauses.append("COALESCE(source, 'TELEGRAM') = 'TIKTOK'")
 
@@ -6776,11 +6967,11 @@ async def render_orders_table(target, filter_mode: str = "ALL", page: int = 1, i
             ref_id, mth, cust, rblx, rbx, sale, prf, st, st_time, paid_to, settled, src = r
             dt_short = st_time[5:10] if len(st_time) >= 10 else "N/A  "
             m_up = str(mth or "GROUP").upper().strip()
-            m_char = "P" if m_up == "PLUS" else ("C" if m_up == "GIFTCARD" else "G")
+            m_char = "P" if m_up == "PLUS" else ("C" if m_up == "GIFTCARD" else ("B" if m_up == "BLOXFRUIT" else "G"))
             if st != "COMPLETED":
                 m_char = "⏳"
-            s_char = "T" if str(src).upper() == "TIKTOK" else "G"
-            col_tag = ("P" if paid_to == "FRIEND" else "M") + ("*" if settled == 0 else " ")
+            s_char = "T" if str(src).upper() == "TIKTOK" else ("A" if str(src).upper() == "MINIAPP" else "G")
+            col_tag = "P" if paid_to == "FRIEND" else "M"
             disp_rbx = get_giftcard_robux_equiv(rbx) if m_up == "GIFTCARD" else rbx
             rblx_short = (rblx[:8] + "…") if len(rblx) > 9 else rblx.ljust(9)
             mono_rows.append(f"{dt_short}|{m_char}|{s_char}|{disp_rbx:<5}|{sale:<6}|{prf:<6}|{col_tag:<2}|{html.escape(rblx_short)}")
@@ -6801,8 +6992,9 @@ async def render_orders_table(target, filter_mode: str = "ALL", page: int = 1, i
     ]
     filter_row_2 = [
         InlineKeyboardButton("⏳ Pending" + (" ✅" if filter_mode == "PENDING" else ""), callback_data="ordtbl:PENDING:1"),
-        InlineKeyboardButton("🤝 Unsettled" + (" ✅" if filter_mode == "UNSETTLED" else ""), callback_data="ordtbl:UNSETTLED:1"),
-        InlineKeyboardButton("🎵 TikTok" + (" ✅" if filter_mode == "TIKTOK" else ""), callback_data="ordtbl:TIKTOK:1"),
+        InlineKeyboardButton("⏸ Hold" + (" ✅" if filter_mode == "ON_HOLD" else ""), callback_data="ordtbl:ON_HOLD:1"),
+        InlineKeyboardButton("📱 App" + (" ✅" if filter_mode == "MINIAPP" else ""), callback_data="ordtbl:MINIAPP:1"),
+        InlineKeyboardButton("🍎 BF" + (" ✅" if filter_mode == "BLOXFRUIT" else ""), callback_data="ordtbl:BLOXFRUIT:1"),
     ]
 
     markup = InlineKeyboardMarkup([nav_row, filter_row_1, filter_row_2])
@@ -6857,36 +7049,30 @@ async def render_partner_ledger(target, is_edit: bool = False, banner: str = "")
         ''')
         m_cnt, m_rbx, m_sale, m_cost = await cur_m.fetchone()
 
-    net_balance = offset_val + f_profit - m_cost
+    net_balance = await get_current_partner_debt()
 
     if net_balance >= 0:
-        verdict = f"<b>{html.escape(f_name)} owes {net_balance:,} Ks</b>"
+        verdict = f"<b>{html.escape(f_name)} holds {net_balance:,} Ks</b>"
     else:
         verdict = f"<b>{html.escape(m_name)} owes {abs(net_balance):,} Ks</b>"
 
     banner_line = f"<i>{html.escape(banner)}</i>\n\n" if banner else ""
     msg = (
-        f"🤝 <b>Partner Debt Ledger</b>\n"
+        f"🤝 <b>Partner Running Balance</b>\n"
         f"{banner_line}"
-        f"• Base: <code>{offset_val:,} Ks</code>\n"
-        f"• {html.escape(f_name)} KPay ({f_cnt}): <code>+{f_profit:,} Ks</code>\n"
-        f"• {html.escape(m_name)} KPay ({m_cnt}): <code>-{m_cost:,} Ks</code>\n\n"
-        f"Balance: {verdict}\n"
-        f"<i>Debt: {'ON 🟢' if debt_on else 'OFF 🔴'} | Own Stock: {'ON 🟢' if own_on else 'OFF 🔴'} | KPay: {html.escape(active_kpay)}</i>"
+        f"• Running Balance: {verdict}\n"
+        f"<i>Debt Tracking: {'ON 🟢' if debt_on else 'OFF 🔴'} | Own Stock: {'ON 🟢' if own_on else 'OFF 🔴'} | Active KPay: {html.escape(active_kpay)}</i>\n\n"
+        f"<i>Tip: Deduct stock buys with <code>/subdebt 500k buy robux</code></i>"
     )
 
     buttons = [
         [
-            InlineKeyboardButton("➕ Add Debt", callback_data="cfg_prompt:ADD_DEBT"),
-            InlineKeyboardButton("➖ Sub Debt", callback_data="cfg_prompt:SUB_DEBT"),
+            InlineKeyboardButton("➕ Add Balance", callback_data="cfg_prompt:ADD_DEBT"),
+            InlineKeyboardButton("➖ Sub (Stock Buy)", callback_data="cfg_prompt:SUB_DEBT"),
         ],
         [
-            InlineKeyboardButton("✏️ Set Exact Debt", callback_data="cfg_prompt:DEBT"),
-            InlineKeyboardButton("✅ Settle to 0", callback_data="partner_settle_confirm"),
-        ],
-        [
+            InlineKeyboardButton("✏️ Set Exact Balance", callback_data="cfg_prompt:DEBT"),
             InlineKeyboardButton("📜 Debt Log", callback_data="partner_debt_log"),
-            InlineKeyboardButton("🗂️ Unsettled Orders", callback_data="ordtbl:UNSETTLED:1"),
         ],
         [
             InlineKeyboardButton(f"📦 Own Stock: {t_own_stock}", callback_data="partner_toggle_own_stock"),
@@ -7074,15 +7260,6 @@ async def cmd_debtlog(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(await render_debt_ledger_log(limit), parse_mode="HTML")
 
 
-async def cmd_settle(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_admin(update.effective_user.id, update.effective_chat.id):
-        return
-    count, bal_before = await settle_partner_debt(actor_id=update.effective_user.id)
-    await update.message.reply_text(
-        f"✅ Settled {count} orders (cleared <code>{bal_before:,} MMK</code>) &amp; reset debt to 0 MMK.",
-        parse_mode="HTML",
-    )
-
 def build_stats_keyboard(active_period: str = "TODAY") -> InlineKeyboardMarkup:
     """Inline period switcher buttons attached below the visual stats card."""
     def _lbl(key: str, text: str) -> str:
@@ -7102,8 +7279,8 @@ def build_stats_keyboard(active_period: str = "TODAY") -> InlineKeyboardMarkup:
 
 
 async def fetch_period_stats_data(period: str = "TODAY", month_str: str | None = None) -> dict:
-    """Aggregates completed/pending order metrics from SQLite for TODAY, YESTERDAY, WEEK, MONTH, or ALL."""
-    now_dt = datetime.datetime.now()
+    """Aggregates completed/pending order metrics from SQLite using MMT_TZ."""
+    now_dt = now_mmt()
     p_key = period.upper().strip()
 
     if p_key == "YESTERDAY":
@@ -7145,12 +7322,12 @@ async def fetch_period_stats_data(period: str = "TODAY", month_str: str | None =
         where_date = "start_time LIKE ?"
         params = (f"{day_prefix}%",)
 
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with open_db() as db:
         cur_comp = await db.execute(
             f"""
             SELECT
                 COUNT(*),
-                COALESCE(SUM(CASE WHEN COALESCE(method, 'GROUP') != 'GIFTCARD' THEN robux_amount ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN COALESCE(method, 'GROUP') NOT IN ('GIFTCARD', 'BLOXFRUIT') THEN robux_amount ELSE 0 END), 0),
                 COALESCE(SUM(sale_price), 0),
                 COALESCE(SUM(COALESCE(profit, sale_price - cost_price)), 0)
             FROM orders
@@ -7183,11 +7360,37 @@ async def fetch_period_stats_data(period: str = "TODAY", month_str: str | None =
         )
         split_rows = await cur_split.fetchall()
 
+        cur_src = await db.execute(
+            f"""
+            SELECT UPPER(COALESCE(source, 'TELEGRAM')), COUNT(*), COALESCE(SUM(sale_price), 0)
+            FROM orders
+            WHERE status = 'COMPLETED' AND {where_date}
+            GROUP BY UPPER(COALESCE(source, 'TELEGRAM'))
+            """,
+            params,
+        )
+        source_rows = await cur_src.fetchall()
+
+        cur_dur = await db.execute(
+            f"""
+            SELECT duration_seconds FROM orders
+            WHERE status = 'COMPLETED' AND duration_seconds > 0 AND duration_seconds < 86400
+              AND COALESCE(exclude_timer, 0) = 0 AND {where_date}
+            """,
+            params,
+        )
+        dur_vals = [int(r[0]) for r in await cur_dur.fetchall() if r[0]]
+        median_mins = int(round(statistics.median(dur_vals) / 60.0)) if dur_vals else 0
+
     breakdown: dict[str, dict[str, int]] = {
         "PLUS": {"count": 0, "robux": 0, "revenue": 0, "cost": 0, "profit": 0},
         "GROUP": {"count": 0, "robux": 0, "revenue": 0, "cost": 0, "profit": 0},
         "GIFTCARD": {"count": 0, "robux": 0, "revenue": 0, "cost": 0, "profit": 0},
+        "BLOXFRUIT": {"count": 0, "robux": 0, "revenue": 0, "cost": 0, "profit": 0},
     }
+    source_split: dict[str, int] = {}
+    for s_raw, s_cnt, _ in source_rows:
+        source_split[str(s_raw or "TELEGRAM").upper()] = int(s_cnt or 0)
     for m_raw, m_cnt, m_rbx, m_rev, m_cost, m_prof in split_rows:
         m_key = str(m_raw or "GROUP").upper().strip()
         if m_key not in breakdown:
@@ -7219,6 +7422,11 @@ async def fetch_period_stats_data(period: str = "TODAY", month_str: str | None =
         "giftcard_robux": breakdown["GIFTCARD"]["robux"],
         "giftcard_revenue": breakdown["GIFTCARD"]["revenue"],
         "giftcard_profit": breakdown["GIFTCARD"]["profit"],
+        "bf_count": breakdown["BLOXFRUIT"]["count"],
+        "bf_revenue": breakdown["BLOXFRUIT"]["revenue"],
+        "bf_profit": breakdown["BLOXFRUIT"]["profit"],
+        "source_split": source_split,
+        "median_minutes": median_mins,
         "breakdown": breakdown,
         "refreshed_at": now_dt.strftime("%I:%M %p").lstrip("0"),
     }
@@ -7241,18 +7449,26 @@ def format_stats_breakdown_caption(stats: dict) -> str:
     gc_cnt = int(stats.get("giftcard_count", 0))
     gc_rev = int(stats.get("giftcard_revenue", 0))
     gc_prf = int(stats.get("giftcard_profit", 0))
+    bf_cnt = int(stats.get("bf_count", 0))
+    bf_rev = int(stats.get("bf_revenue", 0))
+    bf_prf = int(stats.get("bf_profit", 0))
+    src_map = stats.get("source_split") or {}
+    src_line = f"\n• <b>Sources:</b> TG {src_map.get('TELEGRAM', 0)} · App {src_map.get('MINIAPP', 0)} · TT {src_map.get('TIKTOK', 0)}"
+    med_m = int(stats.get("median_minutes", 0) or 0)
+    med_line = f" · Median <b>{med_m}m</b>" if med_m > 0 else ""
 
     tot_cnt = int(stats.get("completed_count", 0))
     tot_rev = int(stats.get("gross_revenue", 0))
     tot_prf = int(stats.get("net_profit", 0))
     pend_cnt = int(stats.get("pending_count", 0))
 
+    bf_line = f"\n• 🍎 <b>BLOX FRUITS:</b> {bf_cnt} orders | Rev <code>{bf_rev:,}</code> | Profit <b>{bf_prf:,} MMK</b>" if bf_cnt > 0 else ""
     return (
         f"📊 <b>{html.escape(title)}</b> ({html.escape(date_lbl)})\n\n"
         f"• 🟣 <b>PLUS:</b> {p_cnt} orders ({p_rbx:,} R$) | Rev <code>{p_rev:,}</code> | Profit <b>{p_prf:,} MMK</b>\n"
         f"• 🟠 <b>GROUP:</b> {g_cnt} orders ({g_rbx:,} R$) | Rev <code>{g_rev:,}</code> | Profit <b>{g_prf:,} MMK</b>\n"
-        f"• 🎁 <b>GIFTCARD:</b> {gc_cnt} orders | Rev <code>{gc_rev:,}</code> | Profit <b>{gc_prf:,} MMK</b>\n\n"
-        f"<b>Total Completed:</b> {tot_cnt} (Pending: {pend_cnt}) | "
+        f"• 🎁 <b>GIFTCARD:</b> {gc_cnt} orders | Rev <code>{gc_rev:,}</code> | Profit <b>{gc_prf:,} MMK</b>{bf_line}{src_line}\n\n"
+        f"<b>Total Completed:</b> {tot_cnt} (Pending: {pend_cnt}){med_line} | "
         f"Rev <code>{tot_rev:,} MMK</code> | Profit <b>{tot_prf:,} MMK</b>"
     )
 
@@ -7298,28 +7514,29 @@ async def build_command_directory_text() -> str:
         "• <code>/setkpaygp</code> — Run inside private KPay group to bind/toggle KPay receipt logs\n"
         "• <code>/setnotigroup</code> — Run inside Noti group to bind/toggle merged Errors + Orders Done alerts\n"
         "• <code>.kpay</code> — Switch active KPay collector (Partner / Admin)\n"
-        "• <code>/setdebt 900k</code> | <code>/adddebt 50k</code> | <code>/subdebt 200k</code> | <code>/debtlog</code> | <code>/settle</code> — Exact/relative debt controls &amp; ledger\n\n"
+        "• <code>/setdebt 900k</code> | <code>/adddebt 50k</code> | <code>/subdebt 200k</code> | <code>/debtlog</code> — Running partner balance &amp; ledger\n\n"
         "<b>5. Rates, Admins, Settings &amp; Tools:</b>\n"
         "• <code>/settings</code> — Admin Control Center (toggles, rates, names, templates)\n"
         "• <code>/admins</code> | <code>/addadmin &lt;id&gt; [label]</code> | <code>/removeadmin &lt;id&gt;</code> — Live admin manager\n"
+        "• <code>/pause [#REF]</code> | <code>/resume [#REF]</code> — Pause/resume order fulfillment timer\n"
+        "• <code>/addkpay [#REF]</code> (or <code>.addkpay</code>) — Attach 2nd KPay receipt to an order\n"
+        "• <code>/search &lt;query&gt;</code> — Search orders by ref, Roblox user, or customer\n"
         "• <code>/togglefwd</code> — Toggle bot-DM forward-to-log capture on/off\n"
-        "• <code>/bshop</code> (or <code>.bshop</code>) | <code>/bshopsend #REF [amount]</code> — BShop Plus online check &amp; 1-click/partial auto-send\n"
+        "• <code>/bshop</code> (or <code>.bshop</code>) | <code>/bshopsend #REF [amount]</code> — BShop Plus online check &amp; auto-send\n"
         "• <code>/scan</code> (or <code>.scan</code>) — Reply to a KPay screenshot to OCR &amp; check duplicate Txn ID\n"
-        "• <code>/enhance</code> (or <code>.enhance</code>) — Reply to a blurry photo to upscale &amp; sharpen the full receipt + unlock QR\n"
-        "• <code>/ai</code> (or <code>.ai</code>) | <code>/aikey</code> | <code>/aitest</code> | <code>/aikpay</code> — AI assistant settings\n"
-        "• <code>/setvouchpost</code> | <code>/setvouchcount 400</code> — Link review thread & set count\n"
-        "• <code>/setkpayphone &lt;friend|me&gt; &lt;phone&gt;</code> | <code>/setkpayqr &lt;friend|me&gt;</code> — Mini App &amp; DM KPay phone &amp; QR\n"
-        "• <code>/setstock &lt;plus|gp|gc&gt; &lt;on|off&gt;</code> | <code>/setminiapp &lt;url|off&gt;</code> — Catalog stock &amp; store URL\n"
-        "• <code>/testuser &lt;id|remove|list|all|off&gt;</code> | <code>/setdmimg &lt;slot&gt;</code> — DM self-help rollout &amp; menu images\n"
+        "• <code>/enhance</code> (or <code>.enhance</code>) — Reply to a blurry photo to upscale &amp; sharpen + unlock QR\n"
+        "• <code>/setvouchpost</code> | <code>/setvouchcount 400</code> — Link review thread &amp; set count\n"
+        "• <code>/setkpayphone &lt;friend|me&gt; &lt;phone&gt;</code> | <code>/setkpayqr &lt;friend|me&gt;</code> — Mini App KPay phone &amp; QR\n"
+        "• <code>/setstock &lt;plus|gp|gc&gt; &lt;on|off|unlimited|NUMBER&gt;</code> | <code>/setbfmarkup &lt;mmk&gt;</code> | <code>/setminiapp &lt;url|off&gt;</code>\n"
+        "• <code>/autobackup [on|off|hours N|keep N|now]</code> — Automated WAL-safe DB backups\n"
         "• <code>/setrate 59 58 57 [cost]</code> | <code>/setplus 49</code> | <code>/setgp 46 36</code> | <code>/setgc 58000 50000</code>\n"
-        "• <code>.menu</code> | <code>.guide</code> — Send self-service menu or Plus guide in DM\n"
         "• <code>/post</code> | <code>/buttons</code> | <code>/emoji</code> | <code>/export</code> | <code>/backup</code>"
     )
 
 async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await is_friend_or_admin(update.effective_user.id, update.effective_chat.id):
+    if not is_admin(update.effective_user.id, update.effective_chat.id):
         return
-    await update.message.reply_text(await build_command_directory_text(), parse_mode="HTML")
+    await cmd_today(update, context)
 
 async def cmd_today(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user.id, update.effective_chat.id):
@@ -7385,7 +7602,7 @@ async def cmd_export(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if args:
         arg0 = args[0].strip()
         if arg0.lower() == "today":
-            day_str = datetime.datetime.now().strftime("%Y-%m-%d")
+            day_str = today_mmt_str()
             where_extra = " AND start_time LIKE ?"
             params = (f"{day_str}%",)
             period_label = f"Today ({day_str})"
@@ -7409,6 +7626,7 @@ async def cmd_export(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "PLUS": {"count": 0, "rev": 0, "profit": 0},
         "GROUP": {"count": 0, "rev": 0, "profit": 0},
         "GIFTCARD": {"count": 0, "rev": 0, "profit": 0},
+        "BLOXFRUIT": {"count": 0, "rev": 0, "profit": 0},
     }
     tsv_lines = ["Ref\tSource\tMethod\tCustomer\tRoblox\tRobux\tSale_MMK\tCost_MMK\tProfit_MMK\tCollected_By\tSettled\tSeconds\tDate"]
     for r in rows:
@@ -7432,13 +7650,16 @@ async def cmd_export(update: Update, context: ContextTypes.DEFAULT_TYPE):
     p_m = method_totals["PLUS"]
     g_m = method_totals["GROUP"]
     gc_m = method_totals["GIFTCARD"]
+    bf_m = method_totals["BLOXFRUIT"]
     tot_rev = sum(v["rev"] for v in method_totals.values())
     tot_prf = sum(v["profit"] for v in method_totals.values())
+    bf_line = f"• BLOXFRUIT: {bf_m['count']} | Rev <code>{bf_m['rev']:,}</code> | Profit <b>{bf_m['profit']:,}</b>\n" if bf_m['count'] else ""
     caption = (
         f"📋 <b>Sales Export (.tsv)</b> ({html.escape(period_label)})\n"
         f"• PLUS: {p_m['count']} | Rev <code>{p_m['rev']:,}</code> | Profit <b>{p_m['profit']:,}</b>\n"
         f"• GROUP: {g_m['count']} | Rev <code>{g_m['rev']:,}</code> | Profit <b>{g_m['profit']:,}</b>\n"
         f"• GIFTCARD: {gc_m['count']} | Rev <code>{gc_m['rev']:,}</code> | Profit <b>{gc_m['profit']:,}</b>\n"
+        f"{bf_line}"
         f"<b>Total ({len(rows)}):</b> Rev <code>{tot_rev:,} MMK</code> | Profit <b>{tot_prf:,} MMK</b>"
     )
 
@@ -7456,14 +7677,21 @@ async def cmd_backup(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("❌ Database file not found.")
         return
 
-    now_str = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-    with open(DB_PATH, "rb") as f:
-        await update.message.reply_document(
-            document=f,
-            filename=f"ashop_backup_{now_str}.db",
-            caption="📦 <b>Database Backup (.db)</b>",
-            parse_mode="HTML"
-        )
+    try:
+        backup_path, size_bytes = await create_online_db_backup()
+        bdir = os.path.dirname(backup_path)
+        keep_n = max(1, int(await get_config("auto_backup_keep_count", "14") or 14))
+        prune_old_backups(bdir, keep_count=keep_n)
+        ts_lbl = now_mmt().strftime("%Y-%m-%d %H:%M:%S MMT")
+        with open(backup_path, "rb") as f:
+            await update.message.reply_document(
+                document=f,
+                filename=os.path.basename(backup_path),
+                caption=f"🗄️ <b>AShop Database Backed Up</b>\n🕒 Time: <code>{ts_lbl}</code>\n📦 Size: <code>{size_bytes / 1024:.1f} KB</code>",
+                parse_mode="HTML",
+            )
+    except Exception as exc:
+        await update.message.reply_text(f"❌ Backup failed: <code>{html.escape(str(exc))}</code>", parse_mode="HTML")
 
 # ==========================================
 # OPS HEALTH CHECK (/ping), NOTI GROUP & KPAY GROUP
@@ -8205,15 +8433,16 @@ def build_order_card_keyboard(
     roblox_user: str,
     btn_amt: str,
 ) -> InlineKeyboardMarkup | None:
-    """Builds the Ops/Order group action buttons; adds 1-click BShop send on PLUS orders."""
+    """Builds the Ops/Order group action buttons; adds 1-click BShop send on PLUS & Pause Timer."""
     m_up = str(method or "").upper().strip()
-    if m_up == "GIFTCARD":
+    if m_up in ("GIFTCARD", "BLOXFRUIT"):
         return None
     rows = [[
         InlineKeyboardButton(
             f"✅ {format_method_dot(method)} {_short_btn_user(roblox_user)} ({btn_amt})",
             callback_data=f"fulfill_{ref_id}",
-        )
+        ),
+        InlineKeyboardButton("⏸ Pause", callback_data=f"order_pause_{ref_id}"),
     ]]
     if m_up == "PLUS" and is_bshop_configured(require_secret=True):
         rows.append([
@@ -8343,7 +8572,22 @@ async def submit_order_to_bshop(
     clean_arg = (ref_arg or "").strip()
     norm_ref = clean_arg if clean_arg.startswith("#") else f"#{clean_arg}"
     clean_no_hash = norm_ref.lstrip("#")
+    lock_key = norm_ref.upper()
+    if lock_key in _bshop_sending_refs:
+        return False, f"⏳ <code>{html.escape(norm_ref)}</code> is already being sent to BShop — please wait."
+    _bshop_sending_refs.add(lock_key)
+    try:
+        return await _submit_order_to_bshop_inner(bot, norm_ref, clean_no_hash, partial_amount=partial_amount)
+    finally:
+        _bshop_sending_refs.discard(lock_key)
 
+
+async def _submit_order_to_bshop_inner(
+    bot,
+    norm_ref: str,
+    clean_no_hash: str,
+    partial_amount: int | None = None,
+) -> tuple[bool, str]:
     async with aiosqlite.connect(DB_PATH) as db:
         cur = await db.execute(
             "SELECT ref_id, customer, roblox_user, robux_amount, sale_price, cost_price, status, "
@@ -8604,12 +8848,14 @@ def _extract_bshop_progress(detail: dict, robux_amount: int) -> dict:
 
 
 async def sync_bshop_active_orders(bot, target_ref_id: str | None = None) -> dict[str, int]:
-    """
-    Polls active AND manual-review BShop Plus orders:
-    - Keeps watching failed_auto/manual_review orders on a ~60s slow poll (up to 48h) so staff completions auto-finish.
-    - Tracks partial daily/monthly limit deliveries via data.plus_transfer.amount_sent + supplier_synced_robux.
-    - Alerts Noti Group cleanly with inline Check / Cancel & Refund / Mark Done buttons.
-    """
+    """Thread/task-safe BShop order sync guarded by _bshop_sync_lock."""
+    if _bshop_sync_lock.locked() and not target_ref_id:
+        return {"checked": 0, "completed": 0, "partial": 0, "failed": 0, "in_progress": 0}
+    async with _bshop_sync_lock:
+        return await _sync_bshop_active_orders_inner(bot, target_ref_id=target_ref_id)
+
+
+async def _sync_bshop_active_orders_inner(bot, target_ref_id: str | None = None) -> dict[str, int]:
     summary = {"checked": 0, "completed": 0, "partial": 0, "failed": 0, "in_progress": 0}
     if not is_bshop_configured(require_secret=False):
         return summary
@@ -8656,21 +8902,16 @@ async def sync_bshop_active_orders(bot, target_ref_id: str | None = None) -> dic
 
     ops_chat = await get_ops_chat_id()
     now_mono = time.monotonic()
-    now_local = datetime.datetime.now()
+    now_local = now_mmt()
 
     for idx, (ref_id, roblox_user, robux_amount, sup_no, prev_sup_status, cur_delivered, sup_sent, sup_synced, start_time_str) in enumerate(rows):
         prev_low = str(prev_sup_status or "").strip().lower()
         is_slow_tier = prev_low in ("failed", "failed_auto", "manual_review", "awaiting_manual", "needs_review")
         if not norm_target and is_slow_tier:
             if start_time_str:
-                try:
-                    st_dt = datetime.datetime.fromisoformat(str(start_time_str))
-                    if st_dt.tzinfo is not None:
-                        st_dt = st_dt.replace(tzinfo=None)
-                    if (now_local - st_dt).total_seconds() > 48 * 3600:
-                        continue
-                except Exception:
-                    pass
+                st_dt = parse_mmt(str(start_time_str))
+                if st_dt is not None and (now_local - st_dt).total_seconds() > 48 * 3600:
+                    continue
             if now_mono - _bshop_slow_poll_ts.get(ref_id, 0.0) < 60.0:
                 continue
 
@@ -9269,25 +9510,43 @@ async def cmd_setstock(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user.id, update.effective_chat.id):
         return
     args = context.args or []
-    if len(args) < 2 or args[0].lower() not in ("plus", "gp", "group", "gc", "giftcard") or args[1].lower() not in ("on", "off", "1", "0"):
+    if len(args) < 2 or args[0].lower() not in ("plus", "gp", "group", "gc", "giftcard"):
         await update.message.reply_text(
-            "⚠️ <b>Usage:</b> <code>/setstock &lt;plus|gp|gc&gt; &lt;on|off&gt;</code>",
+            "⚠️ <b>Usage:</b> <code>/setstock &lt;plus|gp|gc&gt; &lt;on|off|unlimited|NUMBER&gt;</code>\n"
+            "<i>Example:</i> <code>/setstock gc 5</code> (reserves last 5 cards in Mini App carts)",
             parse_mode="HTML",
         )
         return
     item = args[0].lower()
-    val = "1" if args[1].lower() in ("on", "1") else "0"
+    raw_val = args[1].lower().replace(",", "")
     if item == "plus":
-        key, label = "toggle_plus_in_stock", "Plus Transfer"
+        key, qty_key, label = "toggle_plus_in_stock", "stock_qty_plus", "Plus Transfer"
     elif item in ("gp", "group"):
-        key, label = "toggle_gp_in_stock", "Group Payout"
+        key, qty_key, label = "toggle_gp_in_stock", "stock_qty_gp", "Group Payout"
     else:
-        key, label = "toggle_gc_available", "$10 Gift Card"
-    await set_config(key, val)
-    await update.message.reply_text(
-        f"✅ <b>{label}</b> stock is now <b>{'IN STOCK 🟢' if val == '1' else 'OUT OF STOCK 🔴'}</b>.",
-        parse_mode="HTML",
-    )
+        key, qty_key, label = "toggle_gc_available", "stock_qty_gc", "$10 Gift Card"
+
+    if raw_val in ("on", "1", "unlimited", "inf"):
+        await set_config(key, "1")
+        if raw_val in ("unlimited", "inf"):
+            await set_config(qty_key, "-1")
+            await update.message.reply_text(f"✅ <b>{label}</b> set to <b>IN STOCK (Unlimited) 🟢</b>.", parse_mode="HTML")
+        else:
+            await update.message.reply_text(f"✅ <b>{label}</b> stock is now <b>IN STOCK 🟢</b>.", parse_mode="HTML")
+        return
+    if raw_val in ("off", "0"):
+        await set_config(key, "0")
+        await set_config(qty_key, "0")
+        await update.message.reply_text(f"✅ <b>{label}</b> stock is now <b>OUT OF STOCK 🔴</b>.", parse_mode="HTML")
+        return
+    if raw_val.isdigit():
+        q = int(raw_val)
+        await set_config(qty_key, str(q))
+        await set_config(key, "1" if q > 0 else "0")
+        status_lbl = f"IN STOCK ({q:,} units) 🟢" if q > 0 else "OUT OF STOCK 🔴"
+        await update.message.reply_text(f"✅ <b>{label}</b> set to <b>{status_lbl}</b>.", parse_mode="HTML")
+        return
+    await update.message.reply_text("⚠️ Value must be <code>on</code>, <code>off</code>, <code>unlimited</code>, or a number.", parse_mode="HTML")
 
 
 async def cmd_setminiapp(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -9491,6 +9750,25 @@ async def approve_miniapp_checkout(
             cust_label = (tg_uname or tg_fname or str(tg_uid)).lstrip("@")
             order_paid_to = "ME" if is_pure_wallet else paid_to
             created_orders = []
+            # Deduct finite configured stock quantities atomically on approval
+            cfg_stock = dict(await (await db.execute(
+                "SELECT key, value FROM bot_config WHERE key IN ('stock_qty_plus', 'stock_qty_gp', 'stock_qty_gc')"
+            )).fetchall())
+            qty_keys = {"PLUS": ("stock_qty_plus", "toggle_plus_in_stock"), "GROUP": ("stock_qty_gp", "toggle_gp_in_stock"), "GIFTCARD": ("stock_qty_gc", "toggle_gc_available")}
+            for it in items:
+                m_it = str(it.get("method") or "PLUS").upper()
+                if m_it in qty_keys:
+                    qk, tk = qty_keys[m_it]
+                    try:
+                        cur_q = int(str(cfg_stock.get(qk, "-1") or "-1").strip())
+                    except ValueError:
+                        cur_q = -1
+                    if cur_q >= 0:
+                        new_q = max(0, cur_q - max(0, int(it.get("amount") or 0)))
+                        cfg_stock[qk] = str(new_q)
+                        await db.execute("INSERT OR REPLACE INTO bot_config (key, value) VALUES (?, ?)", (qk, str(new_q)))
+                        if new_q == 0:
+                            await db.execute("INSERT OR REPLACE INTO bot_config (key, value) VALUES (?, '0')", (tk,))
 
             for idx, it in enumerate(items):
                 method = str(it.get("method") or "PLUS").upper()
@@ -9499,6 +9777,11 @@ async def approve_miniapp_checkout(
                 amt = (raw_amt * DEFAULT_GIFTCARD_ROBUX) if (method == "GIFTCARD" and 0 < raw_amt <= 20) else raw_amt
                 sale_p = int(it.get("sale_price") or 0)
                 cost_p = int(it.get("cost_price") or 0)
+                bf_aid = int(it.get("bf_account_id") or 0) if method == "BLOXFRUIT" else None
+                bf_code = str(it.get("bf_account_code") or (f"BF-{bf_aid}" if bf_aid else "")) if method == "BLOXFRUIT" else ""
+                bf_title = str(it.get("bf_title") or it.get("title_en") or "") if method == "BLOXFRUIT" else ""
+                w_tier = str(it.get("warranty_tier") or "none") if method == "BLOXFRUIT" else "none"
+                w_fee = int(it.get("warranty_fee_mmk") or 0) if method == "BLOXFRUIT" else 0
                 c_price, profit, settled_val, own_stock_val = await resolve_order_debt_fields(method, sale_p, cost_p, order_paid_to)
                 item_txn = joined_txns if idx == 0 else None
 
@@ -9512,18 +9795,21 @@ async def approve_miniapp_checkout(
                 if not ref_id:
                     ref_id = f"#ORD-{today_str}-{random.randint(10000, 99999)}"
 
+                idem_key = str(uuid.uuid4()) if method == "BLOXFRUIT" else None
                 await db.execute(
                     """
                     INSERT INTO orders (
                         ref_id, customer, roblox_user, robux_amount, sale_price, cost_price,
                         start_time, status, method, paid_to, settled, receipt_file_id,
-                        customer_chat_id, kpay_txn_id, own_stock, source, checkout_id
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        customer_chat_id, customer_bconn_id, kpay_txn_id, own_stock, source, checkout_id,
+                        bf_account_id, bf_account_code, bf_title, warranty_tier, warranty_fee_mmk, idempotency_key
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         ref_id, cust_label, rblx_u, amt, sale_p, c_price,
                         now_iso, method, order_paid_to, settled_val, joined_pids,
-                        int(tg_uid), item_txn, own_stock_val, order_source, cid,
+                        int(tg_uid), b_conn_id or None, item_txn, own_stock_val, order_source, cid,
+                        bf_aid, bf_code, bf_title, w_tier, w_fee, idem_key,
                     ),
                 )
                 created_orders.append({
@@ -9537,6 +9823,12 @@ async def approve_miniapp_checkout(
                     "settled": settled_val,
                     "own_stock": own_stock_val,
                     "txn_id": item_txn,
+                    "bf_account_id": bf_aid,
+                    "bf_account_code": bf_code,
+                    "bf_title": bf_title,
+                    "warranty_tier": w_tier,
+                    "warranty_fee_mmk": w_fee,
+                    "idempotency_key": idem_key,
                 })
             await db.commit()
         except Exception:
@@ -9546,6 +9838,116 @@ async def approve_miniapp_checkout(
     bshop_results = []
     photo_list = [p for p in joined_pids.split(",") if p]
     for co in created_orders:
+        if co["method"] == "BLOXFRUIT" and co.get("bf_account_id"):
+            # Fulfill 1-of-1 Blox Fruits account from BShop wholesale API with persisted idempotency key
+            bf_aid = int(co["bf_account_id"])
+            w_tier = co.get("warranty_tier") or "none"
+            try:
+                bf_res = await bshop_bf_create_order(bf_aid, idempotency_key=co["idempotency_key"] or str(uuid.uuid4()), notes=f"AShop {co['ref_id']}")
+                creds_obj = bf_res.get("credentials") or (bf_res.get("account") or {}).get("credentials") or {}
+                sup_no = str(bf_res.get("order_number") or "")
+                w_hours = 168 if w_tier == "full_7d" else (24 if w_tier == "basic_24h" else 0)
+                w_exp_iso = (now_dt + datetime.timedelta(hours=w_hours)).isoformat() if w_hours > 0 else ""
+                w_label = "7-Day Full Warranty (+30%)" if w_tier == "full_7d" else ("24h Basic Warranty (+10%)" if w_tier == "basic_24h" else "No Warranty")
+                end_iso = now_mmt_iso()
+                async with open_db() as db_bf:
+                    await db_bf.execute(
+                        """
+                        UPDATE orders
+                        SET status = 'COMPLETED', end_time = ?, duration_seconds = 1,
+                            supplier = 'BSHOP', supplier_order_number = ?, supplier_status = 'completed',
+                            profit = ?, bf_credentials_json = ?, warranty_expires_at = ?
+                        WHERE ref_id = ?
+                        """,
+                        (end_iso, sup_no, co["sale_price"] - co["cost_price"], json.dumps(creds_obj), w_exp_iso, co["ref_id"]),
+                    )
+                    await db_bf.commit()
+                await log_order_debt_add(
+                    co["ref_id"], co["sale_price"], co["cost_price"], order_paid_to,
+                    co["own_stock"], co["settled"], actor_id=actor_id,
+                    note=f"BLOXFRUIT {co['bf_account_code']}",
+                )
+                await record_customer_completed_order(
+                    tg_user_id=int(tg_uid), username=cust_label, roblox_user=co["bf_account_code"],
+                    robux_amount=0, sale_price=co["sale_price"], order_time=end_iso,
+                )
+                if active_bot is not None:
+                    # Send vouch-safe PNG voucher (ZERO credentials in PNG!) + private DM credentials
+                    v_buf = await generate_bf_voucher_image(
+                        ref_id=co["ref_id"],
+                        account_title=co["bf_title"] or co["bf_account_code"],
+                        sale_price=co["sale_price"],
+                        warranty_label=w_label,
+                        status="DELIVERED",
+                        shop_name=await get_shop_name(),
+                    )
+                    v_bytes = v_buf.getvalue()
+                    try:
+                        await active_bot.send_photo(chat_id=int(tg_uid), photo=io.BytesIO(v_bytes), caption=f"🍎 <b>Blox Fruits Account Delivered · <code>{html.escape(co['ref_id'])}</code></b>\n🛡️ {html.escape(w_label)}", parse_mode="HTML")
+                        c_user = creds_obj.get("username") or creds_obj.get("roblox_username") or ""
+                        c_pass = creds_obj.get("password") or ""
+                        c_extra = creds_obj.get("note") or creds_obj.get("instructions") or ""
+                        cred_lines = ["🔐 <b>Private Account Login</b> (Keep secret — change password immediately!)"]
+                        if c_user:
+                            cred_lines.append(f"• <b>Username:</b> <code>{html.escape(str(c_user))}</code>")
+                        if c_pass:
+                            cred_lines.append(f"• <b>Password:</b> <code>{html.escape(str(c_pass))}</code>")
+                        if c_extra:
+                            cred_lines.append(f"• <b>Note:</b> {html.escape(str(c_extra))}")
+                        cred_lines.append(f"\n<i>Also viewable anytime inside Mini App → Orders → {html.escape(co['ref_id'])}</i>")
+                        await active_bot.send_message(chat_id=int(tg_uid), text="\n".join(cred_lines), parse_mode="HTML")
+                    except Exception as exc_dm_bf:
+                        print(f"[BF BUYER DM ERR] {co['ref_id']}: {exc_dm_bf}")
+                    # Ops log (NO credentials!)
+                    ops_c = (await get_order_chat_id()) or (await get_ops_chat_id())
+                    if ops_c:
+                        try:
+                            await active_bot.send_photo(
+                                chat_id=ops_c, photo=io.BytesIO(v_bytes),
+                                caption=f"🍎 <b>Blox Fruits Sold:</b> <code>{html.escape(co['ref_id'])}</code>\n• {html.escape(co['bf_title'] or co['bf_account_code'])}\n• Sale: <code>{co['sale_price']:,} Ks</code> | Profit: <b>{co['sale_price'] - co['cost_price']:,} Ks</b>\n• Warranty: {html.escape(w_label)}",
+                                parse_mode="HTML",
+                            )
+                        except Exception:
+                            pass
+                bshop_results.append((co["ref_id"], True, f"Purchased BF #{bf_aid}"))
+            except Exception as exc_bf:
+                err_txt = exc_bf.friendly_message() if isinstance(exc_bf, BShopAPIError) else str(exc_bf)
+                print(f"[BF CREATE ORDER FAIL] {co['ref_id']} (aid={bf_aid}): {err_txt}")
+                async with open_db() as db_bf:
+                    await db_bf.execute(
+                        "UPDATE orders SET status = 'ON_HOLD', supplier = 'BSHOP', supplier_status = 'bf_failed', supplier_error = ? WHERE ref_id = ?",
+                        (err_txt[:300], co["ref_id"]),
+                    )
+                    if is_pure_wallet:
+                        await credit_wallet_mmk(
+                            db_bf, int(tg_uid), int(co["sale_price"]), "CHECKOUT_BF_FAILED_REFUND",
+                            ref_id=f"{cid}:BF:{bf_aid}", note=f"Auto-refund: BF #{bf_aid} unavailable", reverse_spent=True,
+                        )
+                    await db_bf.commit()
+                if active_bot is not None:
+                    ops_c = (await get_order_chat_id()) or (await get_ops_chat_id())
+                    if ops_c:
+                        kb_fail = None if is_pure_wallet else InlineKeyboardMarkup([[
+                            InlineKeyboardButton(f"💸 Refund {co['sale_price']:,} Ks to Wallet", callback_data=f"ma_bf_refund_wallet:{cid}"),
+                        ]])
+                        try:
+                            await active_bot.send_message(
+                                chat_id=ops_c,
+                                text=(
+                                    f"🚨 <b>Blox Fruits Purchase Failed</b>\n"
+                                    f"• Checkout: <code>{html.escape(cid)}</code> | Order: <code>{html.escape(co['ref_id'])}</code>\n"
+                                    f"• Account: <code>BF-{bf_aid}</code>\n"
+                                    f"• Error: <code>{html.escape(err_txt[:220])}</code>\n"
+                                    + ("✅ <i>100% Wallet payment was auto-refunded.</i>" if is_pure_wallet else "<i>Tap below to refund buyer to AShop Wallet.</i>")
+                                ),
+                                parse_mode="HTML",
+                                reply_markup=kb_fail,
+                            )
+                        except Exception:
+                            pass
+                bshop_results.append((co["ref_id"], False, err_txt))
+            continue
+
         await log_order_debt_add(
             co["ref_id"], co["sale_price"], co["cost_price"], order_paid_to,
             co["own_stock"], co["settled"], actor_id=actor_id,
@@ -9608,6 +10010,7 @@ async def approve_miniapp_checkout(
             print(f"[MINIAPP CUST APPROVE DM ERR] {exc}")
 
     return {
+        "ok": True,
         "status": "approved",
         "checkout_id": cid,
         "created_orders": created_orders,
@@ -9642,7 +10045,6 @@ async def request_miniapp_reupload(bot, checkout_id: str, actor_id: int) -> dict
     order_source = (row[3] or "MINIAPP").strip().upper()
 
     if order_source == "DM":
-        await rearm_dm_session_for_reupload(tg_uid, cid, b_conn_id)
         markup = None
         body_hint = "Admin needs a clearer screenshot or the remaining payment slip. Reply directly with your KPay photo here 👇"
     else:
@@ -9671,17 +10073,18 @@ async def request_miniapp_reupload(bot, checkout_id: str, actor_id: int) -> dict
         await bot.send_message(**send_kw)
     except Exception:
         pass
-    return {"status": "reupload_requested", "checkout_id": cid}
+    return {"ok": True, "status": "reupload_requested", "checkout_id": cid}
 
 
-async def reject_miniapp_checkout(bot, checkout_id: str, actor_id: int, reason: str) -> dict:
+async def reject_miniapp_checkout(bot, checkout_id: str, actor_id: int, reason: str, actor_name: str = "") -> dict:
     cid = checkout_id.strip().upper()
-    now_iso = datetime.datetime.now(MMT_TZ).isoformat()
+    now_iso = now_mmt_iso()
     keep_receipt_blocked = "duplicate" in reason.lower() or "fake" in reason.lower()
-    async with aiosqlite.connect(DB_PATH) as db:
+    hold_ids_to_release: list[int] = []
+    async with open_db() as db:
         await db.execute("BEGIN IMMEDIATE")
         cur = await db.execute(
-            "SELECT tg_user_id, status, COALESCE(business_connection_id, '') FROM miniapp_checkouts WHERE checkout_id = ?",
+            "SELECT tg_user_id, status, COALESCE(business_connection_id, ''), COALESCE(bf_hold_account_ids_json, '[]') FROM miniapp_checkouts WHERE checkout_id = ?",
             (cid,),
         )
         row = await cur.fetchone()
@@ -9691,14 +10094,26 @@ async def reject_miniapp_checkout(bot, checkout_id: str, actor_id: int, reason: 
         if row[1] not in ("PENDING_REVIEW", "AWAITING_PAYMENT", "REUPLOAD_REQUESTED"):
             await db.rollback()
             return {"status": "already_handled", "current_status": row[1]}
+        try:
+            parsed_h = json.loads(row[3] or "[]")
+            if isinstance(parsed_h, list):
+                hold_ids_to_release = [int(x) for x in parsed_h if str(x).isdigit() and int(x) > 0]
+        except Exception:
+            hold_ids_to_release = []
         await refund_checkout_acoins_if_any(db, cid, "CHECKOUT_REJECT_REFUND")
         await db.execute(
-            "UPDATE miniapp_checkouts SET status = 'REJECTED', reviewed_by = ?, review_note = ?, updated_at = ? WHERE checkout_id = ?",
+            "UPDATE miniapp_checkouts SET status = 'REJECTED', bf_hold_account_ids_json = '[]', reviewed_by = ?, review_note = ?, updated_at = ? WHERE checkout_id = ?",
             (int(actor_id), reason, now_iso, cid),
         )
         if not keep_receipt_blocked:
             await db.execute("UPDATE miniapp_receipts SET is_active = 0 WHERE checkout_id = ?", (cid,))
         await db.commit()
+    if hold_ids_to_release and is_bshop_configured(require_secret=True):
+        for aid in dict.fromkeys(hold_ids_to_release):
+            try:
+                await bshop_bf_release_hold(aid)
+            except Exception as exc_rel:
+                print(f"[REJECT BF HOLD RELEASE ERR] aid={aid}: {exc_rel}")
     b_conn_id = (row[2] or "").strip()
     support_handle = await get_admin_handle() or "@aceyredd"
     try:
@@ -9717,7 +10132,7 @@ async def reject_miniapp_checkout(bot, checkout_id: str, actor_id: int, reason: 
         await bot.send_message(**send_kw)
     except Exception:
         pass
-    return {"status": "rejected", "checkout_id": cid, "reason": reason}
+    return {"ok": True, "status": "rejected", "checkout_id": cid, "reason": reason}
 
 
 async def cmd_checkouts(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -10057,4 +10472,256 @@ async def handle_owner_remote_dm(update: Update, context: ContextTypes.DEFAULT_T
             (ADMIN_USER_ID, ADMIN_USER_ID, s_name, body_text, int(msg.message_id or 0), now_iso),
         )
         await db.commit()
+
+
+# ==========================================
+# NEW OPS COMMANDS & HELPERS (Pause/Resume, 2nd KPay, Search, Auto-Backup, BF Markup/Refund)
+# ==========================================
+request_checkout_reupload = request_miniapp_reupload
+
+
+async def attach_second_kpay_receipt(
+    bot,
+    photo_file_id: str,
+    ref_id: str | None = None,
+    customer_chat_id: int | None = None,
+    actor_id: int = 0,
+) -> tuple[bool, str]:
+    """Attaches a 2nd (or additional) KPay receipt to an existing order in DMs or bot chat."""
+    target = (ref_id or "").strip()
+    if target and not target.startswith("#"):
+        target = f"#{target}"
+    ocr_res, dup_err = await _download_and_scan_kpay_photo(bot, photo_file_id, err_label="2nd KPay Slip")
+    if dup_err:
+        return False, dup_err
+    new_txn = (ocr_res.get("txn_id") or "").strip() if ocr_res else ""
+    new_mmk = int(ocr_res.get("amount_mmk") or 0) if ocr_res and ocr_res.get("amount_mmk") else 0
+
+    async with open_db() as db:
+        await db.execute("BEGIN IMMEDIATE")
+        if target:
+            row = await (await db.execute(
+                "SELECT ref_id, sale_price, kpay_txn_id, COALESCE(kpay_txn_ids_json, '[]'), receipt_file_id, COALESCE(receipt_file_ids_json, '[]'), paid_to, method, roblox_user, robux_amount FROM orders WHERE UPPER(ref_id) = UPPER(?) OR UPPER(ref_id) = UPPER(?) LIMIT 1",
+                (target, target.lstrip("#")),
+            )).fetchone()
+        elif customer_chat_id:
+            row = await (await db.execute(
+                "SELECT ref_id, sale_price, kpay_txn_id, COALESCE(kpay_txn_ids_json, '[]'), receipt_file_id, COALESCE(receipt_file_ids_json, '[]'), paid_to, method, roblox_user, robux_amount FROM orders WHERE customer_chat_id = ? AND status IN ('PENDING', 'PARTIAL', 'ON_HOLD') ORDER BY start_time DESC LIMIT 1",
+                (customer_chat_id,),
+            )).fetchone()
+        else:
+            await db.rollback()
+            return False, "⚠️ Specify an order ID: <code>/addkpay #ORD-ID</code>"
+
+        if not row:
+            await db.rollback()
+            return False, "❌ No matching order found to attach this receipt."
+        o_ref, sale_p, first_txn, txns_json, first_pid, pids_json, paid_to, method, rblx_u, rbx_amt = row
+        try:
+            txns = json.loads(txns_json or "[]")
+            if not isinstance(txns, list):
+                txns = []
+        except Exception:
+            txns = []
+        if first_txn and first_txn not in txns:
+            txns.insert(0, first_txn)
+        if new_txn and new_txn not in txns:
+            txns.append(new_txn)
+
+        try:
+            pids = json.loads(pids_json or "[]")
+            if not isinstance(pids, list):
+                pids = []
+        except Exception:
+            pids = []
+        if first_pid:
+            for p in str(first_pid).split(","):
+                if p.strip() and p.strip() not in pids:
+                    pids.append(p.strip())
+        if photo_file_id not in pids:
+            pids.append(photo_file_id)
+
+        await db.execute(
+            "UPDATE orders SET kpay_txn_ids_json = ?, receipt_file_ids_json = ?, kpay_txn_id = COALESCE(NULLIF(kpay_txn_id, ''), ?) WHERE ref_id = ?",
+            (json.dumps(txns), json.dumps(pids), new_txn or None, o_ref),
+        )
+        await db.commit()
+
+    kpay_gid = await get_kpay_group_id()
+    if kpay_gid:
+        try:
+            slip_no = len(pids)
+            amt_txt = f"{new_mmk:,} Ks" if new_mmk else "Amount ?"
+            txn_txt = new_txn or "Txn ?"
+            await bot.send_photo(
+                chat_id=kpay_gid,
+                photo=photo_file_id,
+                caption=(
+                    f"🧾 <b>Slip #{slip_no} Attached · <code>{html.escape(o_ref)}</code></b>\n"
+                    f"• This Slip: <code>{amt_txt}</code> | Txn: <code>{html.escape(txn_txt)}</code>\n"
+                    f"• Order Total: <code>{int(sale_p or 0):,} Ks</code> | Total Slips: <b>{slip_no}</b>"
+                ),
+                parse_mode="HTML",
+            )
+        except Exception as exc_kp:
+            print(f"[ADDKPAY FWD ERR] {exc_kp}")
+    return True, (
+        f"✅ <b>Slip #{len(pids)} Attached to <code>{html.escape(o_ref)}</code></b>\n"
+        f"• Amount: <code>{f'{new_mmk:,} Ks' if new_mmk else 'Manual check'}</code> | Txn: <code>{html.escape(new_txn or '?')}</code>"
+    )
+
+
+async def cmd_pause(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id, update.effective_chat.id):
+        return
+    ref_arg = context.args[0] if context.args else None
+    _, out_msg = await pause_order_timer_by_ref(ref_arg, actor_id=update.effective_user.id)
+    await update.message.reply_text(out_msg, parse_mode="HTML")
+
+
+async def cmd_resume(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id, update.effective_chat.id):
+        return
+    ref_arg = context.args[0] if context.args else None
+    _, out_msg = await resume_order_timer_by_ref(ref_arg, actor_id=update.effective_user.id)
+    await update.message.reply_text(out_msg, parse_mode="HTML")
+
+
+async def cmd_addkpay(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id, update.effective_chat.id):
+        return
+    replied_pid = _get_replied_photo_id(update.message)
+    if not replied_pid:
+        await update.message.reply_text("⚠️ Reply to the 2nd KPay screenshot with <code>/addkpay #ORD-ID</code>.", parse_mode="HTML")
+        return
+    ref_arg = context.args[0] if context.args else None
+    _, out_msg = await attach_second_kpay_receipt(context.bot, replied_pid, ref_id=ref_arg, actor_id=update.effective_user.id)
+    await update.message.reply_text(out_msg, parse_mode="HTML")
+
+
+async def cmd_search(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id, update.effective_chat.id):
+        return
+    q = " ".join(context.args or []).strip().lstrip("@")
+    if len(q) < 2:
+        await update.message.reply_text("⚠️ <b>Usage:</b> <code>/search &lt;ref|roblox|customer&gt;</code>", parse_mode="HTML")
+        return
+    like = f"%{q}%"
+    async with open_db() as db:
+        rows = await (await db.execute(
+            """
+            SELECT ref_id, COALESCE(method, 'PLUS'), status, customer, roblox_user, robux_amount, sale_price, start_time
+            FROM orders
+            WHERE ref_id LIKE ? OR roblox_user LIKE ? OR customer LIKE ? OR COALESCE(bf_title, '') LIKE ?
+            ORDER BY start_time DESC LIMIT 12
+            """,
+            (like, like, like, like),
+        )).fetchall()
+    if not rows:
+        await update.message.reply_text(f"🔍 No orders matching <code>{html.escape(q)}</code>.", parse_mode="HTML")
+        return
+    lines = [f"🔍 <b>Search:</b> <code>{html.escape(q)}</code> ({len(rows)} shown)"]
+    for ref_id, mth, st, cust, rblx, rbx, sale, st_time in rows:
+        dt_s = str(st_time or "")[:10]
+        lines.append(f"• {format_method_dot(mth)} <code>{html.escape(ref_id)}</code> [{html.escape(st)}] — <code>{html.escape(rblx)}</code> | {int(sale or 0):,} Ks | @{html.escape(cust or '')} ({dt_s})")
+    await update.message.reply_text("\n".join(lines), parse_mode="HTML")
+
+
+async def cmd_autobackup(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id, update.effective_chat.id):
+        return
+    args = context.args or []
+    if not args:
+        en = await get_config("auto_backup_enabled", "1") == "1"
+        hrs = await get_config("auto_backup_interval_hours", "6")
+        keep = await get_config("auto_backup_keep_count", "14")
+        await update.message.reply_text(
+            f"🗄️ <b>Auto DB Backup Settings</b>\n"
+            f"• Status: <b>{'ON 🟢' if en else 'OFF 🔴'}</b>\n"
+            f"• Interval: every <code>{html.escape(hrs)}h</code>\n"
+            f"• Retention: keep last <code>{html.escape(keep)}</code> backups\n\n"
+            f"Usage: <code>/autobackup on|off|hours &lt;1-72&gt;|keep &lt;3-60&gt;|now</code>",
+            parse_mode="HTML",
+        )
+        return
+    sub = args[0].lower()
+    if sub in ("on", "off"):
+        await set_config("auto_backup_enabled", "1" if sub == "on" else "0")
+        await update.message.reply_text(f"✅ Auto backup turned <b>{sub.upper()}</b>.", parse_mode="HTML")
+    elif sub == "hours" and len(args) >= 2 and args[1].isdigit() and 1 <= int(args[1]) <= 72:
+        await set_config("auto_backup_interval_hours", str(int(args[1])))
+        await update.message.reply_text(f"✅ Auto backup interval set to every <b>{int(args[1])} hours</b>.", parse_mode="HTML")
+    elif sub == "keep" and len(args) >= 2 and args[1].isdigit() and 3 <= int(args[1]) <= 60:
+        await set_config("auto_backup_keep_count", str(int(args[1])))
+        await update.message.reply_text(f"✅ Auto backup retention set to last <b>{int(args[1])} backups</b>.", parse_mode="HTML")
+    elif sub == "now":
+        await cmd_backup(update, context)
+    else:
+        await update.message.reply_text("⚠️ Usage: <code>/autobackup on|off|hours &lt;1-72&gt;|keep &lt;3-60&gt;|now</code>", parse_mode="HTML")
+
+
+async def cmd_setbfmarkup(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id, update.effective_chat.id):
+        return
+    args = context.args or []
+    if not args:
+        cur = await get_config("bf_markup_mmk", "0")
+        await update.message.reply_text(
+            f"🍎 <b>Blox Fruits Markup:</b> <code>{cur} MMK</code>\n"
+            f"Usage: <code>/setbfmarkup &lt;mmk&gt;</code> (added on top of BShop retail price)",
+            parse_mode="HTML",
+        )
+        return
+    val_raw = args[0].replace(",", "").strip()
+    if not val_raw.isdigit() or int(val_raw) > 500000:
+        await update.message.reply_text("❌ Enter a valid non-negative MMK markup (0–500,000).", parse_mode="HTML")
+        return
+    await set_config("bf_markup_mmk", str(int(val_raw)))
+    await update.message.reply_text(f"✅ Blox Fruits markup set to <b>+{int(val_raw):,} MMK</b>.", parse_mode="HTML")
+
+
+async def refund_failed_bf_checkout_to_wallet(bot, checkout_id: str, actor_id: int) -> dict:
+    """Refunds a failed KPay Blox Fruits checkout to buyer's AShop Wallet idempotently."""
+    cid = checkout_id.strip().upper()
+    async with open_db() as db:
+        await db.execute("BEGIN IMMEDIATE")
+        chk = await (await db.execute(
+            "SELECT tg_user_id, quoted_total_mmk, COALESCE(wallet_used_mmk, 0) FROM miniapp_checkouts WHERE checkout_id = ?",
+            (cid,),
+        )).fetchone()
+        if not chk:
+            await db.rollback()
+            return {"ok": False, "error": "Checkout not found"}
+        uid = int(chk[0] or 0)
+        failed_rows = await (await db.execute(
+            "SELECT ref_id, sale_price, COALESCE(bf_account_id, 0) FROM orders WHERE checkout_id = ? AND method = 'BLOXFRUIT' AND supplier_status = 'bf_failed'",
+            (cid,),
+        )).fetchall()
+        if not failed_rows:
+            await db.rollback()
+            return {"ok": False, "error": "No failed Blox Fruits orders to refund for this checkout"}
+        total_refunded = 0
+        for ref_id, sale_p, bf_aid in failed_rows:
+            await credit_wallet_mmk(
+                db, uid, int(sale_p or 0), "CHECKOUT_BF_SOLD_REFUND",
+                ref_id=f"{cid}:BF:{bf_aid}", note=f"Refund for unavailable BF-{bf_aid} ({ref_id})",
+            )
+            await db.execute("UPDATE orders SET supplier_status = 'bf_refunded' WHERE ref_id = ?", (ref_id,))
+            total_refunded += int(sale_p or 0)
+        await db.commit()
+    if bot is not None and uid > 0:
+        try:
+            await bot.send_message(
+                chat_id=uid,
+                text=(
+                    f"💸 <b>AShop Wallet Refund Processed</b>\n\n"
+                    f"• Checkout: <code>{html.escape(cid)}</code>\n"
+                    f"• Refunded: <b>+{total_refunded:,} MMK</b>\n\n"
+                    f"<i>That Blox Fruits account was already sold before approval. Your money is safely in your AShop Wallet.</i>"
+                ),
+                parse_mode="HTML",
+            )
+        except Exception:
+            pass
+    return {"ok": True, "refunded_mmk": total_refunded}
 

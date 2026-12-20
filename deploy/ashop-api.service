@@ -1,15 +1,33 @@
+# DEPRECATED: main.py already runs uvicorn(web_api:app) in-process on WEB_API_PORT.
+# Do NOT enable this unit alongside ashop-bot (would conflict on port 8000 and lack
+# set_telegram_bot() for Mini App Telegram notifications). Kept only as a hardened template.
 [Unit]
-Description=AShop Myanmar Read-Only Storefront API (FastAPI)
+Description=AShop Myanmar Storefront & Mini App API (Standalone Template - Deprecated)
 After=network.target
 
 [Service]
 Type=simple
 User=ashop
 WorkingDirectory=/home/ashop/ashopbot
+EnvironmentFile=-/home/ashop/ashopbot/.env
 Environment=ASHOP_DB_PATH=/home/ashop/ashopbot/ashop_orders.db
 ExecStart=/home/ashop/ashopbot/venv/bin/uvicorn web_api:app --host 127.0.0.1 --port 8000 --workers 1 --no-access-log
-Restart=always
+Restart=on-failure
 RestartSec=5
+StartLimitIntervalSec=60
+StartLimitBurst=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/home/ashop/ashopbot /home/ashop/ashopbot/backups
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+UMask=0027
+MemoryHigh=384M
+MemoryMax=512M
+CPUQuota=80%
 
 [Install]
 WantedBy=multi-user.target

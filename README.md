@@ -1,64 +1,39 @@
-# AShopBot
+# AShop Myanmar — Telegram CRM Bot & Mini App Backend
 
-A Telegram-based Roblox reseller bot with order management, receipt generation, KPay OCR, and partner ledger tracking.
+Backend for **AShop Myanmar** (`@ashopautobot` / `ashopmyanmar.com`): a Telegram CRM bot for Robux (Plus Transfer, Group Payout), Roblox Gift Cards (single & multi-code orders), and the Blox Fruits 1-of-1 Vault, plus the FastAPI backend powering the Telegram Mini App and public storefront.
 
-## Features
+## Tech Stack
+- **Python 3.12** on VPS (nginx + Let's Encrypt, systemd)
+- **Bot & API:** `python-telegram-bot`, `fastapi`, `uvicorn` (run in-process by `main.py` on `WEB_API_PORT`)
+- **Database:** SQLite via `aiosqlite` (WAL mode, online backups, automatic retention pruning)
+- **Receipts & Cards:** **Pillow** (2×-DPI pure-Pillow rendering — **no Playwright/Chromium**)
+- **KPay Verification:** `rapidocr-onnxruntime` + `zxing-cpp` + `opencv-python-headless` (offline QR decode, anti-tamper checks, duplicate detection)
+- **Supplier Integration:** BShop Wholesale API v1 (`bshop_client.py`) for Plus auto-send & Blox Fruits Vault
 
-- **Order management** — log, complete, hold, and undo orders via Business DM commands (`.p`, `.g`, `.hold`, `.done`, etc.)
-- **Receipt cards** — bespoke HTML/CSS receipts rendered at 2× retina resolution via headless Chromium (Playwright), with live Roblox avatar fetching
-- **Multi-account orders** — single or multi-user layouts with a TOTAL summary bar
-- **Status badges** — `PENDING` (amber), `COMPLETED` (emerald), `ON_HOLD` (crimson)
-- **KPay OCR** — scans KPay receipt screenshots for transaction ID and amount validation
-- **Partner debt ledger** — tracks per-partner payables and settlements
-- **Inline & callback UI** — rate calculator, quick-reply buttons, admin settings panel
+## Key Modules
+- `main.py` — Bot entrypoint, command/callback routing, in-process FastAPI, background loops (BShop poller, checkout expiry sweeper, stale alerts, auto DB backup)
+- `orders_crm.py` — Order lifecycle, multi-giftcard delivery, timer pause/resume, partner running balance, receipts/vouches, KPay 2nd-receipt attach, BShop sync, Mini App approvals, Blox Fruits Phase 2
+- `miniapp_api.py` — Authenticated `/api/miniapp/*` REST API (bootstrap, soft stock reservation, multi-account checkout, AShop Wallet, receipts, orders, reviews, support chat, actionable admin inbox, tools, leaderboard, Blox Fruits Vault)
+- `miniapp_auth.py` — Telegram WebApp `initData` HMAC verification & sliding-window rate limiter
+- `web_api.py` — Public storefront API (`/api/health`, `/api/stats`, `/api/recent-orders`, `/api/reviews`, `/api/order/{ref_id}`)
+- `config_db.py` — Env config, SQLite schema/migrations, `bot_config` write-through cache, `MMT_TZ` helpers, atomic wallet ledger, online backup helpers
+- `kpay_ocr.py` — KPay receipt OCR/QR cross-check, clean QR generator, anti-fraud checks
+- `bshop_client.py` — Typed BShop Wholesale client (Robux + Blox Fruits)
+- `receipt_gen.py` — Pillow order receipts, multi-code gift card vouchers, vouch-safe Blox Fruits vouchers, Roblox user cards, stats dashboards
 
-## Setup
-
-### 1. Clone & install dependencies
-
-```bash
-git clone https://github.com/aceybluee/ashopbot.git
-cd ashopbot
-pip install -r requirements.txt
-python -m playwright install chromium
+## Local Setup & Commands (PowerShell 5.1)
+```powershell
+python -m venv venv; .\venv\Scripts\Activate.ps1; pip install -r requirements.txt
+Copy-Item .env.example .env   # fill in your values; never commit .env
+python main.py                # starts Telegram polling + FastAPI on 127.0.0.1:$WEB_API_PORT
+python -m py_compile main.py orders_crm.py miniapp_api.py miniapp_auth.py config_db.py bshop_client.py receipt_gen.py kpay_ocr.py web_api.py
+python -m unittest tests.test_miniapp_v3 tests.test_bloxfruits_v1 tests.test_security_and_timing
 ```
 
-### 2. Configure environment
-
-```bash
-cp .env.example .env
-# Edit .env with your real bot token, admin ID, channel IDs, etc.
+## Deployment (Staging First!)
+Hosting runs directly on the VPS via nginx + Let's Encrypt (no Cloudflare Workers/Tunnel).
+```powershell
+.\deploy.ps1 -Env staging                  # safe default -> ashopbot-staging / ashop-bot-staging (:8002)
+.\deploy.ps1 -Env prod -ConfirmProd        # ONLY after staging QA and explicit owner approval (:8000)
 ```
-
-### 3. Run
-
-```bash
-python main.py
-```
-
-## Stack
-
-- **Python 3.12+**
-- [python-telegram-bot](https://github.com/python-telegram-bot/python-telegram-bot) v21+
-- [Playwright](https://playwright.dev/python/) — headless Chromium for receipt rendering
-- [aiosqlite](https://github.com/omnilib/aiosqlite) — async SQLite
-- [httpx](https://www.python-httpx.org/) — async HTTP (Roblox API)
-- [rapidocr-onnxruntime](https://github.com/RapidAI/RapidOCR) — KPay OCR (optional)
-
-## Commands
-
-| Command | Where | Description |
-|---------|-------|-------------|
-| `.p` / `.g` | Business DM | Log PLUS / GROUP order |
-| `.hold` | Business DM | Put order ON_HOLD |
-| `.done` | Business DM | Complete order |
-| `/hold` | Bot chat | Hold order by ref |
-| `/receipt` | Bot chat | Resend receipt |
-| `/orders` | Bot chat | View orders table |
-| `/partner` | Bot chat | Partner debt ledger |
-| `/stats` | Bot chat | Sales stats |
-
-## License
-
-MIT
-
+Every deploy runs local `py_compile`, excludes real receipt samples (`assets/realkpayexample.jpg`), takes a pre-deploy SQLite online backup, extracts, runs remote `py_compile`, restarts the target systemd unit, and verifies `/api/health`.

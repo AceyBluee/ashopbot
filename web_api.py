@@ -55,18 +55,35 @@ _ROBLOX_UA = (
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 )
 
+from miniapp_auth import SlidingWindowRateLimiter
+
+_public_rl = SlidingWindowRateLimiter(max_keys=2048)
+
+
+def _check_public_rl(request_ip: str, bucket: str, limit: int, window_sec: float = 60.0) -> None:
+    if not _public_rl.allow(f"{bucket}:{request_ip or 'unknown'}", limit=limit, window_sec=window_sec):
+        raise HTTPException(status_code=429, detail="Too many requests. Please slow down.")
+
+
 app = FastAPI(
     title="AShop Myanmar Public Storefront API",
-    version="1.1.0",
+    version="1.2.0",
     docs_url=None,
     redoc_url=None,
     openapi_url=None,
 )
 
+_ALLOW_DEV_CORS = os.getenv("ALLOW_DEV_CORS", "0").strip().lower() in ("1", "true", "yes")
+_cors_regex = (
+    r"^https?://(localhost|127\.0\.0\.1|192\.168\.\d+\.\d+|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d+\.\d+)(:\d+)?$"
+    if _ALLOW_DEV_CORS
+    else None
+)
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_ORIGINS,
-    allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1|192\.168\.\d+\.\d+|100\.\d+\.\d+\.\d+)(:\d+)?$",
+    allow_origin_regex=_cors_regex,
     allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Accept", "Content-Type", "Authorization"],
     max_age=600,
@@ -253,6 +270,8 @@ def _format_method(method: str | None) -> tuple[str, str]:
         return "plus", "Plus Transfer"
     if m == "GIFTCARD":
         return "giftcard", "Gift Card"
+    if m == "BLOXFRUIT":
+        return "bloxfruit", "Blox Fruits"
     return "group", "Group Payout"
 
 
@@ -363,7 +382,7 @@ def get_stats() -> dict[str, Any]:
             else "status = 'COMPLETED' AND duration_seconds > 0 AND duration_seconds < 86400"
         )
         dur_rows = conn.execute(
-            f"SELECT duration_seconds FROM orders WHERE {dur_where}"
+            f"SELECT duration_seconds FROM orders WHERE {dur_where} ORDER BY COALESCE(end_time, start_time) DESC LIMIT 100"
         ).fetchall()
         durations = [int(r["duration_seconds"]) for r in dur_rows if r["duration_seconds"]]
         median_sec = float(statistics.median(durations)) if durations else 300.0
@@ -465,7 +484,8 @@ def get_recent_orders(limit: int = Query(default=9, ge=1, le=12)) -> dict[str, A
 
     avatar_map: dict[str, str | None] = {}
     if avatar_targets:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=4)
+        try:
             futs = {pool.submit(_resolve_roblox_avatar_url, uname): uname.lower() for uname in avatar_targets}
             done, _ = concurrent.futures.wait(futs.keys(), timeout=3.0)
             for fut in done:
@@ -474,6 +494,8 @@ def get_recent_orders(limit: int = Query(default=9, ge=1, le=12)) -> dict[str, A
                     avatar_map[key] = fut.result()
                 except Exception:
                     avatar_map[key] = None
+        finally:
+            pool.shutdown(wait=False)
 
     orders = []
     for row in rows:
@@ -613,7 +635,6 @@ def get_reviews(limit: int = Query(default=24, ge=1, le=50)) -> dict[str, Any]:
                 "robuxRaw": rbx,
                 "mmkAmount": f"{mmk:,} MMK" if mmk > 0 else "KBZPay",
                 "maskedRef": _mask_ref(pub_ref),
-                "fullRef": pub_ref,
                 "dateLabel": _format_date_label(row["created_at"]),
                 "comment": (row["review_text"] or "").strip(),
             }
@@ -622,8 +643,13 @@ def get_reviews(limit: int = Query(default=24, ge=1, le=50)) -> dict[str, Any]:
     return _cache_set(cache_key, {"reviews": items})
 
 
+from fastapi import Request as _FastAPIRequest
+
+
 @app.get("/api/order/{ref_id}")
-def lookup_order(ref_id: str) -> dict[str, Any]:
+def lookup_order(ref_id: str, request: _FastAPIRequest) -> dict[str, Any]:
+    client_ip = (request.headers.get("X-Real-IP") or (request.client.host if request.client else "")).strip()
+    _check_public_rl(client_ip, "order_lookup", limit=30, window_sec=60.0)
     match = _ORDER_REF_RE.match(ref_id.strip())
     if not match:
         raise HTTPException(status_code=400, detail="Invalid #ORD reference format")

@@ -1,11 +1,17 @@
 # ── Secrets & environment ──────────────────────────────
 .env
 *.env.local
+.tunnel_token
 
-# ── Database ───────────────────────────────────────────
+# ── Database & Backups ─────────────────────────────────
 *.db
 *.db-shm
 *.db-wal
+*.sqlite
+*.sqlite3
+*.bak
+*.tar.gz
+backups/
 
 # ── Python cache ───────────────────────────────────────
 __pycache__/
@@ -13,6 +19,7 @@ __pycache__/
 *.pyo
 *.pyd
 .Python
+.pytest_cache/
 
 # ── Virtual environments ───────────────────────────────
 venv/
@@ -33,9 +40,6 @@ Thumbs.db
 .vscode/
 *.swp
 *.swo
-
-# ── Playwright browser binaries (huge, re-installed via playwright install) ──
-ms-playwright/
 
 # ── Gemini agent scratch ───────────────────────────────
 gemini-code-*.md

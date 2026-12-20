@@ -72,7 +72,12 @@ def verify_telegram_init_data(
     except Exception:
         raise HTTPException(status_code=401, detail="Invalid user JSON in initData")
 
-    if not isinstance(user_obj, dict) or not isinstance(user_obj.get("id"), int) or user_obj["id"] <= 0:
+    if (
+        not isinstance(user_obj, dict)
+        or not isinstance(user_obj.get("id"), int)
+        or isinstance(user_obj.get("id"), bool)
+        or user_obj["id"] <= 0
+    ):
         raise HTTPException(status_code=401, detail="Invalid Telegram user ID")
 
     first = str(user_obj.get("first_name") or "").strip()
