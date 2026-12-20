@@ -3109,19 +3109,6 @@ async def handle_business_message(update: Update, context: ContextTypes.DEFAULT_
         await _send_in_dm(quote_text)
         return
 
-    if cmd == ".ai":
-        await _del_trigger()
-        class _AdminTarget:
-            async def reply_text(self, t, parse_mode=None, reply_markup=None):
-                await context.bot.send_message(
-                    chat_id=ops_chat_id,
-                    text=t,
-                    parse_mode=parse_mode,
-                    reply_markup=reply_markup
-                )
-        await render_ai_control_panel(_AdminTarget(), current_dm_chat_id=customer_chat.id, is_edit=False)
-        return
-
     # ------------------------------------------
     # B. Customer Self-Service Menu / Guide (.menu, .price, .guide)
     # ------------------------------------------
@@ -4460,123 +4447,116 @@ async def complete_order_by_ref(
                     SET prev_status = ?, prev_delivered_robux = ?, status = 'PARTIAL',
                         delivered_robux = ?, first_done_time = COALESCE(first_done_time, ?),
                         duration_seconds = COALESCE(duration_seconds, ?),
-                        paused_at = NULL
+                        paused_at = COALESCE(paused_at, ?)
                     WHERE ref_id = ? AND status != 'COMPLETED'
-                ''', (order[10], cur_delivered, new_delivered, first_done_iso, duration_seconds, ref_id))
+                ''', (order[10], cur_delivered, new_delivered, first_done_iso, duration_seconds, now_iso, ref_id))
                 if upd_p.rowcount != 1:
                     await db.rollback()
                     return False, "❌ Order was already updated concurrently.", None
                 await db.commit()
-            if was_on_hold and bal_before_hold is not None:
-                bal_after_hold = await get_current_partner_debt()
-                if bal_after_hold != bal_before_hold:
-                    await append_debt_ledger(
-                        "RESUME",
-                        bal_after_hold - bal_before_hold,
-                        bal_before_hold,
-                        bal_after_hold,
-                        ref_id=ref_id,
-                        note=f"Fulfilled partial from ON_HOLD ({triggered_by})",
-                    )
-
-            cust_chat_id = order[14] or fallback_chat_id
-            cust_bconn_id = order[15] or fallback_bconn_id
-            order_method = order[11]
-
-            if cust_chat_id:
-                await send_customer_partial_message(
-                    bot,
-                    cust_chat_id,
-                    cust_bconn_id,
-                    ref_id=ref_id,
-                    roblox_user=order[2],
-                    delivered_amount=new_delivered,
-                    total_amount=total_robux,
-                    rem_amount=rem_after,
-                    sale_price=order[4],
-                    duration_str=duration_str,
-                    method=order_method
-                )
-
-            safe_customer = html.escape(order[1])
-            safe_ref = html.escape(ref_id)
-            censored_roblox = html.escape(censor_roblox_name(order[2]))
-
-            partial_log = (
-                f"🔹 <b>PARTIAL DELIVERY • {format_method_badge(order_method)}</b> ({safe_ref})\n\n"
-                f"👤 Customer: @{safe_customer}\n"
-                f"🎮 Roblox: <code>{censored_roblox}</code>\n"
-                f"📦 Delivered: <b>{new_delivered:,} / {total_robux:,} R$</b> (+{partial_amount:,} R$)\n"
-                f"⏳ Remaining: <b>{rem_after:,} R$</b>\n"
-                f"⏱️ Turnaround: {duration_str}\n"
-                f"⚡ <b>Partially fulfilled by {html.escape(triggered_by)}</b>"
-            )
-
-            shop_name = await get_shop_name()
-            done_chat = (await get_order_chat_id()) or (await get_ops_chat_id())
-            if done_chat:
-                try:
-                    partial_banner = await generate_order_receipt_image(
-                        ref_id, order[2], new_delivered, order[4], status="PARTIAL", method=order_method, shop_name=shop_name, bot=bot
-                    )
-                    partial_banner.seek(0)
-                    await bot.send_photo(
-                        chat_id=done_chat,
-                        photo=partial_banner,
-                        caption=partial_log,
-                        parse_mode="HTML"
-                    )
-                except Exception as e_adm:
-                    print(f"[ORDERS PARTIAL BANNER ERR] {e_adm}")
-                    await notify_ops_error(bot, "RECEIPT_GEN", f"Orders partial banner failed for {ref_id}", str(e_adm))
-                    try:
-                        await bot.send_message(chat_id=done_chat, text=partial_log, parse_mode="HTML")
-                    except Exception:
-                        pass
-
-            return True, f"🔹 Partial Done: <code>{safe_ref}</code> ({new_delivered:,}/{total_robux:,} R$ delivered, {rem_after:,} R$ left)", order
-
-            # Full completion
-            end_time_dt = now_dt
-            if is_timer_excluded:
-                duration_seconds = None
-                duration_str = "Paused"
-                first_done_iso = order[18] or end_time_dt.isoformat()
-            elif order[18] and order[9] is not None:
-                duration_seconds = order[9]
-                duration_str = format_duration(duration_seconds)
-                first_done_iso = order[18]
-            elif is_preorder:
-                duration_seconds = None
-                duration_str = "Pre-Order"
-                first_done_iso = end_time_dt.isoformat()
+                is_partial_done = True
             else:
-                duration_seconds = _calc_active_duration_seconds(order[7], now_dt, paused_seconds=p_secs, paused_at_str=p_at)
-                duration_str = format_duration(duration_seconds)
-                first_done_iso = end_time_dt.isoformat()
+                is_partial_done = False
 
-            profit = order[4] - order[5]
-            order_method = order[11]
-            paid_to = order[12]
-            cust_chat_id = order[14] or fallback_chat_id
-            cust_bconn_id = order[15] or fallback_bconn_id
-            kpay_txn_id = order[16]
+                # Full completion
+                end_time_dt = now_dt
+                if is_timer_excluded:
+                    duration_seconds = None
+                    duration_str = "Paused"
+                    first_done_iso = order[18] or end_time_dt.isoformat()
+                elif order[18] and order[9] is not None:
+                    duration_seconds = order[9]
+                    duration_str = format_duration(duration_seconds)
+                    first_done_iso = order[18]
+                elif is_preorder:
+                    duration_seconds = None
+                    duration_str = "Pre-Order"
+                    first_done_iso = end_time_dt.isoformat()
+                else:
+                    duration_seconds = _calc_active_duration_seconds(order[7], now_dt, paused_seconds=p_secs, paused_at_str=p_at)
+                    duration_str = format_duration(duration_seconds)
+                    first_done_iso = end_time_dt.isoformat()
 
-            upd_c = await db.execute('''
-                UPDATE orders
-                SET prev_status = ?, prev_delivered_robux = ?, end_time = ?,
-                    duration_seconds = CASE WHEN COALESCE(exclude_timer, 0) = 1 THEN NULL ELSE COALESCE(duration_seconds, ?) END,
-                    first_done_time = COALESCE(first_done_time, ?), delivered_robux = ?, profit = ?,
-                    paused_at = NULL, status = 'COMPLETED'
-                WHERE ref_id = ? AND status != 'COMPLETED'
-            ''', (order[10], cur_delivered, end_time_dt.isoformat(), duration_seconds, first_done_iso, total_robux, profit, ref_id))
-            if upd_c.rowcount != 1:
-                await db.rollback()
-                return False, "❌ Order was already completed concurrently.", None
-            await db.commit()
+                profit = order[4] - order[5]
+                order_method = order[11]
+                paid_to = order[12]
+                cust_chat_id = order[14] or fallback_chat_id
+                cust_bconn_id = order[15] or fallback_bconn_id
+                kpay_txn_id = order[16]
+
+                upd_c = await db.execute('''
+                    UPDATE orders
+                    SET prev_status = ?, prev_delivered_robux = ?, end_time = ?,
+                        duration_seconds = CASE WHEN COALESCE(exclude_timer, 0) = 1 THEN NULL ELSE COALESCE(duration_seconds, ?) END,
+                        first_done_time = COALESCE(first_done_time, ?), delivered_robux = ?, profit = ?,
+                        paused_at = NULL, status = 'COMPLETED'
+                    WHERE ref_id = ? AND status != 'COMPLETED'
+                ''', (order[10], cur_delivered, end_time_dt.isoformat(), duration_seconds, first_done_iso, total_robux, profit, ref_id))
+                if upd_c.rowcount != 1:
+                    await db.rollback()
+                    return False, "❌ Order was already completed concurrently.", None
+                await db.commit()
         except Exception:
             await db.rollback()
             raise
+
+    if is_partial_done:
+        cust_chat_id = order[14] or fallback_chat_id
+        cust_bconn_id = order[15] or fallback_bconn_id
+        order_method = order[11]
+
+        if cust_chat_id:
+            await send_customer_partial_message(
+                bot,
+                cust_chat_id,
+                cust_bconn_id,
+                ref_id=ref_id,
+                roblox_user=order[2],
+                delivered_amount=new_delivered,
+                total_amount=total_robux,
+                rem_amount=rem_after,
+                sale_price=order[4],
+                duration_str=duration_str,
+                method=order_method
+            )
+
+        safe_customer = html.escape(order[1] or "")
+        safe_ref = html.escape(ref_id)
+        censored_roblox = html.escape(censor_roblox_name(order[2]))
+
+        partial_log = (
+            f"🔹 <b>PARTIAL DELIVERY • {format_method_badge(order_method)}</b> ({safe_ref})\n\n"
+            f"👤 Customer: @{safe_customer}\n"
+            f"🎮 Roblox: <code>{censored_roblox}</code>\n"
+            f"📦 Delivered: <b>{new_delivered:,} / {total_robux:,} R$</b> (+{partial_amount:,} R$)\n"
+            f"⏳ Remaining: <b>{rem_after:,} R$</b>\n"
+            f"⏱️ Turnaround: {duration_str}\n"
+            f"⚡ <b>Partially fulfilled by {html.escape(triggered_by)}</b>"
+        )
+
+        shop_name = await get_shop_name()
+        done_chat = (await get_order_chat_id()) or (await get_ops_chat_id())
+        if done_chat:
+            try:
+                partial_banner = await generate_order_receipt_image(
+                    ref_id, order[2], new_delivered, order[4], status="PARTIAL", method=order_method, shop_name=shop_name, bot=bot
+                )
+                partial_banner.seek(0)
+                await bot.send_photo(
+                    chat_id=done_chat,
+                    photo=partial_banner,
+                    caption=partial_log,
+                    parse_mode="HTML"
+                )
+            except Exception as e_adm:
+                print(f"[ORDERS PARTIAL BANNER ERR] {e_adm}")
+                await notify_ops_error(bot, "RECEIPT_GEN", f"Orders partial banner failed for {ref_id}", str(e_adm))
+                try:
+                    await bot.send_message(chat_id=done_chat, text=partial_log, parse_mode="HTML")
+                except Exception:
+                    pass
+
+        return True, f"🔹 Partial Done: <code>{safe_ref}</code> ({new_delivered:,}/{total_robux:,} R$ delivered, {rem_after:,} R$ left)", order
 
     cust_profile = None
     if cust_chat_id:
@@ -4602,7 +4582,7 @@ async def complete_order_by_ref(
             cust_profile=cust_profile,
         )
 
-    safe_customer = html.escape(order[1])
+    safe_customer = html.escape(order[1] or "")
     safe_ref = html.escape(ref_id)
     censored_roblox = html.escape(censor_roblox_name(order[2]))
     order_own_stock = bool(order[19]) if len(order) > 19 else False

@@ -201,6 +201,48 @@ class TestSecurityAndTiming(unittest.IsolatedAsyncioTestCase):
         removed = config_db.prune_old_backups(bdir, keep_count=2)
         self.assertGreaterEqual(len(removed), 3)
 
+    async def test_09_complete_order_full_and_partial_no_unbound_local(self):
+        fake_bot = AsyncMock()
+        now_iso = config_db.now_mmt_iso()
+        async with aiosqlite.connect(self._db_path) as db:
+            await db.execute(
+                """
+                INSERT INTO orders (ref_id, customer, roblox_user, robux_amount, delivered_robux, method, status, sale_price, cost_price, profit, start_time)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                ("#ORD-20261220-0901", "fullbuyer", "FullRbx", 100, 0, "PLUS", "PENDING", 5000, 4200, 800, now_iso),
+            )
+            await db.execute(
+                """
+                INSERT INTO orders (ref_id, customer, roblox_user, robux_amount, delivered_robux, method, status, sale_price, cost_price, profit, start_time)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                ("#ORD-20261220-0902", "partbuyer", "PartRbx", 500, 0, "PLUS", "PENDING", 24000, 20000, 4000, now_iso),
+            )
+            await db.commit()
+
+        # Full completion directly from PENDING (previously raised UnboundLocalError: new_delivered)
+        ok_f, msg_f, _ = await orders_crm.complete_order_by_ref(fake_bot, "#ORD-20261220-0901", triggered_by="BShop Auto")
+        self.assertTrue(ok_f, msg_f)
+        async with aiosqlite.connect(self._db_path) as db:
+            row_f = await (await db.execute("SELECT status, delivered_robux FROM orders WHERE ref_id = ?", ("#ORD-20261220-0901",))).fetchone()
+        self.assertEqual(row_f, ("COMPLETED", 100))
+
+        # Partial completion sets PARTIAL + pauses timer, then full completion finishes cleanly
+        ok_p, msg_p, _ = await orders_crm.complete_order_by_ref(fake_bot, "#ORD-20261220-0902", triggered_by="Admin", partial_amount=200)
+        self.assertTrue(ok_p, msg_p)
+        async with aiosqlite.connect(self._db_path) as db:
+            row_p = await (await db.execute("SELECT status, delivered_robux, paused_at FROM orders WHERE ref_id = ?", ("#ORD-20261220-0902",))).fetchone()
+        self.assertEqual(row_p[0], "PARTIAL")
+        self.assertEqual(row_p[1], 200)
+        self.assertIsNotNone(row_p[2])
+
+        ok_f2, msg_f2, _ = await orders_crm.complete_order_by_ref(fake_bot, "#ORD-20261220-0902", triggered_by="BShop Auto")
+        self.assertTrue(ok_f2, msg_f2)
+        async with aiosqlite.connect(self._db_path) as db:
+            row_f2 = await (await db.execute("SELECT status, delivered_robux, paused_at FROM orders WHERE ref_id = ?", ("#ORD-20261220-0902",))).fetchone()
+        self.assertEqual(row_f2, ("COMPLETED", 500, None))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
