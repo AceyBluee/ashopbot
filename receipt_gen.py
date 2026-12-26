@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 import io
 import json
 import os
+import re
 import time
 import httpx
 import numpy as np
@@ -806,6 +807,30 @@ def _draw_status_badge(
     star_col = (fg_color[0], fg_color[1], fg_color[2], 215)
     _draw_four_point_star(pd, star_cx, pill_h / 2, star_r, star_col)
     canvas.alpha_composite(pill, dest=(x0, y0))
+    return pill_w
+
+
+def _draw_promo_badge(
+    canvas: Image.Image,
+    right_x: int,
+    center_y: int,
+    text: str,
+) -> int:
+    font = _get_font("Outfit-Bold.ttf", 24)
+    tmp_draw = ImageDraw.Draw(canvas)
+    tw, _ = _text_size(tmp_draw, text, font)
+    pad_x = 28
+    pill_w = pad_x * 2 + tw
+    pill_h = 54
+    x0 = right_x - pill_w
+    y0 = center_y - pill_h // 2
+
+    pill = Image.new("RGBA", (pill_w + 2, pill_h + 2), (0, 0, 0, 0))
+    pd = ImageDraw.Draw(pill)
+    pd.rounded_rectangle([0, 0, pill_w, pill_h], radius=pill_h // 2, fill=(220, 38, 38, 255))
+    pd.text((pill_w // 2, pill_h // 2), text, font=font, fill=(255, 255, 255, 255), anchor="mm")
+    canvas.alpha_composite(pill, dest=(x0, y0))
+    return pill_w
 
 
 def _build_dynamic_frost_card(
@@ -899,8 +924,19 @@ def _render_receipt_sync(
     method: str = "PLUS",
     display_names: list[str | None] | None = None,
     order_date_str: str = "",
+    promo_tag: str = "",
+    bonus_robux: int = 0,
 ) -> io.BytesIO:
     is_giftcard = str(method or "PLUS").upper().strip() == "GIFTCARD"
+    promo_clean = (promo_tag or "").strip()
+    bonus_val = max(0, int(bonus_robux or 0))
+    has_promo = bool(promo_clean or bonus_val > 0)
+    if promo_clean.upper().startswith("XMAS"):
+        promo_pill_txt = "XMAS PROMO"
+    elif promo_clean:
+        promo_pill_txt = promo_clean.upper()[:18]
+    else:
+        promo_pill_txt = "PROMO BONUS"
     status_upper = status.upper().replace("-", "_").strip()
     is_hold = status_upper in ("ON_HOLD", "HOLD", "FAILED")
     is_completed = status_upper == "COMPLETED"
@@ -938,7 +974,9 @@ def _render_receipt_sync(
 
         # Header
         _draw_brand_logo(canvas, PAD_X, 40, target_h=68, shop_name=shop_name)
-        _draw_status_badge(canvas, W - PAD_X, 74, badge_txt, badge_bg, badge_fg)
+        status_w = _draw_status_badge(canvas, W - PAD_X, 74, badge_txt, badge_bg, badge_fg)
+        if has_promo:
+            _draw_promo_badge(canvas, W - PAD_X - status_w - 16, 74, promo_pill_txt)
 
         # Avatar + starry ring
         av_container_x = PAD_X
@@ -1038,7 +1076,20 @@ def _render_receipt_sync(
             draw.text((start_x + icon_sz + gap, val_cy), rbx_txt, font=f_val, fill=(15, 23, 42, 255), anchor="lm")
 
         f_cap = _get_font("Outfit-SemiBold.ttf", 21)
-        draw.text((left_cx, box_y1 - 34), "QUANTITY", font=f_cap, fill=(71, 85, 105, 255), anchor="mm")
+        if not is_giftcard and bonus_val > 0:
+            cap_txt = f"INCL. +{bonus_val:,} R$ BONUS"
+            cap_sz = 20
+            f_bcap = _get_font("Outfit-Bold.ttf", cap_sz)
+            max_cap_w = mid_x - col_x0 - 24
+            while cap_sz > 16:
+                cw, _ = _text_size(draw, cap_txt, f_bcap)
+                if cw <= max_cap_w:
+                    break
+                cap_sz -= 2
+                f_bcap = _get_font("Outfit-Bold.ttf", cap_sz)
+            draw.text((left_cx, box_y1 - 34), cap_txt, font=f_bcap, fill=(21, 128, 61, 255), anchor="mm")
+        else:
+            draw.text((left_cx, box_y1 - 34), "QUANTITY", font=f_cap, fill=(71, 85, 105, 255), anchor="mm")
 
         # Right half: Price value + PRICE
         right_cx = (mid_x + col_x1) // 2
@@ -1078,7 +1129,9 @@ def _render_receipt_sync(
 
         # Header
         _draw_brand_logo(canvas, PAD_X, 40, target_h=68, shop_name=shop_name)
-        _draw_status_badge(canvas, W - PAD_X, 74, badge_txt, badge_bg, badge_fg)
+        status_w = _draw_status_badge(canvas, W - PAD_X, 74, badge_txt, badge_bg, badge_fg)
+        if has_promo:
+            _draw_promo_badge(canvas, W - PAD_X - status_w - 16, 74, promo_pill_txt)
 
         draw = ImageDraw.Draw(canvas)
         f_ref = _get_font("JetBrainsMono-SemiBold.ttf", 27)
@@ -1147,16 +1200,30 @@ def _render_receipt_sync(
             outline_width=3,
         )
         draw = ImageDraw.Draw(canvas)
-        f_sum = _get_font("Outfit-ExtraBold.ttf", 30)
         tot_rbx = sum(a[1] for a in accounts)
         part1 = "TOTAL: "
         part2 = f"{tot_rbx:,} R$  •  {sale_price:,} MMK"
+        part3 = f"  (+{bonus_val:,} BONUS)" if bonus_val > 0 else ""
+        sum_size = 30
+        f_sum = _get_font("Outfit-ExtraBold.ttf", sum_size)
+        max_sum_w = (W - PAD_X * 2) - 48
+        while sum_size > 20:
+            w1, _ = _text_size(draw, part1, f_sum)
+            w2, _ = _text_size(draw, part2, f_sum)
+            w3, _ = _text_size(draw, part3, f_sum) if part3 else (0, 0)
+            if w1 + w2 + w3 <= max_sum_w:
+                break
+            sum_size -= 2
+            f_sum = _get_font("Outfit-ExtraBold.ttf", sum_size)
         w1, _ = _text_size(draw, part1, f_sum)
         w2, _ = _text_size(draw, part2, f_sum)
-        sx = (W - (w1 + w2)) // 2
+        w3, _ = _text_size(draw, part3, f_sum) if part3 else (0, 0)
+        sx = (W - (w1 + w2 + w3)) // 2
         sy = sum_y + summary_h // 2
         draw.text((sx, sy), part1, font=f_sum, fill=(43, 108, 176, 255), anchor="lm")
         draw.text((sx + w1, sy), part2, font=f_sum, fill=(15, 23, 42, 255), anchor="lm")
+        if part3:
+            draw.text((sx + w1 + w2, sy), part3, font=f_sum, fill=(21, 128, 61, 255), anchor="lm")
 
         footer_y = H - 84
 
@@ -1589,6 +1656,350 @@ async def generate_bf_voucher_image(
         )
 
 
+_BF_ICON_CACHE: OrderedDict[str, Image.Image] = OrderedDict()
+_BF_ICON_CACHE_MAX = 64
+
+
+def _load_bf_icon(slug: str) -> Image.Image | None:
+    """Loads a Blox Fruits icon (.webp/.png) from assets/bf_icons/ with bounded LRU cache."""
+    base_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "bf_icons")
+    clean = str(slug or "").strip().lower().replace("_", "-").replace(" ", "-")
+    clean = re.sub(r"[^a-z0-9\-]", "", clean)
+    candidates = [clean, "blox-fruits"] if clean and clean != "blox-fruits" else ["blox-fruits"]
+    for cand in candidates:
+        if cand in _BF_ICON_CACHE:
+            _BF_ICON_CACHE.move_to_end(cand)
+            return _BF_ICON_CACHE[cand]
+        for ext in (".webp", ".png"):
+            fp = os.path.join(base_dir, f"{cand}{ext}")
+            if os.path.isfile(fp):
+                try:
+                    img = Image.open(fp).convert("RGBA")
+                    _BF_ICON_CACHE[cand] = img
+                    if len(_BF_ICON_CACHE) > _BF_ICON_CACHE_MAX:
+                        _BF_ICON_CACHE.popitem(last=False)
+                    return img
+                except Exception:
+                    continue
+    return None
+
+
+def _fit_rgba_icon(img: Image.Image, box_px: int) -> Image.Image:
+    w, h = img.size
+    if w <= 0 or h <= 0:
+        return img
+    scale = min(box_px / w, box_px / h)
+    nw = max(1, int(round(w * scale)))
+    nh = max(1, int(round(h * scale)))
+    return img.resize((nw, nh), Image.Resampling.LANCZOS)
+
+
+def _render_bf_gp_receipt_sync(
+    ref_id: str,
+    item_label: str,
+    roblox_user: str,
+    robux_amount: int,
+    sale_price: int,
+    status: str = "PENDING",
+    censor: bool = False,
+    timestamp_str: str = "",
+    shop_name: str = "ASHOP",
+    item_icons: str = "",
+    avatar_bytes: bytes | None = None,
+    display_name: str | None = None,
+) -> io.BytesIO:
+    from config_db import MMT_TZ, censor_roblox_name
+
+    st_up = str(status or "PENDING").upper().replace("-", "_").strip()
+    is_hold = st_up in ("ON_HOLD", "HOLD", "FAILED")
+    if is_hold:
+        badge_bg, badge_fg = (254, 202, 202, 255), (127, 29, 29, 255)
+        badge_txt = "ORDER ON-HOLD"
+    elif st_up in ("COMPLETED", "DELIVERED", "DONE"):
+        badge_bg, badge_fg = (184, 235, 208, 255), (30, 86, 59, 255)
+        badge_txt = "ORDER COMPLETED"
+    elif "PARTIAL" in st_up:
+        badge_bg, badge_fg = (186, 230, 253, 255), (3, 105, 161, 255)
+        badge_txt = "PARTIAL DELIVERY"
+    else:
+        badge_bg, badge_fg = (253, 230, 138, 255), (120, 53, 15, 255)
+        badge_txt = "ORDER PENDING"
+
+    clean_ref = str(ref_id or "").strip()
+    if clean_ref and not clean_ref.startswith("#"):
+        clean_ref = f"#{clean_ref}"
+    if not timestamp_str:
+        timestamp_str = datetime.now(MMT_TZ).strftime("%d %b %Y • %H:%M")
+
+    base_label = (item_label or "Blox Fruits Gamepass").strip()
+    low_lbl = base_label.lower()
+    raw_slugs = [s.strip() for s in str(item_icons or "").split(",") if s.strip()]
+    if not raw_slugs:
+        raw_slugs = ["blox-fruits"]
+    is_gift_pass = (len(raw_slugs) == 1 and raw_slugs[0].lower() in ("blox-fruits", "blox-fruits-logo")) or ("gamepass gift" in low_lbl)
+    is_perm = "permanent" in low_lbl and "+" not in low_lbl
+    if len(raw_slugs) > 1:
+        kind_pill = "BF BUNDLE"
+        val_caption = "BUNDLE VALUE"
+    elif is_gift_pass:
+        kind_pill = "GIFT PASS"
+        val_caption = "GIFT VALUE"
+    elif is_perm:
+        kind_pill = "PERM FRUIT"
+        val_caption = "PERM VALUE"
+    else:
+        kind_pill = "GAMEPASS"
+        val_caption = "GAMEPASS VALUE"
+
+    raw_uname = (roblox_user or "N/A").strip().lstrip("@")
+    masked_uname = censor_roblox_name(raw_uname) if censor else raw_uname
+    handle_txt = f"@{masked_uname}" if raw_uname.upper() != "N/A" else "Target Account"
+    raw_dn = (display_name or "").strip()
+
+    W, H = 1500, 680
+    PAD_X = 52
+    CONTENT_R = W - PAD_X
+    DISCLAIMER = "In-game gift delivery voucher — confirms payment for the listed item(s)."
+
+    canvas = _build_dynamic_frost_card(W, H)
+    _draw_brand_logo(canvas, PAD_X, 40, target_h=68, shop_name=shop_name)
+    _draw_status_badge(canvas, CONTENT_R, 74, badge_txt, badge_bg, badge_fg)
+
+    # Left column: frosted icon showcase (276 x 276)
+    ico_x, ico_y, ico_box = PAD_X, 168, 276
+    _draw_glass_box(
+        canvas,
+        (ico_x, ico_y, ico_x + ico_box, ico_y + ico_box),
+        radius=36,
+        fill=(255, 255, 255, 236),
+        outline=(134, 182, 220, 255),
+        outline_width=3,
+        shadow=True,
+    )
+
+    loaded_icons: list[Image.Image] = []
+    for sl in raw_slugs:
+        im = _load_bf_icon(sl)
+        if im is not None:
+            loaded_icons.append(im)
+    if not loaded_icons:
+        fb_im = _load_bf_icon("blox-fruits")
+        if fb_im is not None:
+            loaded_icons.append(fb_im)
+
+    n_ico = len(loaded_icons)
+    if n_ico == 1:
+        fit = _fit_rgba_icon(loaded_icons[0], 216)
+        canvas.alpha_composite(fit, dest=(ico_x + (ico_box - fit.width) // 2, ico_y + (ico_box - fit.height) // 2))
+    elif n_ico == 2:
+        cell = 114
+        gap = 12
+        total_w = cell * 2 + gap
+        sx = ico_x + (ico_box - total_w) // 2
+        cy = ico_y + ico_box // 2
+        for idx in range(2):
+            fit = _fit_rgba_icon(loaded_icons[idx], cell)
+            cx = sx + idx * (cell + gap) + cell // 2
+            canvas.alpha_composite(fit, dest=(cx - fit.width // 2, cy - fit.height // 2))
+    elif n_ico >= 3:
+        cell = 108
+        gap = 14
+        grid_w = cell * 2 + gap
+        gx = ico_x + (ico_box - grid_w) // 2
+        gy = ico_y + (ico_box - grid_w) // 2
+        show_overflow = n_ico > 4
+        slots = 3 if show_overflow else min(4, n_ico)
+        for idx in range(slots):
+            r_i, c_i = divmod(idx, 2)
+            fit = _fit_rgba_icon(loaded_icons[idx], cell)
+            cx = (ico_x + ico_box // 2) if (n_ico == 3 and idx == 2) else (gx + c_i * (cell + gap) + cell // 2)
+            cy = gy + r_i * (cell + gap) + cell // 2
+            canvas.alpha_composite(fit, dest=(cx - fit.width // 2, cy - fit.height // 2))
+        if show_overflow:
+            extra_n = n_ico - 3
+            cx0 = gx + (cell + gap)
+            cy0 = gy + (cell + gap)
+            pill = Image.new("RGBA", (cell, cell), (0, 0, 0, 0))
+            pd = ImageDraw.Draw(pill)
+            pd.rounded_rectangle([8, 8, cell - 8, cell - 8], radius=24, fill=(224, 242, 254, 255), outline=(125, 211, 252, 255), width=2)
+            f_more = _get_font("Outfit-ExtraBold.ttf", 34)
+            pd.text((cell // 2, cell // 2), f"+{extra_n}", font=f_more, fill=(3, 105, 161, 255), anchor="mm")
+            canvas.alpha_composite(pill, dest=(cx0, cy0))
+
+    # Small category pill beneath icon box
+    draw = ImageDraw.Draw(canvas)
+    f_kp = _get_font("Outfit-Bold.ttf", 20)
+    kp_w, _ = _text_size(draw, kind_pill, f_kp)
+    kp_pw = kp_w + 42
+    kp_ph = 40
+    kp_x0 = ico_x + (ico_box - kp_pw) // 2
+    kp_y0 = ico_y + ico_box + 22
+    kp_layer = Image.new("RGBA", (kp_pw + 2, kp_ph + 2), (0, 0, 0, 0))
+    ImageDraw.Draw(kp_layer).rounded_rectangle([0, 0, kp_pw, kp_ph], radius=20, fill=(224, 242, 254, 255), outline=(125, 211, 252, 255), width=2)
+    ImageDraw.Draw(kp_layer).text((kp_pw // 2, kp_ph // 2), kind_pill, font=f_kp, fill=(3, 105, 161, 255), anchor="mm")
+    canvas.alpha_composite(kp_layer, dest=(kp_x0, kp_y0))
+
+    # Right column
+    col_x0 = ico_x + ico_box + 48
+    col_x1 = CONTENT_R
+    max_col_w = col_x1 - col_x0
+
+    # Target user row (small circular avatar + Display Name / @handle + right label)
+    av_sz = 56
+    av_img = _make_circular_avatar(avatar_bytes, size_px=av_sz, muted=is_hold)
+    av_y = 166
+    canvas.alpha_composite(av_img, dest=(col_x0, av_y))
+    draw = ImageDraw.Draw(canvas)
+    draw.ellipse([col_x0 - 2, av_y - 2, col_x0 + av_sz + 1, av_y + av_sz + 1], outline=(92, 118, 141, 255), width=2)
+
+    f_doc = _get_font("Outfit-Medium.ttf", 24)
+    doc_txt = "IN-GAME GIFT"
+    doc_w, _ = _text_size(draw, doc_txt, f_doc)
+    draw.text((col_x1, av_y + av_sz // 2), doc_txt, font=f_doc, fill=(54, 73, 94, 255), anchor="rm")
+
+    u_x = col_x0 + av_sz + 16
+    max_u_w = max_col_w - av_sz - 16 - doc_w - 20
+    if raw_dn and raw_dn.lower() != raw_uname.lower():
+        f_dn = _get_font("Outfit-ExtraBold.ttf", 28)
+        f_hd = _get_font("Outfit-SemiBold.ttf", 20)
+        draw.text((u_x, av_y + 18), _truncate_text(draw, raw_dn, f_dn, max_u_w), font=f_dn, fill=(36, 51, 66, 255), anchor="lm")
+        draw.text((u_x, av_y + 44), _truncate_text(draw, handle_txt, f_hd, max_u_w), font=f_hd, fill=(82, 101, 122, 255), anchor="lm")
+    else:
+        f_hd = _get_font("Outfit-ExtraBold.ttf", 32)
+        draw.text((u_x, av_y + av_sz // 2), _truncate_text(draw, handle_txt, f_hd, max_u_w), font=f_hd, fill=(36, 51, 66, 255), anchor="lm")
+
+    # Item Title
+    t_sz = 42
+    f_title = _get_font("Outfit-ExtraBold.ttf", t_sz)
+    while t_sz > 24:
+        tw, _ = _text_size(draw, base_label, f_title)
+        if tw <= max_col_w:
+            break
+        t_sz -= 2
+        f_title = _get_font("Outfit-ExtraBold.ttf", t_sz)
+    draw.text((col_x0, 260), _truncate_text(draw, base_label, f_title, max_col_w), font=f_title, fill=(15, 23, 42, 255), anchor="lm")
+
+    # Glass amount card (2 halves: Robux Value | MMK Price)
+    box_y0, box_y1 = 300, 464
+    _draw_glass_box(
+        canvas,
+        (col_x0, box_y0, col_x1, box_y1),
+        radius=32,
+        fill=(255, 255, 255, 224),
+        outline=(255, 255, 255, 255),
+        outline_width=3,
+        shadow=True,
+    )
+    draw = ImageDraw.Draw(canvas)
+    mid_x = (col_x0 + col_x1) // 2
+    _draw_dashed_line(draw, (mid_x, box_y0 + 30), (mid_x, box_y1 - 30), color=(148, 163, 184, 255), width=4, dash_len=10, gap_len=8)
+
+    # Left half: Robux icon + R$ value
+    left_cx = (col_x0 + mid_x) // 2
+    rbx_txt = f"{int(robux_amount or 0):,} R$"
+    val_size = 54
+    f_val = _get_font("Outfit-ExtraBold.ttf", val_size)
+    icon_sz = 52
+    gap = 14
+    while val_size > 32:
+        tw, _ = _text_size(draw, rbx_txt, f_val)
+        if tw + icon_sz + gap <= (mid_x - col_x0 - 44):
+            break
+        val_size -= 4
+        f_val = _get_font("Outfit-ExtraBold.ttf", val_size)
+    tw, _ = _text_size(draw, rbx_txt, f_val)
+    total_w = icon_sz + gap + tw
+    start_x = left_cx - total_w // 2
+    val_cy = box_y0 + 64
+    rbx_icon = _get_robux_icon(icon_sz)
+    if rbx_icon is not None:
+        canvas.alpha_composite(rbx_icon, dest=(start_x, val_cy - icon_sz // 2))
+    draw = ImageDraw.Draw(canvas)
+    draw.text((start_x + icon_sz + gap, val_cy), rbx_txt, font=f_val, fill=(15, 23, 42, 255), anchor="lm")
+
+    f_cap = _get_font("Outfit-SemiBold.ttf", 21)
+    draw.text((left_cx, box_y1 - 34), val_caption, font=f_cap, fill=(71, 85, 105, 255), anchor="mm")
+
+    # Right half: MMK price
+    right_cx = (mid_x + col_x1) // 2
+    price_txt = f"{int(sale_price or 0):,} MMK"
+    p_size = 54
+    f_pval = _get_font("Outfit-ExtraBold.ttf", p_size)
+    while p_size > 30:
+        pw, _ = _text_size(draw, price_txt, f_pval)
+        if pw <= (col_x1 - mid_x - 40):
+            break
+        p_size -= 4
+        f_pval = _get_font("Outfit-ExtraBold.ttf", p_size)
+    draw.text((right_cx, val_cy), price_txt, font=f_pval, fill=(15, 23, 42, 255), anchor="mm")
+    draw.text((right_cx, box_y1 - 34), "PRICE", font=f_cap, fill=(71, 85, 105, 255), anchor="mm")
+
+    # Ref + date line
+    f_ref = _get_font("JetBrainsMono-SemiBold.ttf", 26)
+    draw.text((col_x0 + 4, 508), f"REF: {clean_ref or 'N/A'}", font=f_ref, fill=(30, 41, 59, 255), anchor="lm")
+    if timestamp_str:
+        f_dt = _get_font("Outfit-Medium.ttf", 24)
+        draw.text((col_x1 - 4, 508), timestamp_str, font=f_dt, fill=(71, 85, 105, 255), anchor="rm")
+
+    footer_y = H - 84
+    _draw_dashed_line(
+        draw,
+        (PAD_X, footer_y),
+        (CONTENT_R, footer_y),
+        color=(125, 168, 206, 155),
+        width=4,
+        dash_len=12,
+        gap_len=10,
+    )
+    f_disc = _get_font("Outfit-Medium.ttf", 22)
+    draw.text((W // 2, footer_y + 40), f"{DISCLAIMER}  •  {shop_name.upper()}", font=f_disc, fill=(30, 41, 59, 255), anchor="mm")
+
+    out_io = io.BytesIO()
+    canvas.save(out_io, format="PNG", compress_level=1)
+    out_io.seek(0)
+    return out_io
+
+
+async def generate_bf_gp_receipt_image(
+    ref_id: str,
+    item_label: str,
+    roblox_user: str,
+    robux_amount: int,
+    sale_price: int,
+    status: str = "PENDING",
+    censor: bool = False,
+    timestamp_str: str = "",
+    shop_name: str = "ASHOP",
+    item_icons: str = "",
+) -> io.BytesIO:
+    """Renders a Blox Fruits Gamepass / Perm Fruit / Gift Pass PNG receipt with item icon(s) + avatar."""
+    uname_clean = str(roblox_user or "").strip().lstrip("@")
+    avatar_bytes: bytes | None = None
+    display_name: str | None = None
+    if uname_clean and uname_clean.upper() not in ("N/A", "GIFT_CARD"):
+        av_res, display_name = await asyncio.gather(
+            fetch_roblox_avatar_bytes_with_error(uname_clean),
+            get_roblox_display_name(uname_clean),
+        )
+        avatar_bytes = av_res[0]
+    async with _RENDER_SEMAPHORE:
+        return await asyncio.to_thread(
+            _render_bf_gp_receipt_sync,
+            ref_id,
+            item_label,
+            roblox_user,
+            robux_amount,
+            sale_price,
+            status,
+            censor,
+            timestamp_str,
+            shop_name,
+            item_icons,
+            avatar_bytes,
+            display_name,
+        )
+
+
 async def generate_order_receipt_image(
     ref_id: str,
     roblox_user: str,
@@ -1603,6 +2014,10 @@ async def generate_order_receipt_image(
     timestamp_str: str = "",
     bf_title: str = "",
     warranty_label: str = "",
+    item_label: str = "",
+    item_icons: str = "",
+    promo_tag: str = "",
+    bonus_robux: int = 0,
 ) -> io.BytesIO:
     """Renders high-craft 2x receipt card using pure Pillow + baked templates."""
     method_up = str(method or "PLUS").upper().strip()
@@ -1633,6 +2048,19 @@ async def generate_order_receipt_image(
             status=v_status,
             timestamp_str=timestamp_str,
             shop_name=shop_name,
+        )
+    if method_up == "BF_GAMEPASS":
+        return await generate_bf_gp_receipt_image(
+            ref_id=ref_id,
+            item_label=item_label or bf_title or "Blox Fruits Gamepass",
+            roblox_user=roblox_user or "N/A",
+            robux_amount=int(robux_amount or 0),
+            sale_price=int(sale_price or 0),
+            status=status,
+            censor=censor,
+            timestamp_str=timestamp_str,
+            shop_name=shop_name,
+            item_icons=item_icons,
         )
     accounts = _parse_accounts_list(roblox_user, robux_amount)
     results = await asyncio.gather(*(fetch_roblox_avatar_bytes_with_error(u) for u, _ in accounts))
@@ -1666,6 +2094,8 @@ async def generate_order_receipt_image(
             method,
             list(display_names),
             order_date_str,
+            promo_tag,
+            bonus_robux,
         )
 
 

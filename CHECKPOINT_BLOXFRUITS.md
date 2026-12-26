@@ -1,39 +1,31 @@
-# Blox Fruits 1-of-1 Vault Implementation — Live Progress Checkpoint
+# Blox Fruits Vault & Gamepasses — Live Checkpoint (2026-12-26)
 
-> Updated `2026-12-20`. Full design spec in [plan.md](file:///c:/Users/HP/OneDrive/Desktop/Ashopbottest/plan.md).
+> Full design spec in [plan.md](file:///c:/Users/HP/OneDrive/Desktop/Ashopbottest/plan.md). Overall app status in [HANDOFF.md](file:///c:/Users/HP/OneDrive/Desktop/Ashopbottest/HANDOFF.md).
 
-## Current Status: PHASES 1–4 COMPLETE & DEPLOYED TO STAGING
+## 1. Finished & Verified (Live on Staging Only)
+- **Phases 1–4 — 1-of-1 Account Vault:**
+  - `bshop_client.py` (nested `{"account": ...}` unwrap, idempotent mutations, `max_retries=0` on non-idempotent POSTs), wholesale/credential stripping, `bf_vault_filters.py` server-side search/facet filters.
+  - **110+ WebP icons** + official Blox Fruits logo synced in Mini App (`bfAssets.ts`, `BfItemIcon`).
+  - 3-tier warranties (`none` 0% / `basic_24h` +10% / `full_7d` +30%), 15-min holds (max 2 accounts/checkout), Path A instant wallet buy + auto-refund (`CHECKOUT_BF_FAILED_REFUND`), Path B KPay approval purchase + 1-tap admin refund button (`ma_bf_refund_wallet:`).
+  - `bf_delivery.py` DM credential delivery + owner-only in-app credential vault on `GET /api/miniapp/orders/{id}` (zero credentials in PNGs, TSVs, or group logs).
+- **Phases B & C — Perm Fruits & Gamepasses:**
+  - Full catalog (`bf_gamepasses.py`, `BloxFruitsGamepassPage.tsx`), `BF_GAMEPASS` order method, configurable Ks/R$ rate (`/setbfgprate`), unified Add-to-Cart flow, fulfillment cards & receipts.
+- **Web, Guest & Dark Mode Compatibility:**
+  - Works in Light and OLED Dark mode; `/api/miniapp/blox-fruits/*` supports guest browsing in standalone browsers (login required at checkout).
+  - Web-only buyers safely skip Telegram DM sends while still getting credentials in their Order Detail vault + in-app Notification Inbox.
+- **Dry-Run Safety:** `BSHOP_DRY_RUN_PURCHASES=1` supported for testing holds/purchases on staging without spending real BShop balance.
+- **Tests Passed:** `test_bloxfruits_v1` + `test_bf_gamepasses` (part of **57/57 passing** backend tests), Mini App `npx tsc --noEmit` (`0` errors) + staging build OK.
 
-### Completed & Verified
-- **Phase 0 (Live BShop Schema Verified):**
-  - Inspected `GET /api/wholesale/blox-fruits/facets`, `GET /api/wholesale/blox-fruits/accounts?page=1&page_size=1`, and `GET /api/wholesale/blox-fruits/accounts/329`.
-  - Found & fixed real schema wrappers: `bshop_bf_get_account` now unwraps `{"account": {...}}`; `get_bf_facets` strips wholesale `price_range`; `list_bf_accounts` passes `params=params`; `normalize_bf_account` strips `price_mmk`, `discount_percent`, `cost_price`, `wholesale_price_mmk`, `credentials` and maps nested `inventory`, `reservation`, and `valuation`.
-  - Confirmed **no BShop Gift Card wholesale API exists** (all candidate endpoints returned 404).
-- **Phase 1 (Backend Core):**
-  - `bshop_client.py` (12 `bshop_bf_*` functions, idempotency enforcement, `max_retries=0` on non-idempotent POSTs, nested unwrap on facets & account detail).
-  - `config_db.py` (`orders.bf_*`/`warranty_*`, `miniapp_checkouts.bf_hold_*`, `bf_markup_mmk`, wallet idempotency, hold release in `expire_stale_miniapp_checkouts`).
-  - `receipt_gen.py` (vouch-safe BF voucher rendering, multi-code gift card voucher rendering, zero credentials printed).
-- **Phase 2 (APIs & CRM):**
-  - `miniapp_api.py` (TTL caches, `normalize_bf_account`, 3-tier warranties `none` 0% / `basic_24h` +10% / `full_7d` +30%, `/blox-fruits/{facets,values,accounts,accounts/{id}}`, Path A wallet instant buy & auto-refund, Path B 15-min holds with atomic rollback & max 2 accounts, owner-only `bf_credentials` on `GET /orders/{id}` only).
-  - `orders_crm.py` & `main.py` (`BLOXFRUIT` approval/rejection/hold release, `ma_bf_refund_wallet:`, `/setbfmarkup`, stats/table/search support, null-safe `o_cust` guards).
-- **Phase 3 (Icon Pack):**
-  - `scripts/optimize_bf_icons.py --from-vps` synced **110 unique WebP icons** into `C:\ashopmyanmar\ashop-miniapp\public\assets\bloxfruits\` and generated `src/lib/bfAssets.ts`.
-  - Created `src/components/BfItemIcon.tsx` (lazy WebP + remote HTTPS fallback + neutral initials).
-- **Phase 4 (Mini App Frontend + Staging Deploy):**
-  - Built `src/pages/BloxFruitsVaultPage.tsx` and `src/components/BloxFruitDetailSheet.tsx` (light mode `#FFFFFF`/`#F4F5F7`/`#111111`/`#0284C7`, EN + Burmese, `toLocaleString()`, `page`/`page_size` pagination, 3-tier warranty default `basic_24h`).
-  - Wired into `App.tsx` (with `React.lazy` + `Suspense`), `HomeTab.tsx`, `CatalogTab.tsx`, `CartTab.tsx`, `CheckoutSetupPage.tsx`, `CheckoutModal.tsx`, `OrderDetailSheet.tsx`, `OrdersTab.tsx`, `ProductArtwork.tsx`.
-  - Frontend verification: `npx tsc --noEmit` (0 errors), `VITE_API_BASE=https://staging-api.ashopmyanmar.com npm run build` (1.72s, `index.js` 116.27 kB gzip, `index.css` 9.02 kB gzip).
-  - Deployed to **staging only**:
-    - Backend: `.\deploy.ps1 -Env staging` → pre-deploy backup `/home/ashop/ashopbot-staging/backups/pre_deploy_20261220_071853.db` (`217,088` bytes), `ashop-bot-staging` active, `https://staging-api.ashopmyanmar.com/api/health` → `{"status":"ok","db":"connected"}`, `/api/miniapp/blox-fruits/facets` → `401` unauthenticated.
-    - Frontend: deployed to `/home/ashop/ashop-miniapp-staging`, `https://staging-app.ashopmyanmar.com/` → `HTTP/1.1 200 OK` (`1,110` bytes).
-- **Tests (All Green):**
-  - `python -m py_compile` on all 8 backend modules: exit 0
-  - `tests.test_miniapp_v3`: 8/8 OK
-  - `tests.test_bloxfruits_v1`: 6/6 OK
-  - `tests.test_security_and_timing`: 8/8 OK
-  - `tests/test_kpay_ocr.py`: 13/13 OK
+## 2. Waiting on Testing or Setup
+- **Staging BShop key:** staging `.env` currently holds a read-only `BSHOP_WHOLESALE_KEY` (no `SECRET`) so browsing the live catalog is safe without real purchases. To test checkout/delivery on staging, either turn on `BSHOP_DRY_RUN_PURCHASES=1` or request a BShop staging sandbox key/secret.
+- **Hands-on staging walkthrough:** Acey to test 1-of-1 account cart/hold/checkout + Perm Fruit/Gamepass checkout on `https://staging-app.ashopmyanmar.com` (both inside Telegram and in a normal browser).
 
-### Open Items Before Production Promotion
-- **BShop Staging API Key (`401`):** `staging-api.bshopmyanmar.com` returned `401 INVALID_WHOLESALE_API_KEY` when called with the production key. Staging `.env` needs a valid BShop staging key from the BShop owner before live Blox Fruits browsing/sandbox holds can be tested on staging.
-- **Final `bf_markup_mmk`** decision (currently `0`, configurable anytime via `/setbfmarkup <mmk>`).
-- **User testing on staging** → explicit approval before promoting backend or frontend to production.
+## 3. Important Things to Know (Plain English)
+- Buyers never see wholesale prices (`price_mmk`, `discount_percent`, `price_range`).
+- Passwords/credentials never appear in receipt images, group alerts, TSV exports, or order lists — only in the buyer's own Order Detail view (and private Telegram DM if linked).
+- `bf_markup_mmk` defaults to `0` Ks on top of BShop price until you change it with `/setbfmarkup <mmk>`.
+
+## 4. Next Steps to Ship to Production
+1. Test a dry-run (or sandbox) 1-of-1 account order and a `BF_GAMEPASS` order on staging.
+2. Confirm your desired `/setbfmarkup` and `/setbfgprate` values.
+3. Promote to production alongside the Mini App + Web Auth release (prod `.env` already has `BSHOP_API_BASE`, `KEY`, and `SECRET`).

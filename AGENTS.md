@@ -93,3 +93,12 @@ $env:VITE_API_BASE="https://staging-api.ashopmyanmar.com"; npm run build
 - Secrets only in `.env` (local/VPS) and GitHub Actions secrets (`CLOUDFLARE_API_TOKEN`). Never commit, log, echo, or paste them into docs/chat logs.
 - `BSHOP_WHOLESALE_SECRET` is server‑only and sent only on mutating BShop calls.
 - Real KPay receipts, sales exports (`*.tsv`), and DBs are personal data — keep them gitignored.
+
+## Working style (owner is not a coder/designer)
+- **Self-verify before finishing:** Always run the relevant checks (`py_compile`, unit tests, `npx tsc --noEmit`, build) and for UI changes check the actual rendered screen/mobile layout (360–430 px). Fix errors before reporting back; never claim something works without verifying it.
+- **Flag what I might miss:** After finishing a task or reviewing code, briefly call out in plain English (no jargon):
+  - Any bugs, security, or money/double-spend risks
+  - UX/design issues (clutter, confusing labels, Burmese text wrapping, mobile tap targets, loading/error states)
+  - 1–3 simple suggestions that would noticeably improve the app or website
+- **Plain English:** Explain trade-offs simply. Give a clear recommendation when asking me to decide.
+- **Context hygiene:** When a chat gets long or a milestone wraps up, remind me to start a new chat and update `HANDOFF.md` (and `CHECKPOINT_BLOXFRUITS.md` when working on Blox Fruits) with a short handoff summary so I can continue cleanly without wasting usage.

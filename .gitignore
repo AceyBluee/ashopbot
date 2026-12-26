@@ -12,6 +12,7 @@
 *.bak
 *.tar.gz
 backups/
+receipt_staging/
 
 # ── Python cache ───────────────────────────────────────
 __pycache__/

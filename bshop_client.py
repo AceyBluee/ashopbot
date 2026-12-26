@@ -1,7 +1,10 @@
 import asyncio
+import datetime
 import json
+import logging
 import os
 import random
+import time
 from typing import Any
 
 from urllib.parse import quote as _url_quote
@@ -9,6 +12,8 @@ from urllib.parse import quote as _url_quote
 import httpx
 
 from config_db import BSHOP_API_BASE, BSHOP_WHOLESALE_KEY, BSHOP_WHOLESALE_SECRET
+
+logger = logging.getLogger(__name__)
 
 _bshop_http_client: httpx.AsyncClient | None = None
 _last_rate_limit: dict[str, Any] | None = None
@@ -808,6 +813,16 @@ async def bshop_bf_create_hold(
     client: httpx.AsyncClient | None = None,
 ) -> BShopResult:
     """POST /api/wholesale/blox-fruits/holds (15-minute reservation, requires secret)."""
+    if os.getenv("BSHOP_DRY_RUN_PURCHASES", "0").strip() == "1":
+        logger.warning("[BF DRY RUN] simulated bshop_bf_create_hold for account_id=%s", account_id)
+        ts = int(time.time())
+        return BShopResult({
+            "hold_id": f"DRY-HOLD-{int(account_id)}-{ts}",
+            "account_id": int(account_id),
+            "expires_at": (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=15)).isoformat(),
+            "status": "held",
+            "dry_run": True,
+        })
     return await _request(
         "POST",
         "/api/wholesale/blox-fruits/holds",
@@ -830,6 +845,14 @@ async def bshop_bf_release_hold(
     client: httpx.AsyncClient | None = None,
 ) -> BShopResult:
     """DELETE /api/wholesale/blox-fruits/holds/{account_id} (requires secret)."""
+    if os.getenv("BSHOP_DRY_RUN_PURCHASES", "0").strip() == "1":
+        logger.warning("[BF DRY RUN] simulated bshop_bf_release_hold for account_id=%s", account_id)
+        return BShopResult({
+            "released": True,
+            "account_id": int(account_id),
+            "hold_id": f"DRY-HOLD-{int(account_id)}",
+            "dry_run": True,
+        })
     return await _request(
         "DELETE",
         f"/api/wholesale/blox-fruits/holds/{int(account_id)}",
@@ -855,6 +878,21 @@ async def bshop_bf_create_order(
     clean_idem = (idempotency_key or "").strip()
     if not clean_idem:
         raise ValueError("idempotency_key is required for Blox Fruits orders.")
+    if os.getenv("BSHOP_DRY_RUN_PURCHASES", "0").strip() == "1":
+        logger.warning("[BF DRY RUN] simulated bshop_bf_create_order for account_id=%s", account_id)
+        ts = int(time.time())
+        order_no = f"DRY-BF-{int(account_id)}-{ts}"
+        return BShopResult({
+            "order_number": order_no,
+            "supplier_order_number": order_no,
+            "status": "completed",
+            "credentials": {
+                "username": f"staging_demo_{int(account_id)}",
+                "password": "DemoPass#StagingOnly",
+                "note": "STAGING DRY-RUN — Simulated test order (no real BShop charge)",
+            },
+            "dry_run": True,
+        })
     body: dict[str, Any] = {"account_id": int(account_id)}
     if (notes or "").strip():
         body["notes"] = notes.strip()

@@ -92,6 +92,7 @@ class TestBloxFruitsV1(unittest.IsolatedAsyncioTestCase):
         with miniapp_api._bf_cache_lock:
             miniapp_api._bf_facets_cache = None
             miniapp_api._bf_values_cache = None
+            miniapp_api._bf_catalog_cache.clear()
             miniapp_api._bf_list_cache.clear()
             miniapp_api._bf_detail_cache.clear()
         await config_db.init_db()
@@ -130,20 +131,20 @@ class TestBloxFruitsV1(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(acc["account_id"], 444)
         self.assertNotIn("account", acc)
 
+        class _Req:
+            headers = {}
+            client = None
+
         fake_facets = AsyncMock(return_value={"total_active": 164, "races": [{"value": "Human", "count": 140}], "price_range": {"min": 2125, "max": 27625}})
         with patch.object(miniapp_api, "is_bshop_configured", return_value=True), \
              patch.object(miniapp_api, "bshop_bf_get_facets", fake_facets):
-            res = await miniapp_api.get_bf_facets(user=self.buyer)
+            res = await miniapp_api.get_bf_facets(request=_Req(), user=self.buyer)
         self.assertEqual(res["total_active"], 164)
         self.assertNotIn("price_range", res)
 
-    async def test_03_list_bf_accounts_passes_params_dict(self):
-        seen = {}
-
+    async def test_03_list_bf_accounts_filters_and_strips_wholesale(self):
         async def _fake_list(params=None, **kwargs):
-            seen["params"] = params
-            seen["kwargs"] = kwargs
-            return {"accounts": [_sample_bshop_account(329)], "total": 1, "page": 2, "page_size": 10, "total_pages": 1}
+            return {"accounts": [_sample_bshop_account(329)], "total": 1, "page": 1, "page_size": 50, "total_pages": 1}
 
         class _Req:
             headers = {}
@@ -152,26 +153,37 @@ class TestBloxFruitsV1(unittest.IsolatedAsyncioTestCase):
              patch.object(miniapp_api, "bshop_bf_list_accounts", side_effect=_fake_list):
             res = await miniapp_api.list_bf_accounts(
                 request=_Req(),
-                page=2,
+                page=1,
                 page_size=10,
-                search="Kitsune",
-                account_type="",
+                search="",
+                q="Kitsune",
+                account_type="god_cdk",
+                sea="3",
+                min_level=2550,
                 race="Human",
                 fruit="",
+                eaten_fruit="",
+                stored_fruit="Kitsune",
+                item="cdk",
                 fighting_style="",
                 weapon="",
                 v4_full_gear=None,
-                sort="price_asc",
+                sort="featured",
                 min_price=None,
                 max_price=None,
                 user=self.buyer,
             )
-        self.assertEqual(seen["params"]["page"], 2)
-        self.assertEqual(seen["params"]["q"], "Kitsune")
-        self.assertEqual(seen["params"]["race"], "Human")
-        self.assertEqual(seen["kwargs"], {})
-        self.assertEqual(len(res["accounts"]), 1)
-        self.assertNotIn("price_mmk", res["accounts"][0])
+        self.assertEqual(res["total"], 1)
+        self.assertEqual(len(res["items"]), 1)
+        self.assertNotIn("accounts", res)
+        self.assertFalse(res["has_more"])
+        self.assertIn("facet_counts", res)
+        card = res["items"][0]
+        self.assertEqual(card["hero_item"], "Kitsune")
+        for bloated in ("inventory", "valuation", "highlights", "warranty_options"):
+            self.assertNotIn(bloated, card)
+        for bad in ("price_mmk", "discount_percent", "cost_price", "credentials"):
+            self.assertNotIn(bad, card)
 
     async def test_04_checkout_rejects_over_2_and_rolls_back_partial_holds(self):
         # >2 accounts rejected
@@ -290,6 +302,161 @@ class TestBloxFruitsV1(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(HTTPException) as ctx_other:
             await miniapp_api.get_miniapp_order_detail("#ORD-20261220-7777", user=self.other)
         self.assertIn(ctx_other.exception.status_code, (403, 404))
+
+    async def test_07_dry_run_simulates_hold_release_purchase_without_http(self):
+        fake_req = AsyncMock(side_effect=AssertionError("HTTP must NOT be called in dry-run mode"))
+        with patch.dict(os.environ, {"BSHOP_DRY_RUN_PURCHASES": "1"}), \
+             patch.object(bshop_client, "_request", fake_req):
+            h = await bshop_client.bshop_bf_create_hold(329)
+            self.assertTrue(h.get("dry_run"))
+            self.assertTrue(str(h.get("hold_id")).startswith("DRY-HOLD-329-"))
+            rel = await bshop_client.bshop_bf_release_hold(329)
+            self.assertTrue(rel.get("dry_run"))
+            self.assertTrue(rel.get("released"))
+            ord_res = await bshop_client.bshop_bf_create_order(329, idempotency_key="dry-idem-1")
+            self.assertTrue(ord_res.get("dry_run"))
+            self.assertEqual(ord_res.get("status"), "completed")
+            self.assertIn("STAGING DRY-RUN", ord_res["credentials"]["note"])
+        self.assertEqual(fake_req.await_count, 0)
+
+    def test_08_vault_filters_and_featured_sort(self):
+        import bf_vault_filters
+        myth_rich = miniapp_api.normalize_bf_account(_sample_bshop_account(1, retail_mmk=40000, wholesale_mmk=34000), 0)
+        cheap_empty_raw = _sample_bshop_account(2, retail_mmk=5000, wholesale_mmk=4250)
+        cheap_empty_raw["account_type"] = "LEVELED"
+        cheap_empty_raw["inventory"] = {
+            "level": 1200, "sea": 2, "race": "Shark", "race_stage": "V1",
+            "equipped_fruit": "Spike", "stored_fruits": [], "perm_fruits": [],
+            "fighting_styles": ["Combat"], "swords": ["Katana"], "guns": [],
+            "accessories": [], "materials": [], "gamepasses": [],
+        }
+        cheap_empty = miniapp_api.normalize_bf_account(cheap_empty_raw, 0)
+
+        # Featured ranks myth_rich ahead of cheap_empty
+        ranked, facets = bf_vault_filters.filter_and_sort_bf_accounts([cheap_empty, myth_rich], {"sort": "featured"})
+        self.assertEqual([a["account_id"] for a in ranked], [1, 2])
+        self.assertEqual(facets["total_available"], 2)
+        self.assertEqual(myth_rich["hero_item"], "Kitsune")
+        self.assertLessEqual(len(myth_rich["highlight_items"]), 5)
+
+        # Sea filter
+        sea2, _ = bf_vault_filters.filter_and_sort_bf_accounts([cheap_empty, myth_rich], {"sea": "2"})
+        self.assertEqual([a["account_id"] for a in sea2], [2])
+
+        # Min level filter
+        hi_lvl, _ = bf_vault_filters.filter_and_sort_bf_accounts([cheap_empty, myth_rich], {"min_level": 2550})
+        self.assertEqual([a["account_id"] for a in hi_lvl], [1])
+
+        # Race filter
+        sharks, _ = bf_vault_filters.filter_and_sort_bf_accounts([cheap_empty, myth_rich], {"race": "Shark"})
+        self.assertEqual([a["account_id"] for a in sharks], [2])
+
+        # Eaten vs stored fruit filter
+        eaten_flame, _ = bf_vault_filters.filter_and_sort_bf_accounts([cheap_empty, myth_rich], {"eaten_fruit": "Flame"})
+        self.assertEqual([a["account_id"] for a in eaten_flame], [1])
+        stored_kit, _ = bf_vault_filters.filter_and_sort_bf_accounts([cheap_empty, myth_rich], {"stored_fruit": "Kitsune"})
+        self.assertEqual([a["account_id"] for a in stored_kit], [1])
+
+        # Alias item filter (cdk <-> Cursed Dual Katana)
+        cdk_hits, _ = bf_vault_filters.filter_and_sort_bf_accounts([cheap_empty, myth_rich], {"item": "cdk"})
+        self.assertEqual([a["account_id"] for a in cdk_hits], [1])
+
+        # Account type filter
+        god_hits, _ = bf_vault_filters.filter_and_sort_bf_accounts([cheap_empty, myth_rich], {"account_type": "god_cdk"})
+        self.assertEqual([a["account_id"] for a in god_hits], [1])
+
+        # Free-text query
+        q_hits, _ = bf_vault_filters.filter_and_sort_bf_accounts([cheap_empty, myth_rich], {"q": "katana"})
+        self.assertEqual({a["account_id"] for a in q_hits}, {1, 2})
+
+        # Sort price_desc & price_asc
+        p_asc, _ = bf_vault_filters.filter_and_sort_bf_accounts([myth_rich, cheap_empty], {"sort": "price_asc"})
+        self.assertEqual([a["account_id"] for a in p_asc], [2, 1])
+        p_desc, _ = bf_vault_filters.filter_and_sort_bf_accounts([cheap_empty, myth_rich], {"sort": "price_desc"})
+        self.assertEqual([a["account_id"] for a in p_desc], [1, 2])
+
+    async def test_09_send_bf_credentials_dm_spoiler_and_html_escape(self):
+        import bf_delivery
+        fake_bot = AsyncMock()
+        ok = await bf_delivery.send_bf_credentials_dm(
+            fake_bot,
+            tg_user_id=9001001,
+            order={
+                "ref_id": "#ORD-20261220-8888",
+                "bf_title": "Lv.2800 God CDK · Kitsune",
+                "bf_account_code": "BF-329",
+                "warranty_tier": "basic_24h",
+                "warranty_expires_at": "2026-12-21T14:30:00+06:30",
+            },
+            credentials={"username": "user_<test>", "password": 'Pass<1>&"2'},
+            miniapp_url="https://staging-app.ashopmyanmar.com",
+        )
+        self.assertTrue(ok)
+        fake_bot.send_message.assert_awaited_once()
+        call_kw = fake_bot.send_message.call_args.kwargs
+        self.assertEqual(call_kw["chat_id"], 9001001)
+        self.assertEqual(call_kw["parse_mode"], "HTML")
+        txt = call_kw["text"]
+        self.assertIn("<tg-spoiler><code>user_&lt;test&gt;</code></tg-spoiler>", txt)
+        self.assertIn("<tg-spoiler><code>Pass&lt;1&gt;&amp;&quot;2</code></tg-spoiler>", txt)
+        self.assertNotIn("Pass<1>&\"2", txt)
+
+        # Graceful failure when bot DM fails (e.g. blocked by user)
+        fail_bot = AsyncMock()
+        fail_bot.send_message.side_effect = RuntimeError("Forbidden: bot blocked")
+        ok_fail = await bf_delivery.send_bf_credentials_dm(
+            fail_bot,
+            tg_user_id=9001001,
+            order={"ref_id": "#ORD-20261220-8888"},
+            credentials={"username": "u", "password": "secret_password_123"},
+        )
+        self.assertFalse(ok_fail)
+
+    async def test_10_bf_receipt_png_valid_and_no_credentials(self):
+        import io
+        from PIL import Image
+        import receipt_gen
+        buf = await receipt_gen.generate_order_receipt_image(
+            ref_id="#ORD-20261220-8888",
+            roblox_user="BF-329",
+            robux_amount=1,
+            sale_price=38500,
+            status="COMPLETED",
+            method="BLOXFRUIT",
+            bf_title="Lv.2800 God CDK · Kitsune",
+            warranty_label="24h Basic Protection (+10%)",
+        )
+        data = buf.getvalue()
+        self.assertTrue(data.startswith(b"\x89PNG"))
+        self.assertNotIn(b"secret_password", data)
+        with Image.open(io.BytesIO(data)) as im:
+            self.assertGreater(im.width, 500)
+            self.assertGreater(im.height, 300)
+
+    def test_11_invalidate_bf_catalog_cache(self):
+        with miniapp_api._bf_cache_lock:
+            miniapp_api._bf_catalog_cache[0] = ([{"account_id": 1}], 100.0)
+            miniapp_api._bf_facets_cache = ({"total_active": 1}, 100.0)
+            miniapp_api._bf_detail_cache[1] = ({"_m": 0, "data": {"account_id": 1}}, 100.0)
+            miniapp_api._bf_detail_cache[2] = ({"_m": 0, "data": {"account_id": 2}}, 100.0)
+
+        # Targeted invalidation clears catalog, facets, and ONLY target detail entry
+        miniapp_api.invalidate_bf_catalog_cache(1)
+        with miniapp_api._bf_cache_lock:
+            self.assertEqual(len(miniapp_api._bf_catalog_cache), 0)
+            self.assertIsNone(miniapp_api._bf_facets_cache)
+            self.assertNotIn(1, miniapp_api._bf_detail_cache)
+            self.assertIn(2, miniapp_api._bf_detail_cache)
+
+        # Full invalidation clears remaining detail entries too
+        with miniapp_api._bf_cache_lock:
+            miniapp_api._bf_catalog_cache[0] = ([{"account_id": 2}], 100.0)
+            miniapp_api._bf_facets_cache = ({"total_active": 1}, 100.0)
+        miniapp_api.invalidate_bf_catalog_cache()
+        with miniapp_api._bf_cache_lock:
+            self.assertEqual(len(miniapp_api._bf_catalog_cache), 0)
+            self.assertIsNone(miniapp_api._bf_facets_cache)
+            self.assertEqual(len(miniapp_api._bf_detail_cache), 0)
 
 
 if __name__ == "__main__":

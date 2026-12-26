@@ -1,41 +1,57 @@
-# HANDOFF.md — Live Snapshot (2026-12-20)
+# HANDOFF.md — Live Snapshot (2026-12-26)
 
 ## Live Environments
 | Component | Production | Staging |
 |---|---|---|
-| Bot service | `ashop-bot` (`@ashopautobot`, port `8000`) — **ACTIVE, latest code** | `ashop-bot-staging` (`@ashoptestbot`, port `8002`) — **ACTIVE, latest code** |
-| API URL | `https://api.ashopmyanmar.com` (`/api/health` ok) | `https://staging-api.ashopmyanmar.com` (`/api/health` ok) |
-| Mini App URL | `https://app.ashopmyanmar.com` (**old UI — intentionally untouched**) | `https://staging-app.ashopmyanmar.com` (**NEW UI w/ Blox Fruits Vault — 200 OK**) |
-| BShop keys in `.env` | `BSHOP_API_BASE` + `KEY` + `SECRET` (full access) | `BSHOP_API_BASE=https://api.bshopmyanmar.com` + `KEY` only (**read-only safe; no SECRET**) |
-| Git state | **Uncommitted locally** in both `ashopbot` and `ashop-miniapp` | — |
+| Bot service | `ashop-bot` (`@ashopautobot`, `:8000`) — **ACTIVE** | `ashop-bot-staging` (`@ashoptestbot`, `:8002`) — **ACTIVE** |
+| Path / DB | `/home/ashop/ashopbot` · `ashop_orders.db` | `/home/ashop/ashopbot-staging` · `staging_orders.db` |
+| API / App | `api.ashopmyanmar.com` · `app.ashopmyanmar.com` (**old UI; untouched**) | `staging-api.ashopmyanmar.com` · `staging-app.ashopmyanmar.com` (**v4 + v5 live**) |
+| Health check | `ashop-bot` active | `HEALTH=200`, `/api/auth/config` 200, guest `/bootstrap` 200, `staging-app` 200 |
+| Website | `C:\ashopmyanmar\ashopmyanmar.github.io` — **rebuilt locally only** (`Open App` → `app.ashopmyanmar.com`, not pushed/deployed) | — |
+| Git state | **Uncommitted local changes** in `ashopbot`, `ashop-miniapp`, and `ashopmyanmar.github.io` | — |
 
-### Backups Taken Today (2026-12-20)
-- Staging pre-deploy: `/home/ashop/ashopbot-staging/backups/pre_deploy_20261220_071853.db` (217,088 bytes)
-- Prod pre-duration-fix: `/home/ashop/ashopbot/backups/pre_duration_fix_20261220_134947.db` (1,220,608 bytes, `integrity=ok`)
-- Prod pre-deploy: `/home/ashop/ashopbot/backups/pre_deploy_20261220_073456.db` (1,220,608 bytes)
+## 1. What We Finished & Verified
+- **Partner Debt Audit & Isolation (Prod + Staging):** Pre-audit DB backups (`/home/ashop/backups/pre_audit_20261222/` + local), `[ENV=PRODUCTION|STAGING]` startup guard, `idx_orders_kpay_txn_unique`, KPay double-count display fix, `/giftlog` FRIEND default, partial-refund profit invariant. Sitt Nyein Aung debt reconciled (`898,827 Ks` / `898,859 Ks`).
+- **Mini App P0 + P1 Upgrade (Staging only):**
+  - Local receipt staging (`receipt_staging/`): KPay group only receives slips/QRs **after** admin approval; multi-receipt QRs forwarded. Reupload clears old slip and blocks duplicate SHA-256 (`409`).
+  - GROUP payout debt tracking aligned; Fulfillment Cards sent for all orders (incl. Wallet + Gift Card `Enter PIN(s)`).
+  - Pending checkout cap (`2`), real stock deduction/restock (`/stock`), chunked receipt upload (bypasses nginx 9KB buffer issue).
+  - OLED Dark Mode toggle, stale Roblox avatar fix, WebView PIN copy fix, `AShop [ ADMIN ]` chat + buyer anti-spam, max 3 review tags + 1× review cashback (`/setreviewcashback`), Creator Codes (`/creators`, `/addcreator`, `/delcreator`, `/creatorstats`), Unified Notification Inbox, 6-char Referral Code + Redeem box, `/walletadd`, `/setbal`, `/app`, `/approvals`, `/ttgroup`, purchase stats (`MyStatsSheet`).
+  - Dedicated staging groups configured (`5511873274` KPay, `5479706690` Noti, `5328388706` Support, `5312919760` Action).
+- **Standalone Browser Auth & Anti-Abuse (Staging only):**
+  - Email + Password (`scrypt`), Continue with Google, Telegram Login Widget, Link Telegram, Change/Reset Password, Logout / Logout All.
+  - `email_service.py` (Resend API) strictly for **Verification** + **Password Reset** only (`[EMAIL DRY-RUN]` fallback active).
+  - Disjoint web UIDs (`>= 900,000,000,000`): existing Telegram users keep IDs/wallets/orders; web-only buyers safely skip bot DMs and get in-app notifications.
+  - Guest browsing on catalog, Blox Fruits, groups, and Roblox lookup; `DesktopMobileGate.tsx` (QR screen + **Continue on PC** `430px` phone frame).
+  - Percentage referral rewards (OFF by default, `/setreferralreward`) with 3 anti-abuse blocks (shared device/fingerprint, shared Roblox username, shared IP within 24h) + Gmail dot/`+tag` canonicalization, disposable domain block, IP (`3/24h`) and device (`2/7d`) signup caps.
+- **Website Rebuild (Local only):** `content.ts`, `App.tsx`, `HomePage.tsx`, `RobuxMethodModal.tsx`, `PolicyModal.tsx`, and `GuideDetailPage.tsx` updated to **Open App** (`https://app.ashopmyanmar.com`); vouches/community/support Telegram links kept.
 
-## Verification Summary (2026-12-20)
-- `python -m py_compile` (all 8 backend modules): exit 0
-- `main.py` AST undefined-name check: `[]` (fixed missing `_bshop_sending_refs` NameError on `bshop_send_` button by removing duplicate lock so `submit_order_to_bshop()` owns the single lock)
-- `python -m unittest tests.test_miniapp_v3 tests.test_bloxfruits_v1 tests.test_security_and_timing`: **22/22 OK** (8 + 6 + 8)
-- `python tests/test_kpay_ocr.py`: **13/13 OK**
-- `C:\ashopmyanmar\ashop-miniapp`: `npx tsc --noEmit` (0 errors); staging build OK (`index.js` 116.27 kB gzip, `index.css` 9.02 kB gzip)
-- Live prod DB check: `partner_balance_v2 = 1`, `partner_balance_mmk = 488259` (matches ledger `#422`), `auto_backup_enabled = 1` (6h, keep 14), `bf_markup_mmk = 0`, `stock_qty_* = -1`, `integrity = ok`, `orders_gt_24h = 0` (8 outlier rows >24h updated to 7.4–8.9m).
+### Checks Passed (0 Failures)
+- Backend `python -m py_compile` across all modules: exit `0`.
+- Backend unittests (`test_miniapp_v3`, `test_bloxfruits_v1`, `test_security_and_timing`, `test_bf_gamepasses`, `test_kpay_debt_audit`, `test_staging_upgrade_v4`, `test_web_auth_v5`): **57/57 passed**.
+- Mini App (`C:\ashopmyanmar\ashop-miniapp`): `npx tsc --noEmit` (`0` errors) + staging Vite build OK.
+- Website (`C:\ashopmyanmar\ashopmyanmar.github.io`): `npm run lint` + `npm run build` (client + SSR + 23 prerendered routes) OK locally.
+- Live staging smoke test: `ashop-bot-staging` & `ashop-bot` active, `HEALTH=200`, `AUTH_CFG` 200, unauth `/bootstrap` 200 (`authenticated: false`), `staging-app` 200, clean `journalctl` with zero tracebacks.
 
-## Completed in This Overhaul
-1. **Cleanup & Ops:** Deleted `dm_selfhelp.py`, `ai_assistant.py`, `tests/simulate_bot.py`, loose root PNGs, `wrangler.jsonc`, Cloudflare Workers workflow; updated `README.md`, `CLAUDE.md`, `.env.example`, `.gitignore`, `deploy/ashop-api.service`, `deploy.ps1` (defaults `-Env staging`, requires `-ConfirmProd` for prod).
-2. **Blox Fruits 1-of-1 Vault (Phases 1–4):** BShop client fixes (nested `{"account": ...}` unwrap, `params=params` fix), DB migrations, normalizer (strips wholesale `price_mmk`/`discount_percent`/`price_range`/credentials), 3-tier warranties (`none` 0%, `basic_24h` +10%, `full_7d` +30%), Path A instant wallet + auto-refund (`CHECKOUT_BF_FAILED_REFUND`), Path B 15-min holds with rollback, owner-only credential vault on `GET /orders/{id}`, `/setbfmarkup`, `ma_bf_refund_wallet:`, **110 synced WebP icons** (`bfAssets.ts` + `BfItemIcon`), `BloxFruitsVaultPage`, `BloxFruitDetailSheet`.
-3. **Security Hardening:** Stripped `cost_price` from public payloads; blocked username-reuse order IDOR; `/tools/plus-limit` scoped to caller's orders; KPay OCR dual-amount merge & hardened single-token name match; global OCR semaphore + Pillow pixel cap; `DOWNLOAD_TOKEN_SECRET` precedence with no dev fallback; gated `ashop_dev_initdata` behind `import.meta.env.DEV`; validated `https://` in `openTelegramUrl`; tightened CORS & signed download rate limit; stopped Business DM Ops leaks; `is_admin` checks on callbacks; `BEGIN IMMEDIATE` + guarded status transitions.
-4. **Order Tracking, Timing & Backups:** Unified `MMT_TZ` (+06:30) timestamps; timer pauses automatically on partial delivery & `HOLD`, plus manual `/pause` / `/resume` (`.pause`/`.resume`); fixed aware-timestamp `TypeError` in `close_partial_order_with_refund`; null-safe `o_cust` guards; periodic online DB backup (`auto_backup_*`, retention pruning, Telegram notification) + `/autobackup`; stale order alerter job; `/search` command.
-5. **Partner Balance, Multi-GC, 2nd KPay Slip, Reviews & Cart:** Removed `/settle` / `.settle` in favor of single running balance `partner_balance_mmk` (`/subdebt` deducts stock buys, order deletion reverses balance); multi-giftcard orders (`2x $10 Roblox Digital Gift Card`, code count check, single `\n\n` codes message, multi-code PIN vault); `.addkpay` / `/addkpay` 2nd receipt attach; Telegram `<blockquote>` reviews; 20-min cart auto-remove timer + soft stock reservation (`stock_qty_*` minus active checkouts).
-6. **Mini App Bug Fixes & UX (Staging):** Fixed infinite `/api/miniapp/wallet` fetch loop, double `ref_ref_` referral link, upgraded `AdminInboxSheet` (3 actionable tabs: Checkouts / Top-Ups / Support with confirmation step), maintenance banner & checkout disable, 15s polling with overlap guard, nested `BackButton` stack, `localStorage` language persistence, `toLocaleString()` numbers, `React.lazy` + `Suspense` code splitting.
-7. **Hotfix (2026-12-20 16:12 MMT):** Fixed `bshop_send_` inline button `NameError: _bshop_sending_refs` in `main.py` (removed duplicate lock so `submit_order_to_bshop()` owns the single lock) and deployed to both prod & staging.
+## 2. Still Broken, Half-Done, or Waiting on Testing
+- **External provider keys not added on staging yet (safe fallbacks active):**
+  1. **Resend + Cloudflare DNS** (`RESEND_API_KEY`, `EMAIL_FROM`) — OTP/reset links currently print in `[EMAIL DRY-RUN]` logs instead of emailing.
+  2. **Google OAuth Client ID** (`GOOGLE_CLIENT_ID`) — Google button stays hidden until set.
+  3. **BotFather `/setdomain`** — set `staging-app.ashopmyanmar.com` on `@ashoptestbot` for Telegram Login Widget.
+  4. **VPS owner nginx check** — confirm `X-Real-IP` / `X-Forwarded-For` headers reach `:8002` / `:8000` (and fix `/var/lib/nginx` / `client_body_buffer_size` when convenient; chunked upload already works around receipt uploads).
+- **Waiting for Acey's staging test** at `https://staging-app.ashopmyanmar.com` (browser auth, desktop QR gate + Continue on PC, KPay/Wallet checkouts, BF Vault + Gamepasses/Perm Fruits, Creator Codes, Inbox, Referrals).
+- **Deferred (by design):** First-time Mascot Onboarding (waiting for mascot pose library), 15-day Group eligibility auto-check (kept as-is), BShop staging sandbox key (staging uses read-only key; `BSHOP_DRY_RUN_PURCHASES=1` available for safe dry-runs).
 
-## Open Decisions / Next Steps
-- **Staging BShop sandbox key:** `staging-api.bshopmyanmar.com` returns `401 INVALID_WHOLESALE_API_KEY` with prod key. Staging currently uses prod key **read-only** (no secret) to browse the 164 live accounts. Ask BShop owner for a staging key/secret if testing holds/purchases on staging.
-- **No BShop Gift Card Wholesale API:** Confirmed none exists (all candidate endpoints returned 404).
-- **Mini App Production Promotion:** Ready whenever Acey tests `staging-app.ashopmyanmar.com` and says promote.
-- **Minor polish noticed:** On `/bootstrap`, `bf_available_count` is `0` until `/blox-fruits/facets` cache warms once (UI can hide the `0` count and say `"Browse 1-of-1 accounts"` until loaded).
-- **Final `bf_markup_mmk`** decision (currently `0`, adjustable anytime with `/setbfmarkup <mmk>`).
-- **Group 15-day eligibility check:** Kept untouched per request.
-- **Git commit & push:** Local changes in both `ashopbot` and `ashop-miniapp` are deployed/tested but not yet committed/pushed to GitHub.
+## 3. Important Decisions & Things to Know (Plain English)
+- **Production is untouched** for all new Mini App/web-auth features, and website edits are local-only until launch.
+- **Both cashback toggles stay OFF by default** (`toggle_review_cashback = 0`, `toggle_referral_reward = 0`) so no wallet money is given out until you explicitly turn them on.
+- **Only 2 emails ever get sent** (Verify Email & Reset Password) — receipts, Gift Card PINs, Blox Fruits passwords, and order updates stay strictly in-app and in Telegram.
+- **Telegram users keep everything:** signing in on the web with Telegram uses their existing ID, wallet balance, and orders. Web-only users get a safe `900000xxxxxx` ID and can link Telegram anytime in Settings.
+- **Backup your code:** local changes across all 3 repos (`ashopbot`, `ashop-miniapp`, `ashopmyanmar.github.io`) are not committed/pushed to GitHub yet.
+
+## 4. What We Should Do Next
+1. Add **Resend + Cloudflare DNS**, **Google `GOOGLE_CLIENT_ID`**, and **BotFather `/setdomain`** on staging (and confirm nginx IP forwarding headers).
+2. Test the full browser + Telegram Mini App flows end-to-end on `https://staging-app.ashopmyanmar.com`.
+3. Pick launch numbers: `bf_markup_mmk`, `/setbfgprate`, whether/when to turn on `/setreferralreward` or `/setreviewcashback`, and any `/addcreator` codes.
+4. Optional: add Mascot Onboarding poses before launch.
+5. Commit & push all repos, promote backend + Mini App (`VITE_API_BASE=https://api.ashopmyanmar.com`) to **production**, add prod keys + BotFather domain on `@ashopautobot`, then push/deploy `ashopmyanmar.github.io`.

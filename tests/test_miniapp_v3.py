@@ -357,6 +357,7 @@ class TestMiniAppV3SecurityAndFeatures(unittest.IsolatedAsyncioTestCase):
             )
             await db.commit()
 
+        await config_db.set_config("toggle_review_cashback", "1")
         req = miniapp_api.ReviewSubmitRequest(stars=5, review_text="Fast · Trusted")
         res = await asyncio.gather(
             *(miniapp_api.submit_order_review(ref_id, req, user=self.user_a) for _ in range(3)),

@@ -11,6 +11,7 @@ import aiosqlite
 import telegram.error
 from telegram.request import HTTPXRequest
 from telegram import (
+    ForceReply,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     InlineQueryResultArticle,
@@ -31,6 +32,7 @@ from telegram.ext import (
 
 from config_db import (
     ADMIN_USER_ID,
+    APP_ENV,
     BOT_LINK,
     DB_PATH,
     DEFAULT_MAINTENANCE_MSG,
@@ -46,9 +48,11 @@ from config_db import (
     TIKTOK_URL,
     BOT_TOKEN,
     WEB_API_PORT,
+    adjust_method_stock_qty,
     adjust_partner_debt,
     admin_forward_cache,
     admin_post_drafts,
+    assert_env_isolation,
     calculate_robux_price,
     can_fulfill_orders,
     censor_roblox_name,
@@ -76,6 +80,7 @@ from config_db import (
     is_valid_http_url,
     log_order_debt_add,
     normalize_channel_id,
+    normalize_stock_units,
     notify_ops_error,
     now_mmt,
     now_mmt_iso,
@@ -86,6 +91,8 @@ from config_db import (
     prune_runtime_caches,
     remove_db_admin,
     render_custom_emojis,
+    restore_env_admin,
+    revoke_env_admin,
     set_config,
     set_exact_partner_debt,
     set_telegram_bot,
@@ -109,6 +116,7 @@ from orders_crm import (
     cmd_addadmin,
     cmd_adddebt,
     cmd_admins,
+    cmd_addcreator,
     cmd_backup,
     cmd_batchsale,
     cmd_bshop,
@@ -118,8 +126,11 @@ from orders_crm import (
     cmd_bshop_send,
     cmd_check,
     cmd_checkouts,
+    cmd_creators,
+    cmd_creatorstats,
     cmd_customer_lookup,
     cmd_debtlog,
+    cmd_delcreator,
     cmd_delete,
     cmd_done,
     cmd_doneall,
@@ -148,6 +159,7 @@ from orders_crm import (
     cmd_ping,
     cmd_preorder,
     cmd_preorders,
+    cmd_promo,
     cmd_rates,
     cmd_receipt,
     cmd_refund,
@@ -156,6 +168,7 @@ from orders_crm import (
     cmd_sale,
     cmd_scan,
     cmd_search,
+    cmd_setbfgprate,
     cmd_setbfmarkup,
     cmd_setdebt,
     cmd_setdonetext,
@@ -172,13 +185,16 @@ from orders_crm import (
     cmd_setplusguide,
     cmd_setrate,
     cmd_setrblxgroups,
+    cmd_setreferralreward,
     cmd_setreviewchannel,
+    cmd_setreviewcashback,
     cmd_setstock,
     cmd_setsupportgp,
     cmd_settings,
     cmd_setvouchcount,
     cmd_setvouchpost,
     cmd_stats,
+    cmd_stock,
     cmd_subdebt,
     cmd_today,
     cmd_togglefwd,
@@ -188,8 +204,20 @@ from orders_crm import (
     cmd_ttsale,
     cmd_undo,
     cmd_user_lookup,
+    cmd_app,
+    cmd_appusers,
+    cmd_help,
+    cmd_setactiongroup,
+    cmd_setbal,
     cmd_walletadd,
+    render_admin_settings,
+    render_app_hub,
+    render_appusers_view,
+    render_creators_summary,
+    render_help_menu,
+    render_stock_summary,
     complete_all_pending_orders,
+    complete_giftcard_order_by_ref,
     complete_order_by_ref,
     dispatch_order_to_friend,
     ensure_order_group_allowed,
@@ -257,17 +285,29 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_chat.type in ("group", "supergroup"):
         return
 
-    # Capture referral deep link (/start ref_<referrer_uid>) once for new customers
+    # Capture referral deep link (/start ref_<uid_or_short_code>) once for new customers
     if context.args:
         arg0 = str(context.args[0] or "").strip()
-        if arg0.startswith("ref_") and arg0[4:].isdigit():
-            ref_uid = int(arg0[4:])
-            if ref_uid > 0 and ref_uid != user_id:
-                try:
-                    now_iso = datetime.datetime.now(MMT_TZ).isoformat()
-                    u_name = (update.effective_user.username or "").strip().lstrip("@")
-                    f_name = (update.effective_user.full_name or "").strip()
-                    async with aiosqlite.connect(DB_PATH) as db:
+        if arg0.startswith("ref_") and len(arg0) > 4:
+            ref_tok = arg0[4:].strip()
+            try:
+                now_iso = datetime.datetime.now(MMT_TZ).isoformat()
+                u_name = (update.effective_user.username or "").strip().lstrip("@")
+                f_name = (update.effective_user.full_name or "").strip()
+                async with aiosqlite.connect(DB_PATH) as db:
+                    ref_uid = 0
+                    if ref_tok.isdigit():
+                        ref_uid = int(ref_tok)
+                    else:
+                        r_code_row = await (
+                            await db.execute(
+                                "SELECT tg_user_id FROM customers WHERE UPPER(COALESCE(referral_code, '')) = UPPER(?) LIMIT 1",
+                                (ref_tok,),
+                            )
+                        ).fetchone()
+                        if r_code_row:
+                            ref_uid = int(r_code_row[0] or 0)
+                    if ref_uid > 0 and ref_uid != user_id:
                         circ_row = await (
                             await db.execute("SELECT COALESCE(referred_by, 0) FROM customers WHERE tg_user_id = ?", (ref_uid,))
                         ).fetchone()
@@ -296,8 +336,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
                                 (ref_uid, user_id, ref_uid, user_id),
                             )
                             await db.commit()
-                except Exception as exc_ref:
-                    print(f"[REFERRAL START ERR] {exc_ref}")
+            except Exception as exc_ref:
+                print(f"[REFERRAL START ERR] {exc_ref}")
 
     user_states.pop(user_id, None)
     shop_name = await get_shop_name()
@@ -738,6 +778,28 @@ async def handle_user_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
     raw_text = msg.text.strip()
 
+    # Interactive Gift Card PIN submission after tapping "🎁 Enter PIN(s)" on an order card
+    pending_gc_map = context.bot_data.get("pending_gc_pin")
+    if pending_gc_map and (chat_id, user_id) in pending_gc_map and is_admin(user_id, chat_id):
+        target_ref = pending_gc_map.pop((chat_id, user_id), "")
+        if target_ref:
+            if raw_text.lower() in ("cancel", "/cancel"):
+                await msg.reply_text(f"Cancelled PIN entry for <code>{html.escape(target_ref)}</code>.", parse_mode="HTML")
+                return
+            pin_lines = [ln.strip() for ln in raw_text.splitlines() if ln.strip()]
+            admin_name = await get_admin_name()
+            ok_gc, sum_gc, _ = await complete_giftcard_order_by_ref(
+                context.bot,
+                target_ref,
+                "\n".join(pin_lines),
+                triggered_by=admin_name,
+                reply_chat_id=chat_id,
+            )
+            await msg.reply_text(sum_gc, parse_mode="HTML")
+            if not ok_gc:
+                pending_gc_map[(chat_id, user_id)] = target_ref
+            return
+
     state_info = user_states.get(user_id)
     if state_info and is_admin(user_id, chat_id):
         current_state = state_info.get("state")
@@ -1107,6 +1169,7 @@ async def handle_user_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         INSERT INTO orders (ref_id, customer, roblox_user, robux_amount, sale_price, cost_price, start_time, status, method, paid_to, settled, receipt_file_id, customer_chat_id, kpay_txn_id, own_stock, source)
                         VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?, ?, ?, ?, ?, 'TELEGRAM')
                     ''', (ref_id, customer, roblox_user, robux_amount, sale_price, cost_price, now_iso, method, paid_to, settled_val, photo_id, customer_chat_id, kpay_txn_id, own_stock_val))
+                    await adjust_method_stock_qty(db, method, -normalize_stock_units(method, robux_amount))
                     await db.commit()
                 await log_order_debt_add(
                     ref_id, sale_price, cost_price, paid_to, own_stock_val, settled_val,
@@ -1131,6 +1194,7 @@ async def handle_user_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     INSERT INTO orders (ref_id, customer, roblox_user, robux_amount, sale_price, cost_price, profit, start_time, end_time, duration_seconds, status, method, paid_to, settled, receipt_file_id, customer_chat_id, kpay_txn_id, own_stock, source)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'COMPLETED', ?, ?, ?, ?, ?, ?, ?, 'TELEGRAM')
                 ''', (ref_id, customer, roblox_user, robux_amount, sale_price, cost_price, profit, ts_iso, ts_iso, method, paid_to, settled_val, photo_id, customer_chat_id, kpay_txn_id, own_stock_val))
+                await adjust_method_stock_qty(db, method, -normalize_stock_units(method, robux_amount))
                 await db.commit()
             await log_order_debt_add(
                 ref_id, sale_price, cost_price, paid_to, own_stock_val, settled_val,
@@ -1237,6 +1301,50 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             caption="🔍 <b>Clean KBZPay QR</b>\nScan with the KBZPay app to verify exact amount &amp; receiver.",
             parse_mode="HTML",
         )
+        return
+
+    if data.startswith("gc_enter_pin:"):
+        if not user_is_admin:
+            try:
+                await query.answer("Admin access required.", show_alert=True)
+            except Exception:
+                pass
+            return
+        ref_id = data.split(":", 1)[1].strip()
+        expected_qty = 1
+        try:
+            async with aiosqlite.connect(DB_PATH) as db:
+                r_gc = await (await db.execute("SELECT robux_amount, status FROM orders WHERE UPPER(ref_id) = UPPER(?)", (ref_id,))).fetchone()
+                if not r_gc:
+                    await query.answer("Order not found.", show_alert=True)
+                    return
+                if str(r_gc[1] or "").upper() == "COMPLETED":
+                    await query.answer("Order already completed.", show_alert=True)
+                    return
+                raw_rbx = int(r_gc[0] or 1000)
+                expected_qty = max(1, (raw_rbx // 1000) if raw_rbx > 20 else raw_rbx)
+        except Exception:
+            pass
+        context.bot_data.setdefault("pending_gc_pin", {})[(chat_id, user_id)] = ref_id
+        try:
+            await query.answer()
+        except Exception:
+            pass
+        await query.message.reply_text(
+            f"🎁 <b>Enter Gift Card PIN(s) for <code>{html.escape(ref_id)}</code></b>\n"
+            f"Paste <b>{expected_qty}</b> code(s) (one per line) and send:",
+            parse_mode="HTML",
+            reply_markup=ForceReply(selective=True),
+        )
+        return
+
+    if data.startswith("gc_pin_cancel:"):
+        if user_is_admin:
+            context.bot_data.get("pending_gc_pin", {}).pop((chat_id, user_id), None)
+        try:
+            await query.answer("Cancelled.")
+        except Exception:
+            pass
         return
 
     if data.startswith("ma_clean_qr:"):
@@ -2042,6 +2150,105 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             await render_admins_panel(query, is_edit=True)
         return
 
+    elif data == "adm_stock_view":
+        if not user_is_admin:
+            return
+        try:
+            await query.answer()
+        except Exception:
+            pass
+        await query.edit_message_text(
+            await render_stock_summary(),
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Back to Admin", callback_data="adm_settings_open")]]),
+        )
+        return
+
+    elif data == "adm_creators_view":
+        if not user_is_admin:
+            return
+        try:
+            await query.answer()
+        except Exception:
+            pass
+        await query.edit_message_text(
+            await render_creators_summary(),
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Back to Admin", callback_data="adm_settings_open")]]),
+        )
+        return
+
+    elif data == "adm_settings_open":
+        if not user_is_admin:
+            return
+        try:
+            await query.answer()
+        except Exception:
+            pass
+        await render_admin_settings(query, is_edit=True)
+        return
+
+    elif data.startswith("adm_env_rev:"):
+        if not user_is_admin:
+            return
+        uid_str = data.split(":", 1)[1].strip()
+        if uid_str.isdigit():
+            _, res_msg = await revoke_env_admin(int(uid_str))
+            try:
+                await query.answer(res_msg.replace("<code>", "").replace("</code>", ""), show_alert=False)
+            except Exception:
+                pass
+            await render_admins_panel(query, is_edit=True)
+        return
+
+    elif data.startswith("adm_env_res:"):
+        if not user_is_admin:
+            return
+        uid_str = data.split(":", 1)[1].strip()
+        if uid_str.isdigit():
+            _, res_msg = await restore_env_admin(int(uid_str))
+            try:
+                await query.answer(res_msg.replace("<code>", "").replace("</code>", ""), show_alert=False)
+            except Exception:
+                pass
+            await render_admins_panel(query, is_edit=True)
+        return
+
+    elif data.startswith("apphub:"):
+        if not user_is_admin:
+            return
+        try:
+            await query.answer()
+        except Exception:
+            pass
+        sec = data.split(":", 1)[1].strip() or "main"
+        await render_app_hub(query, section=sec, is_edit=True)
+        return
+
+    elif data.startswith("help_cat:"):
+        if not user_is_admin:
+            return
+        try:
+            await query.answer()
+        except Exception:
+            pass
+        cat = data.split(":", 1)[1].strip() or "main"
+        await render_help_menu(query, category=cat, is_edit=True)
+        return
+
+    elif data.startswith("appusers:"):
+        if not user_is_admin:
+            return
+        try:
+            await query.answer()
+        except Exception:
+            pass
+        parts = data.split(":", 2)
+        pg = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 1
+        qs = parts[2] if len(parts) > 2 else ""
+        await render_appusers_view(query, page=pg, query_str=qs, is_edit=True)
+        return
+
     elif data.startswith("ordtbl:"):
         if not user_is_admin:
             return
@@ -2488,6 +2695,7 @@ def main():
 
     async def on_startup(application):
         nonlocal _api_server, _api_task, _bshop_poll_task, _expiry_sweep_task, _auto_backup_task, _stale_alert_task
+        print(assert_env_isolation(), flush=True)
         await init_db(application)
         set_telegram_bot(application.bot)
 
@@ -2513,6 +2721,11 @@ def main():
 
         if is_bshop_configured(require_secret=False):
             _bshop_poll_task = asyncio.create_task(_run_bshop_poller(application.bot))
+            try:
+                from miniapp_api import warm_bf_catalog_cache
+                asyncio.create_task(warm_bf_catalog_cache())
+            except Exception as exc_w:
+                print(f"[BF WARMUP SKIP] {exc_w}")
             print("[BSHOP] Plus wholesale poller started")
 
         _expiry_sweep_task = asyncio.create_task(_run_miniapp_expiry_sweeper())
@@ -2560,7 +2773,10 @@ def main():
     app.add_handler(InlineQueryHandler(handle_inline_query))
     app.add_handler(CallbackQueryHandler(handle_callback_query))
 
-    app.add_handler(CommandHandler(["admin", "help"], cmd_admin))
+    app.add_handler(CommandHandler(["admin", "settings", "rates"], cmd_settings))
+    app.add_handler(CommandHandler("app", cmd_app))
+    app.add_handler(CommandHandler("help", cmd_help))
+    app.add_handler(CommandHandler("setactiongroup", cmd_setactiongroup))
     app.add_handler(CommandHandler("admins", cmd_admins))
     app.add_handler(CommandHandler("addadmin", cmd_addadmin))
     app.add_handler(CommandHandler("removeadmin", cmd_removeadmin))
@@ -2572,9 +2788,9 @@ def main():
     app.add_handler(CommandHandler("bshopcancel", cmd_bshop_cancel))
     app.add_handler(CommandHandler("bshoplimit", cmd_bshop_limit))
     app.add_handler(CommandHandler("togglefwd", cmd_togglefwd))
-    app.add_handler(CommandHandler(["settings", "rates"], cmd_settings))
     app.add_handler(CommandHandler("backup", cmd_backup))
     app.add_handler(CommandHandler("setplus", cmd_setplus))
+    app.add_handler(CommandHandler("promo", cmd_promo))
     app.add_handler(CommandHandler("setgp", cmd_setgp))
     app.add_handler(CommandHandler("setgc", cmd_setgc))
     app.add_handler(CommandHandler("setrate", cmd_setrate))
@@ -2592,9 +2808,12 @@ def main():
     app.add_handler(CommandHandler("setkpayqr", cmd_setkpayqr))
     app.add_handler(CommandHandler("setstock", cmd_setstock))
     app.add_handler(CommandHandler("setbfmarkup", cmd_setbfmarkup))
+    app.add_handler(CommandHandler("setbfgprate", cmd_setbfgprate))
     app.add_handler(CommandHandler("setminiapp", cmd_setminiapp))
     app.add_handler(CommandHandler("setrblxgroups", cmd_setrblxgroups))
-    app.add_handler(CommandHandler("walletadd", cmd_walletadd))
+    app.add_handler(CommandHandler(["walletadd", "addbal"], cmd_walletadd))
+    app.add_handler(CommandHandler(["setbal", "setwallet"], cmd_setbal))
+    app.add_handler(CommandHandler(["appusers", "users"], cmd_appusers))
     app.add_handler(CommandHandler("autobackup", cmd_autobackup))
 
     app.add_handler(CommandHandler(["orders", "table"], cmd_orders))
@@ -2641,7 +2860,14 @@ def main():
     app.add_handler(CommandHandler(["cust", "customer", "profile"], cmd_customer_lookup))
     app.add_handler(CommandHandler("undo", cmd_undo))
     app.add_handler(CommandHandler("check", cmd_check))
-    app.add_handler(CommandHandler(["checkouts", "reviews"], cmd_checkouts))
+    app.add_handler(CommandHandler(["checkouts", "approvals", "reviews"], cmd_checkouts))
+    app.add_handler(CommandHandler("stock", cmd_stock))
+    app.add_handler(CommandHandler("creators", cmd_creators))
+    app.add_handler(CommandHandler("addcreator", cmd_addcreator))
+    app.add_handler(CommandHandler("delcreator", cmd_delcreator))
+    app.add_handler(CommandHandler("creatorstats", cmd_creatorstats))
+    app.add_handler(CommandHandler("setreviewcashback", cmd_setreviewcashback))
+    app.add_handler(CommandHandler("setreferralreward", cmd_setreferralreward))
     app.add_handler(CommandHandler("delete", cmd_delete))
     app.add_handler(CommandHandler("pending", cmd_pending))
     app.add_handler(CommandHandler(["holds", "onhold"], cmd_holds))

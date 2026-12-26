@@ -18,6 +18,9 @@ load_dotenv()
 
 BOT_START_TIME = time.monotonic()
 
+# Staging ONLY: set BSHOP_DRY_RUN_PURCHASES=1 to simulate BF holds/purchases without spending real BShop balance
+BSHOP_DRY_RUN_PURCHASES = os.getenv("BSHOP_DRY_RUN_PURCHASES", "0").strip() == "1"
+
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 def _parse_admin_user_ids(raw: str) -> list[int]:
     ids: list[int] = []
@@ -36,11 +39,118 @@ ADMIN_USER_ID: int = _ADMIN_USER_ID_LIST[0] if _ADMIN_USER_ID_LIST else 0
 
 # Runtime cache of enabled dynamic admins persisted in SQLite `admins` table
 _dynamic_admin_ids: set[int] = set()
+# Runtime cache of secondary .env admins explicitly revoked via bot UI
+_revoked_admin_ids: set[int] = set()
 FRIEND_USER_ID = int(os.getenv("FRIEND_USER_ID", "0") or "0")
 PRIVATE_GROUP_ID = int(os.getenv("PRIVATE_GROUP_ID", "0") or "0")
 FALLBACK_PRIVATE_GROUP_ID = int(os.getenv("FALLBACK_PRIVATE_GROUP_ID", "0") or "0")
 
 MMT_TZ = datetime.timezone(datetime.timedelta(hours=6, minutes=30))
+
+# Web-only customer UIDs live in a disjoint 12-digit namespace (JS-safe & SQLite INTEGER)
+# so they never collide with real Telegram user IDs (< 10^10) or negative Telegram group IDs.
+WEB_UID_BASE = 900_000_000_000
+
+GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID", "").strip()
+RESEND_API_KEY = os.getenv("RESEND_API_KEY", "").strip()
+EMAIL_FROM = os.getenv("EMAIL_FROM", "AShop Myanmar <noreply@ashopmyanmar.com>").strip()
+COOKIE_DOMAIN = os.getenv("COOKIE_DOMAIN", ".ashopmyanmar.com").strip()
+
+DISPOSABLE_EMAIL_DOMAINS: frozenset[str] = frozenset({
+    "mailinator.com", "guerrillamail.com", "guerrillamailblock.com",
+    "10minutemail.com", "tempmail.com", "temp-mail.org", "temp-mail.io",
+    "yopmail.com", "sharklasers.com", "trashmail.com", "getnada.com",
+    "dispostable.com", "maildrop.cc", "fakeinbox.com", "throwawaymail.com",
+    "mohmal.com", "tempail.com", "mintemail.com", "emailondeck.com",
+    "burnermail.io", "mailnesia.com", "guerrillamail.net", "tempr.email",
+})
+
+
+def is_telegram_uid(uid: int | None) -> bool:
+    """True only for real Telegram user IDs (excludes web-only UIDs >= WEB_UID_BASE)."""
+    try:
+        v = int(uid or 0)
+        return 0 < v < WEB_UID_BASE
+    except (TypeError, ValueError):
+        return False
+
+
+def get_web_app_url() -> str:
+    env_url = os.getenv("WEB_APP_URL", "").strip()
+    if env_url:
+        return env_url.rstrip("/")
+    m_url = os.getenv("MINIAPP_URL", "").strip()
+    if m_url and m_url.startswith("https://"):
+        return m_url.rstrip("/")
+    app_env = os.getenv("APP_ENV", "").strip().lower()
+    if app_env == "staging":
+        return "https://staging-app.ashopmyanmar.com"
+    return "https://app.ashopmyanmar.com"
+
+
+_EMAIL_SIMPLE_RE = re.compile(r"^[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}$")
+
+
+def canonicalize_email(raw_email: str) -> tuple[str, str]:
+    """
+    Returns (normalized_email, canonical_email).
+    For Gmail/Googlemail, strips dots and +tags from the local part so alias farming fails.
+    Raises ValueError on malformed email.
+    """
+    norm = (raw_email or "").strip().lower()
+    if not norm or len(norm) > 160 or not _EMAIL_SIMPLE_RE.match(norm):
+        raise ValueError("Invalid email address")
+    local, domain = norm.split("@", 1)
+    if domain in ("gmail.com", "googlemail.com"):
+        local_clean = local.split("+", 1)[0].replace(".", "")
+        if not local_clean:
+            raise ValueError("Invalid email address")
+        return norm, f"{local_clean}@gmail.com"
+    local_clean = local.split("+", 1)[0]
+    return norm, f"{local_clean}@{domain}"
+
+
+async def allocate_web_customer_uid(db: aiosqlite.Connection) -> int:
+    """Atomically allocates the next disjoint web customer UID inside caller's BEGIN IMMEDIATE tx."""
+    row = await (await db.execute("SELECT value FROM bot_config WHERE key = 'next_web_uid'")).fetchone()
+    try:
+        nxt = int(str((row[0] if row else "") or "").strip())
+    except ValueError:
+        nxt = WEB_UID_BASE + 1
+    if nxt <= WEB_UID_BASE:
+        nxt = WEB_UID_BASE + 1
+    # Guard against any pre-existing row
+    max_row = await (
+        await db.execute("SELECT MAX(tg_user_id) FROM customers WHERE tg_user_id >= ?", (WEB_UID_BASE,))
+    ).fetchone()
+    if max_row and max_row[0] and int(max_row[0]) >= nxt:
+        nxt = int(max_row[0]) + 1
+    await db.execute(
+        "INSERT OR REPLACE INTO bot_config (key, value) VALUES ('next_web_uid', ?)",
+        (str(nxt + 1),),
+    )
+    return nxt
+
+
+async def resolve_telegram_dm_chat_id(customer_uid: int | None, db: aiosqlite.Connection | None = None) -> int:
+    """Returns a deliverable real Telegram DM chat_id (or 0 for web-only unlinked accounts)."""
+    uid = int(customer_uid or 0)
+    if is_telegram_uid(uid):
+        return uid
+    if uid < WEB_UID_BASE:
+        return 0
+    if db is not None:
+        row = await (
+            await db.execute("SELECT COALESCE(linked_tg_id, 0) FROM customers WHERE tg_user_id = ?", (uid,))
+        ).fetchone()
+        lid = int(row[0] or 0) if row else 0
+        return lid if is_telegram_uid(lid) else 0
+    async with open_db() as conn:
+        row = await (
+            await conn.execute("SELECT COALESCE(linked_tg_id, 0) FROM customers WHERE tg_user_id = ?", (uid,))
+        ).fetchone()
+        lid = int(row[0] or 0) if row else 0
+        return lid if is_telegram_uid(lid) else 0
 
 
 def normalize_channel_id(raw_val) -> int | str:
@@ -96,9 +206,41 @@ BSHOP_API_BASE = (os.getenv("BSHOP_API_BASE", "https://api.bshopmyanmar.com") or
 BSHOP_WHOLESALE_KEY = os.getenv("BSHOP_WHOLESALE_KEY", "").strip()
 BSHOP_WHOLESALE_SECRET = os.getenv("BSHOP_WHOLESALE_SECRET", "").strip()
 
-DB_PATH = os.getenv("DB_PATH", "ashop_orders.db").strip() or "ashop_orders.db"
+_BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+_raw_db_path = (os.getenv("DB_PATH", "ashop_orders.db").strip() or "ashop_orders.db")
+DB_PATH = os.path.abspath(_raw_db_path if os.path.isabs(_raw_db_path) else os.path.join(_BASE_DIR, _raw_db_path))
 WEB_API_PORT = int(os.getenv("WEB_API_PORT", "8000") or "8000")
 MINIAPP_URL = os.getenv("MINIAPP_URL", "").strip()
+
+_raw_app_env = os.getenv("APP_ENV", "").strip().lower()
+if _raw_app_env in ("staging", "stage", "test"):
+    APP_ENV = "staging"
+elif _raw_app_env in ("prod", "production"):
+    APP_ENV = "production"
+elif "staging" in _BASE_DIR.lower() or "staging" in os.path.basename(DB_PATH).lower():
+    APP_ENV = "staging"
+else:
+    APP_ENV = "production"
+
+
+def assert_env_isolation(app_env: str | None = None, db_path: str | None = None, port: int | None = None) -> str:
+    """Refuses startup if staging points to prod DB or prod points to staging DB."""
+    env_val = (app_env or APP_ENV).strip().lower()
+    if env_val in ("stage", "test"):
+        env_val = "staging"
+    elif env_val in ("prod", "production"):
+        env_val = "production"
+    abs_db = os.path.abspath(db_path or DB_PATH)
+    db_name = os.path.basename(abs_db).lower()
+    port_val = WEB_API_PORT if port is None else int(port)
+
+    if env_val == "staging" and db_name == "ashop_orders.db":
+        raise RuntimeError(f"SAFETY ABORT: APP_ENV=staging cannot use production DB '{abs_db}'")
+    if env_val == "production" and "staging" in db_name:
+        raise RuntimeError(f"SAFETY ABORT: APP_ENV=production cannot use staging DB '{abs_db}'")
+
+    banner = f"[ENV={env_val.upper()} | DB={abs_db} | PORT={port_val}]"
+    return banner
 
 DEFAULT_DONE_MESSAGE = (
     "Order လုပ်ဆောင်ပြီးပါပြီ ✔️ ဝယ်ယူအားပေးမှုအတွက်ကျေးဇူးတင်ပါတယ်ဗျ\n\n"
@@ -186,6 +328,24 @@ def parse_mmt(ts: str | None) -> datetime.datetime | None:
 _config_cache: dict[str, str] = {}
 _config_cache_loaded: bool = False
 _config_cache_db_path: str = ""
+_store_meta_invalidators: list = []
+
+ADMIN_CHAT_DISPLAY_NAME = "AShop [ ADMIN ]"
+RECEIPT_STAGING_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "receipt_staging")
+_REF_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+
+def register_store_meta_invalidator(fn) -> None:
+    if fn not in _store_meta_invalidators:
+        _store_meta_invalidators.append(fn)
+
+
+def notify_store_meta_changed() -> None:
+    for fn in list(_store_meta_invalidators):
+        try:
+            fn()
+        except Exception:
+            pass
 
 
 def invalidate_config_cache() -> None:
@@ -193,6 +353,102 @@ def invalidate_config_cache() -> None:
     _config_cache.clear()
     _config_cache_loaded = False
     _config_cache_db_path = ""
+    notify_store_meta_changed()
+
+
+def save_staged_receipt_jpeg(prefix: str, sha_hex: str, jpeg_bytes: bytes) -> str:
+    """Stores a sanitized JPEG temporarily on disk until final checkout/top-up submission."""
+    os.makedirs(RECEIPT_STAGING_DIR, exist_ok=True)
+    safe_prefix = re.sub(r"[^A-Za-z0-9_-]", "", (prefix or "SLIP"))[:32] or "SLIP"
+    safe_sha = re.sub(r"[^A-Fa-f0-9]", "", (sha_hex or ""))[:16] or "0000"
+    fname = f"{safe_prefix}_{safe_sha}_{int(time.time() * 1000)}.jpg"
+    full_path = os.path.join(RECEIPT_STAGING_DIR, fname)
+    with open(full_path, "wb") as f:
+        f.write(jpeg_bytes)
+    return full_path
+
+
+def remove_staged_file(path: str) -> None:
+    """Safely deletes a staged receipt JPEG if it resides inside RECEIPT_STAGING_DIR."""
+    p = (path or "").strip()
+    if not p:
+        return
+    try:
+        abs_p = os.path.abspath(p)
+        abs_dir = os.path.abspath(RECEIPT_STAGING_DIR)
+        if os.path.commonpath([abs_p, abs_dir]) == abs_dir and os.path.isfile(abs_p):
+            os.remove(abs_p)
+    except OSError:
+        pass
+
+
+def cleanup_old_staged_receipts(max_age_hours: int = 24) -> int:
+    """Removes orphaned staged receipt JPEGs older than max_age_hours."""
+    if not os.path.isdir(RECEIPT_STAGING_DIR):
+        return 0
+    cutoff = time.time() - (max(1, int(max_age_hours)) * 3600)
+    removed = 0
+    for name in os.listdir(RECEIPT_STAGING_DIR):
+        full = os.path.join(RECEIPT_STAGING_DIR, name)
+        try:
+            if os.path.isfile(full) and os.path.getmtime(full) < cutoff:
+                os.remove(full)
+                removed += 1
+        except OSError:
+            pass
+    return removed
+
+
+def normalize_stock_units(method: str, raw_amount: int) -> int:
+    """Converts raw order amount into inventory units (cards for GIFTCARD, Robux for PLUS/GROUP)."""
+    m_up = str(method or "").upper().strip()
+    amt = max(0, int(raw_amount or 0))
+    if m_up == "GIFTCARD":
+        if amt <= 0:
+            return 0
+        return max(1, int(round(amt / DEFAULT_GIFTCARD_ROBUX))) if amt > 20 else amt
+    return amt
+
+
+async def adjust_method_stock_qty(
+    db: aiosqlite.Connection,
+    method: str,
+    delta_units: int,
+) -> tuple[int, int] | None:
+    """
+    Atomically adjusts finite stock_qty_* in bot_config inside caller's transaction.
+    Returns (old_qty, new_qty) when finite stock is configured (>= 0), or None when unlimited (-1).
+    """
+    m_up = str(method or "").upper().strip()
+    key_map = {
+        "PLUS": ("stock_qty_plus", "toggle_plus_in_stock"),
+        "GROUP": ("stock_qty_gp", "toggle_gp_in_stock"),
+        "GIFTCARD": ("stock_qty_gc", "toggle_gc_available"),
+    }
+    if m_up not in key_map or int(delta_units or 0) == 0:
+        return None
+    qk, tk = key_map[m_up]
+    row = await (await db.execute("SELECT value FROM bot_config WHERE key = ?", (qk,))).fetchone()
+    try:
+        old_q = int(str((row[0] if row else "-1") or "-1").strip())
+    except ValueError:
+        old_q = -1
+    if old_q < 0:
+        return None
+    new_q = max(0, old_q + int(delta_units))
+    await db.execute("INSERT OR REPLACE INTO bot_config (key, value) VALUES (?, ?)", (qk, str(new_q)))
+    if _config_cache_loaded and _config_cache_db_path == DB_PATH:
+        _config_cache[qk] = str(new_q)
+    if new_q == 0:
+        await db.execute("INSERT OR REPLACE INTO bot_config (key, value) VALUES (?, '0')", (tk,))
+        if _config_cache_loaded and _config_cache_db_path == DB_PATH:
+            _config_cache[tk] = "0"
+    elif old_q == 0 and new_q > 0:
+        await db.execute("INSERT OR REPLACE INTO bot_config (key, value) VALUES (?, '1')", (tk,))
+        if _config_cache_loaded and _config_cache_db_path == DB_PATH:
+            _config_cache[tk] = "1"
+    notify_store_meta_changed()
+    return old_q, new_q
 
 
 @asynccontextmanager
@@ -200,6 +456,7 @@ async def open_db(path: str | None = None):
     """Opens SQLite connection with consistent WAL/NORMAL/busy_timeout PRAGMAs."""
     target = path or DB_PATH
     async with aiosqlite.connect(target) as db:
+        await db.execute("PRAGMA journal_mode = WAL")
         await db.execute("PRAGMA synchronous = NORMAL")
         await db.execute("PRAGMA busy_timeout = 5000")
         yield db
@@ -211,7 +468,14 @@ def prune_runtime_caches(max_keys: int = 500, ttl_sec: float = 1800.0) -> None:
     # Prune spam records older than 2 minutes
     cutoff_spam = now_ts - 120.0
     for uid in list(user_spam_records.keys()):
-        recs = [t for t in user_spam_records.get(uid, []) if t >= cutoff_spam]
+        recs = []
+        for t in user_spam_records.get(uid, []):
+            if isinstance(t, (int, float)) and t >= cutoff_spam:
+                recs.append(float(t))
+            elif isinstance(t, str):
+                dt_t = parse_mmt(t)
+                if dt_t and dt_t.timestamp() >= cutoff_spam:
+                    recs.append(dt_t.timestamp())
         if recs:
             user_spam_records[uid] = recs
         else:
@@ -300,7 +564,9 @@ async def init_db(application: Application = None):
                 idempotency_key TEXT,
                 supplier_sent_robux INTEGER DEFAULT 0,
                 checkout_id TEXT,
-                giftcard_code TEXT
+                giftcard_code TEXT,
+                promo_tag TEXT DEFAULT '',
+                bonus_robux INTEGER DEFAULT 0
             )
         ''')
 
@@ -382,6 +648,25 @@ async def init_db(application: Application = None):
             await db.execute("ALTER TABLE orders ADD COLUMN kpay_txn_ids_json TEXT DEFAULT '[]'")
         if "receipt_file_ids_json" not in columns:
             await db.execute("ALTER TABLE orders ADD COLUMN receipt_file_ids_json TEXT DEFAULT '[]'")
+        if "item_label" not in columns:
+            await db.execute("ALTER TABLE orders ADD COLUMN item_label TEXT DEFAULT ''")
+        if "promo_tag" not in columns:
+            await db.execute("ALTER TABLE orders ADD COLUMN promo_tag TEXT DEFAULT ''")
+        if "bonus_robux" not in columns:
+            await db.execute("ALTER TABLE orders ADD COLUMN bonus_robux INTEGER DEFAULT 0")
+            await db.execute("UPDATE orders SET bonus_robux = 0 WHERE bonus_robux IS NULL")
+
+        # Enforce unique non-empty KPay transaction IDs (NULL/empty legacy rows allowed)
+        try:
+            await db.execute(
+                """
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_kpay_txn_unique
+                ON orders(kpay_txn_id)
+                WHERE kpay_txn_id IS NOT NULL AND TRIM(kpay_txn_id) != ''
+                """
+            )
+        except sqlite3.IntegrityError as exc_idx:
+            print(f"[DB WARN] Could not create idx_orders_kpay_txn_unique (legacy duplicates exist): {exc_idx}")
 
         await db.execute('''
             CREATE TABLE IF NOT EXISTS reviews (
@@ -733,6 +1018,159 @@ async def init_db(application: Application = None):
             await db.execute("ALTER TABLE miniapp_checkouts ADD COLUMN bf_hold_account_ids_json TEXT DEFAULT '[]'")
         if "bf_hold_expires_at" not in ma_cols:
             await db.execute("ALTER TABLE miniapp_checkouts ADD COLUMN bf_hold_expires_at TEXT DEFAULT ''")
+        if "creator_code" not in ma_cols:
+            await db.execute("ALTER TABLE miniapp_checkouts ADD COLUMN creator_code TEXT DEFAULT ''")
+
+        mr_cols = {r[1] for r in await (await db.execute("PRAGMA table_info(miniapp_receipts)")).fetchall()}
+        if "local_staging_path" not in mr_cols:
+            await db.execute("ALTER TABLE miniapp_receipts ADD COLUMN local_staging_path TEXT DEFAULT ''")
+        if "reupload_rejected" not in mr_cols:
+            await db.execute("ALTER TABLE miniapp_receipts ADD COLUMN reupload_rejected INTEGER DEFAULT 0")
+
+        wt_cols = {r[1] for r in await (await db.execute("PRAGMA table_info(wallet_topups)")).fetchall()}
+        if "local_staging_path" not in wt_cols:
+            await db.execute("ALTER TABLE wallet_topups ADD COLUMN local_staging_path TEXT DEFAULT ''")
+
+        ord_cols_v4 = {r[1] for r in await (await db.execute("PRAGMA table_info(orders)")).fetchall()}
+        if "creator_code" not in ord_cols_v4:
+            await db.execute("ALTER TABLE orders ADD COLUMN creator_code TEXT DEFAULT ''")
+
+        cust_cols_v4 = {r[1] for r in await (await db.execute("PRAGMA table_info(customers)")).fetchall()}
+        if "review_cashback_claimed" not in cust_cols_v4:
+            await db.execute("ALTER TABLE customers ADD COLUMN review_cashback_claimed INTEGER DEFAULT 0")
+        if "referral_code" not in cust_cols_v4:
+            await db.execute("ALTER TABLE customers ADD COLUMN referral_code TEXT DEFAULT ''")
+        await db.execute(
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_customers_referral_code_unique
+            ON customers (referral_code)
+            WHERE referral_code IS NOT NULL AND TRIM(referral_code) != ''
+            """
+        )
+        # One-time backfill for customers who already claimed REVIEW_CASHBACK
+        try:
+            await db.execute(
+                """
+                UPDATE customers
+                SET review_cashback_claimed = 1
+                WHERE COALESCE(review_cashback_claimed, 0) = 0
+                  AND tg_user_id IN (
+                      SELECT DISTINCT tg_user_id FROM wallet_ledger WHERE tx_type = 'REVIEW_CASHBACK'
+                  )
+                """
+            )
+        except Exception:
+            pass
+
+        await db.execute('''
+            CREATE TABLE IF NOT EXISTS creator_codes (
+                code TEXT PRIMARY KEY,
+                creator_name TEXT NOT NULL,
+                tg_handle TEXT DEFAULT '',
+                is_active INTEGER DEFAULT 1,
+                notes TEXT DEFAULT '',
+                created_at TEXT NOT NULL
+            )
+        ''')
+        await db.execute('''
+            CREATE TABLE IF NOT EXISTS user_notifications (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                tg_user_id INTEGER NOT NULL,
+                kind TEXT NOT NULL,
+                ref_id TEXT DEFAULT '',
+                title_en TEXT NOT NULL,
+                title_my TEXT NOT NULL,
+                body_en TEXT NOT NULL,
+                body_my TEXT NOT NULL,
+                deep_link_type TEXT DEFAULT '',
+                deep_link_id TEXT DEFAULT '',
+                is_read INTEGER DEFAULT 0,
+                created_at TEXT NOT NULL
+            )
+        ''')
+        await db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_user_notifs_user ON user_notifications (tg_user_id, is_read, id DESC)"
+        )
+
+        # Web Auth & Unified Identity migrations
+        cust_cols_v5 = {r[1] for r in await (await db.execute("PRAGMA table_info(customers)")).fetchall()}
+        if "email" not in cust_cols_v5:
+            await db.execute("ALTER TABLE customers ADD COLUMN email TEXT DEFAULT ''")
+        if "email_verified" not in cust_cols_v5:
+            await db.execute("ALTER TABLE customers ADD COLUMN email_verified INTEGER DEFAULT 0")
+        if "linked_tg_id" not in cust_cols_v5:
+            await db.execute("ALTER TABLE customers ADD COLUMN linked_tg_id INTEGER DEFAULT 0")
+        if "auth_provider" not in cust_cols_v5:
+            await db.execute("ALTER TABLE customers ADD COLUMN auth_provider TEXT DEFAULT 'telegram'")
+
+        await db.execute('''
+            CREATE TABLE IF NOT EXISTS user_auth_identities (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                customer_uid INTEGER NOT NULL,
+                provider TEXT NOT NULL,
+                provider_uid TEXT NOT NULL,
+                email TEXT DEFAULT '',
+                canonical_email TEXT DEFAULT '',
+                password_hash TEXT DEFAULT '',
+                email_verified INTEGER DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE(provider, provider_uid)
+            )
+        ''')
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_auth_id_cust ON user_auth_identities (customer_uid)")
+        await db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_auth_id_canon_email ON user_auth_identities (canonical_email) WHERE canonical_email != ''"
+        )
+
+        await db.execute('''
+            CREATE TABLE IF NOT EXISTS web_sessions (
+                token_hash TEXT PRIMARY KEY,
+                customer_uid INTEGER NOT NULL,
+                device_id TEXT DEFAULT '',
+                fp_hash TEXT DEFAULT '',
+                ip_hash TEXT DEFAULT '',
+                ip_subnet TEXT DEFAULT '',
+                user_agent TEXT DEFAULT '',
+                created_at TEXT NOT NULL,
+                last_seen_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                revoked INTEGER DEFAULT 0
+            )
+        ''')
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_web_sessions_cust ON web_sessions (customer_uid, revoked)")
+
+        await db.execute('''
+            CREATE TABLE IF NOT EXISTS email_tokens (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                customer_uid INTEGER NOT NULL,
+                email TEXT NOT NULL,
+                purpose TEXT NOT NULL,
+                code_hash TEXT NOT NULL,
+                link_token_hash TEXT NOT NULL,
+                attempts INTEGER DEFAULT 0,
+                expires_at TEXT NOT NULL,
+                used_at TEXT DEFAULT '',
+                created_at TEXT NOT NULL
+            )
+        ''')
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_email_tokens_lookup ON email_tokens (customer_uid, purpose, used_at)")
+
+        await db.execute('''
+            CREATE TABLE IF NOT EXISTS auth_device_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                customer_uid INTEGER NOT NULL,
+                event_type TEXT NOT NULL,
+                ip_hash TEXT DEFAULT '',
+                ip_subnet TEXT DEFAULT '',
+                device_id TEXT DEFAULT '',
+                fp_hash TEXT DEFAULT '',
+                created_at TEXT NOT NULL
+            )
+        ''')
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_auth_dev_ip ON auth_device_logs (event_type, ip_hash, created_at)")
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_auth_dev_dev ON auth_device_logs (event_type, device_id, created_at)")
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_auth_dev_cust ON auth_device_logs (customer_uid, id DESC)")
         await db.execute(
             """
             CREATE UNIQUE INDEX IF NOT EXISTS idx_ma_checkouts_req
@@ -906,11 +1344,24 @@ async def init_db(application: Application = None):
             ('collab_dm_user_id', ''),
             ('collab_business_conn_id', ''),
             ('support_group_id', '0'),
+            ('action_group_id', '0'),
+            ('revoked_admin_ids', ''),
             ('review_channel_id', '0'),
             ('review_reward_coins', '300'),
             ('referral_reward_coins', '500'),
+            ('toggle_review_cashback', '0'),
+            ('toggle_referral_reward', '0'),
+            ('referral_reward_mode', 'percent'),
+            ('referral_reward_pct', '2'),
+            ('referral_min_order_mmk', '5000'),
+            ('referral_reward_cap_mmk', '5000'),
+            ('referral_scope', 'first_order'),
+            ('referral_payout_target', 'referrer_only'),
+            ('max_pending_review_checkouts', '2'),
             ('roblox_group_ids', ''),
             ('bf_markup_mmk', '0'),
+            ('bf_gp_rate_mmk', '35'),
+            ('bf_gp_buy_rate', '0'),
         ]
         for k, v in default_configs:
             await db.execute("INSERT OR IGNORE INTO bot_config (key, value) VALUES (?, ?)", (k, v))
@@ -989,6 +1440,14 @@ async def init_db(application: Application = None):
             if aid and int(aid) > 0:
                 _dynamic_admin_ids.add(int(aid))
 
+        # Populate revoked secondary .env admins cache
+        rev_row = await (await db.execute("SELECT value FROM bot_config WHERE key = 'revoked_admin_ids'")).fetchone()
+        _revoked_admin_ids.clear()
+        if rev_row and rev_row[0]:
+            for tok in re.split(r"[,\s]+", str(rev_row[0]).strip()):
+                if tok.isdigit() and int(tok) > 0 and int(tok) != ADMIN_USER_ID:
+                    _revoked_admin_ids.add(int(tok))
+
         await db.commit()
         invalidate_config_cache()
 
@@ -1022,6 +1481,15 @@ async def get_config(key: str, default: str = "") -> str:
     return default
 
 
+async def get_bf_gp_rate_mmk() -> int:
+    raw = await get_config("bf_gp_rate_mmk", "35")
+    try:
+        val = int(round(float(raw or 35)))
+        return val if 1 <= val <= 500 else 35
+    except (TypeError, ValueError):
+        return 35
+
+
 async def set_config(key: str, value: str):
     sval = str(value)
     async with open_db() as db:
@@ -1029,6 +1497,7 @@ async def set_config(key: str, value: str):
         await db.commit()
     if _config_cache_loaded and _config_cache_db_path == DB_PATH:
         _config_cache[key] = sval
+    notify_store_meta_changed()
 
 
 async def is_feature_enabled(key: str, default: str = '1') -> bool:
@@ -1189,6 +1658,48 @@ async def get_ops_chat_id() -> int:
     return ADMIN_USER_ID
 
 
+async def get_action_group_id() -> int:
+    raw = (await get_config('action_group_id', '0')).strip()
+    try:
+        return int(raw) if raw else 0
+    except ValueError:
+        return 0
+
+
+async def get_action_chat_id() -> int:
+    """Destination for errors, failed purchases, low balance & action-needed alerts."""
+    act_id = await get_action_group_id()
+    if act_id != 0:
+        return act_id
+    return await get_ops_chat_id()
+
+
+def get_revoked_admin_ids() -> set[int]:
+    return set(_revoked_admin_ids)
+
+
+async def _persist_revoked_admin_ids() -> None:
+    await set_config('revoked_admin_ids', ",".join(str(x) for x in sorted(_revoked_admin_ids)))
+
+
+async def revoke_env_admin(user_id: int) -> tuple[bool, str]:
+    uid = int(user_id)
+    if uid == ADMIN_USER_ID:
+        return False, f"🔒 Primary owner <code>{uid}</code> cannot be revoked."
+    if uid not in ADMIN_USER_IDS:
+        return False, f"❌ <code>{uid}</code> is not an .env admin."
+    _revoked_admin_ids.add(uid)
+    await _persist_revoked_admin_ids()
+    return True, f"🚫 Revoked access for <code>{uid}</code>."
+
+
+async def restore_env_admin(user_id: int) -> tuple[bool, str]:
+    uid = int(user_id)
+    _revoked_admin_ids.discard(uid)
+    await _persist_revoked_admin_ids()
+    return True, f"♻️ Restored access for <code>{uid}</code>."
+
+
 # ==========================================
 # DYNAMIC ADMIN MANAGEMENT (SQLITE + CACHE)
 # ==========================================
@@ -1247,10 +1758,12 @@ async def toggle_db_admin(user_id: int) -> tuple[bool, str, bool]:
 
 
 async def remove_db_admin(user_id: int) -> tuple[bool, str]:
-    """Removes a DB admin. Root .env admins cannot be removed."""
+    """Removes a DB admin, or revokes a secondary .env admin (primary owner stays locked)."""
     uid = int(user_id)
+    if uid == ADMIN_USER_ID:
+        return False, f"🔒 Primary owner <code>{uid}</code> cannot be removed."
     if uid in ADMIN_USER_IDS:
-        return False, f"🔒 <code>{uid}</code> is a root (.env) admin and cannot be removed."
+        return await revoke_env_admin(uid)
     async with aiosqlite.connect(DB_PATH) as db:
         cur = await db.execute("DELETE FROM admins WHERE user_id = ?", (uid,))
         await db.commit()
@@ -1291,7 +1804,7 @@ async def notify_ops_error(
         for k in [k for k, v in _ops_alert_throttle.items() if v < cutoff]:
             _ops_alert_throttle.pop(k, None)
 
-    target_chat = await get_ops_chat_id()
+    target_chat = await get_action_chat_id()
     if not target_chat:
         return False
 
@@ -1357,6 +1870,96 @@ _IDEMPOTENT_WALLET_TX_TYPES = {
 }
 
 
+async def ensure_customer_referral_code(db: aiosqlite.Connection, tg_user_id: int) -> str:
+    """Returns or generates a unique 6-character unambiguous referral code for tg_user_id."""
+    uid = int(tg_user_id)
+    if uid <= 0:
+        return ""
+    row = await (
+        await db.execute("SELECT COALESCE(referral_code, '') FROM customers WHERE tg_user_id = ?", (uid,))
+    ).fetchone()
+    if row and str(row[0] or "").strip():
+        return str(row[0]).strip().upper()
+    import random as _rnd
+    for _ in range(25):
+        candidate = "".join(_rnd.choice(_REF_CODE_ALPHABET) for _ in range(6))
+        try:
+            cur = await db.execute(
+                "UPDATE customers SET referral_code = ? WHERE tg_user_id = ? AND (referral_code IS NULL OR TRIM(referral_code) = '')",
+                (candidate, uid),
+            )
+            if cur.rowcount == 1:
+                return candidate
+            row2 = await (
+                await db.execute("SELECT COALESCE(referral_code, '') FROM customers WHERE tg_user_id = ?", (uid,))
+            ).fetchone()
+            if row2 and str(row2[0] or "").strip():
+                return str(row2[0]).strip().upper()
+        except sqlite3.IntegrityError:
+            continue
+    return f"U{uid}"[-8:]
+
+
+async def add_user_notification(
+    tg_user_id: int,
+    kind: str,
+    ref_id: str,
+    title_en: str,
+    title_my: str,
+    body_en: str,
+    body_my: str,
+    deep_link_type: str = "",
+    deep_link_id: str = "",
+    db: aiosqlite.Connection | None = None,
+) -> int:
+    """Inserts a bilingual notification for the buyer and prunes oldest rows past 100/user."""
+    uid = int(tg_user_id or 0)
+    if uid <= 0:
+        return 0
+    now_iso = now_mmt_iso()
+
+    async def _do_insert(conn: aiosqlite.Connection) -> int:
+        cur = await conn.execute(
+            """
+            INSERT INTO user_notifications (
+                tg_user_id, kind, ref_id, title_en, title_my, body_en, body_my,
+                deep_link_type, deep_link_id, is_read, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+            """,
+            (
+                uid,
+                str(kind or "INFO")[:40],
+                str(ref_id or "")[:64],
+                str(title_en or "")[:120],
+                str(title_my or title_en or "")[:160],
+                str(body_en or "")[:300],
+                str(body_my or body_en or "")[:360],
+                str(deep_link_type or "")[:32],
+                str(deep_link_id or ref_id or "")[:64],
+                now_iso,
+            ),
+        )
+        nid = int(cur.lastrowid or 0)
+        await conn.execute(
+            """
+            DELETE FROM user_notifications
+            WHERE tg_user_id = ?
+              AND id NOT IN (
+                  SELECT id FROM user_notifications WHERE tg_user_id = ? ORDER BY id DESC LIMIT 100
+              )
+            """,
+            (uid, uid),
+        )
+        return nid
+
+    if db is not None:
+        return await _do_insert(db)
+    async with open_db() as conn:
+        nid = await _do_insert(conn)
+        await conn.commit()
+        return nid
+
+
 async def ensure_customer_row(
     db: aiosqlite.Connection,
     tg_user_id: int,
@@ -1380,8 +1983,8 @@ async def ensure_customer_row(
             has_vouched, vouch_count, a_coins, wallet_balance_mmk,
             wallet_lifetime_topup_mmk, wallet_lifetime_spent_mmk,
             custom_display_name, hide_from_leaderboard, created_at,
-            referred_by, referral_rewarded
-        ) VALUES (?, ?, ?, '', 0, 0, 0, '', ?, 0, 0, 0, 0, 0, 0, '', 0, ?, 0, 0)
+            referred_by, referral_rewarded, review_cashback_claimed, referral_code
+        ) VALUES (?, ?, ?, '', 0, 0, 0, '', ?, 0, 0, 0, 0, 0, 0, '', 0, ?, 0, 0, 0, '')
         """,
         (uid, clean_u, clean_f, now_iso, now_iso),
     )
@@ -1396,6 +1999,7 @@ async def ensure_customer_row(
             """,
             (clean_u, clean_u, clean_f, clean_f, now_iso, uid),
         )
+    await ensure_customer_referral_code(db, uid)
 
 
 async def credit_wallet_mmk(
@@ -1567,7 +2171,9 @@ async def record_customer_completed_order(
     roblox_user: str = "",
     robux_amount: int = 0,
     sale_price: int = 0,
-    order_time: str = ""
+    order_time: str = "",
+    order_ref_id: str = "",
+    paid_cash_mmk: int | None = None,
 ) -> dict | None:
     if not tg_user_id or int(tg_user_id) <= 0:
         return None
@@ -1618,26 +2224,154 @@ async def record_customer_completed_order(
             )).fetchone()
             new_tot_ord, new_tot_rbx, new_tot_mmk = (int(tot_row[0] or 0), int(tot_row[1] or 0), int(tot_row[2] or 0)) if tot_row else (1, int(robux_amount or 0), int(sale_price or 0))
 
-            if int(ref_by or 0) > 0 and int(ref_by) != uid and int(ref_rew or 0) == 0 and int(sale_price or 0) >= 3000:
-                cfg_row = await (await db.execute("SELECT value FROM bot_config WHERE key = 'referral_reward_coins'")).fetchone()
+            if int(ref_by or 0) > 0 and int(ref_by) != uid:
+                cfg_ref = dict(await (await db.execute(
+                    """
+                    SELECT key, value FROM bot_config WHERE key IN (
+                        'toggle_referral_reward', 'referral_reward_coins',
+                        'referral_reward_mode', 'referral_reward_pct',
+                        'referral_min_order_mmk', 'referral_reward_cap_mmk',
+                        'referral_scope', 'referral_payout_target'
+                    )
+                    """
+                )).fetchall())
+                ref_enabled = str(cfg_ref.get("toggle_referral_reward", "0") or "0").strip() == "1"
+                mode = str(cfg_ref.get("referral_reward_mode", "percent") or "percent").strip().lower()
+                scope = str(cfg_ref.get("referral_scope", "first_order") or "first_order").strip().lower()
+                target = str(cfg_ref.get("referral_payout_target", "referrer_only") or "referrer_only").strip().lower()
                 try:
-                    reward_amt = max(0, int((cfg_row[0] if cfg_row else "500") or 500))
+                    min_mmk = max(0, int(cfg_ref.get("referral_min_order_mmk", "5000") or 5000))
                 except ValueError:
-                    reward_amt = 500
-                cur_rew = await db.execute(
-                    "UPDATE customers SET referral_rewarded = 1 WHERE tg_user_id = ? AND COALESCE(referral_rewarded, 0) = 0",
-                    (uid,),
-                )
-                if cur_rew.rowcount == 1 and reward_amt > 0:
-                    await credit_wallet_mmk(
-                        db, int(ref_by), reward_amt, "REFERRAL_CASHBACK",
-                        ref_id=f"REF-{uid}", note=f"Referral bonus for user {uid}",
-                    )
-                    await credit_wallet_mmk(
-                        db, uid, reward_amt, "REFERRAL_WELCOME",
-                        ref_id=f"REFW-{uid}", note=f"Welcome referral bonus from {ref_by}",
-                    )
-                    referral_awarded = {"referrer_id": int(ref_by), "buyer_id": uid, "coins": reward_amt}
+                    min_mmk = 5000
+                try:
+                    cap_mmk = max(0, int(cfg_ref.get("referral_reward_cap_mmk", "5000") or 5000))
+                except ValueError:
+                    cap_mmk = 5000
+                try:
+                    pct = max(0.0, min(25.0, float(cfg_ref.get("referral_reward_pct", "2") or 2)))
+                except ValueError:
+                    pct = 2.0
+                try:
+                    fixed_amt = max(0, int(cfg_ref.get("referral_reward_coins", "500") or 500))
+                except ValueError:
+                    fixed_amt = 500
+
+                eligible_mmk = int(paid_cash_mmk) if paid_cash_mmk is not None else int(sale_price or 0)
+                scope_ok = False
+                if scope == "all_orders":
+                    scope_ok = True
+                elif scope == "first_3":
+                    cnt_r = await (await db.execute(
+                        "SELECT COUNT(*) FROM wallet_ledger WHERE tg_user_id = ? AND tx_type = 'REFERRAL_CASHBACK' AND note LIKE ?",
+                        (int(ref_by), f"%buyer {uid}%"),
+                    )).fetchone()
+                    scope_ok = int((cnt_r[0] if cnt_r else 0) or 0) < 3
+                else:
+                    scope_ok = int(ref_rew or 0) == 0
+
+                if ref_enabled and scope_ok and eligible_mmk >= min_mmk:
+                    # Anti-abuse multi-signal check (device/fp overlap, Roblox username overlap, same-IP 24h)
+                    abuse_reason = ""
+                    try:
+                        # 1. Device ID or Fingerprint overlap
+                        dev_hit = await (await db.execute(
+                            """
+                            SELECT 1 FROM (
+                                SELECT device_id, fp_hash FROM auth_device_logs WHERE customer_uid = ?
+                                UNION
+                                SELECT device_id, fp_hash FROM web_sessions WHERE customer_uid = ?
+                            ) a
+                            JOIN (
+                                SELECT device_id, fp_hash FROM auth_device_logs WHERE customer_uid = ?
+                                UNION
+                                SELECT device_id, fp_hash FROM web_sessions WHERE customer_uid = ?
+                            ) b
+                              ON (a.device_id != '' AND a.device_id = b.device_id)
+                              OR (a.fp_hash != '' AND a.fp_hash = b.fp_hash)
+                            LIMIT 1
+                            """,
+                            (uid, uid, int(ref_by), int(ref_by)),
+                        )).fetchone()
+                        if dev_hit:
+                            abuse_reason = "shared_device"
+                    except Exception:
+                        pass
+
+                    if not abuse_reason:
+                        # 2. Roblox username overlap between buyer and referrer
+                        ref_r_row = await (await db.execute(
+                            "SELECT COALESCE(roblox_usernames, '') FROM customers WHERE tg_user_id = ?",
+                            (int(ref_by),),
+                        )).fetchone()
+                        ref_names = {x.lower() for x in extract_clean_roblox_names(ref_r_row[0] if ref_r_row else "")}
+                        buyer_names = {x.lower() for x in merged_rblx} | {x.lower() for x in new_rblx}
+                        if ref_names and buyer_names and (ref_names & buyer_names):
+                            abuse_reason = "shared_roblox"
+
+                    if not abuse_reason:
+                        try:
+                            cutoff_24h = (now_mmt() - datetime.timedelta(hours=24)).isoformat()
+                            ip_hit = await (await db.execute(
+                                """
+                                SELECT 1 FROM auth_device_logs a
+                                JOIN auth_device_logs b
+                                  ON a.ip_hash != '' AND a.ip_hash = b.ip_hash
+                                WHERE a.customer_uid = ? AND b.customer_uid = ?
+                                  AND a.created_at >= ? AND b.created_at >= ?
+                                LIMIT 1
+                                """,
+                                (uid, int(ref_by), cutoff_24h, cutoff_24h),
+                            )).fetchone()
+                            if ip_hit:
+                                abuse_reason = "shared_ip_24h"
+                        except Exception:
+                            pass
+
+                    if mode == "percent":
+                        raw_rew = int(round(eligible_mmk * (pct / 100.0)))
+                        reward_amt = min(cap_mmk, raw_rew) if cap_mmk > 0 else raw_rew
+                    else:
+                        reward_amt = fixed_amt
+
+                    if abuse_reason:
+                        print(f"[REFERRAL BLOCKED] buyer={uid} referrer={ref_by} reason={abuse_reason} order={order_ref_id}")
+                    elif reward_amt > 0:
+                        ref_tag = (order_ref_id or f"{uid}").lstrip("#")
+                        ledger_ref = f"REF-{ref_tag}"
+                        try:
+                            await credit_wallet_mmk(
+                                db, int(ref_by), reward_amt, "REFERRAL_CASHBACK",
+                                ref_id=ledger_ref, note=f"Referral bonus ({reward_amt:,} Ks) for buyer {uid} order {order_ref_id}",
+                            )
+                            await db.execute(
+                                "UPDATE customers SET referral_rewarded = 1 WHERE tg_user_id = ?",
+                                (uid,),
+                            )
+                            await add_user_notification(
+                                int(ref_by), "WALLET_CREDIT", ledger_ref,
+                                f"Referral Bonus +{reward_amt:,} Ks!",
+                                f"ဖိတ်ခေါ်မှု ဆုကြေး +{reward_amt:,} Ks ရရှိပါပြီ!",
+                                f"Your friend completed an order. +{reward_amt:,} Ks was added to your AShop Wallet.",
+                                f"သင့်သူငယ်ချင်း အော်ဒါပြီးစီး၍ Wallet ထဲသို့ +{reward_amt:,} Ks ထည့်ပေးလိုက်ပါပြီ။",
+                                deep_link_type="wallet", deep_link_id="", db=db,
+                            )
+                            if target == "both":
+                                await credit_wallet_mmk(
+                                    db, uid, reward_amt, "REFERRAL_WELCOME",
+                                    ref_id=f"REFW-{ref_tag}", note=f"Welcome referral bonus from {ref_by}",
+                                )
+                                await add_user_notification(
+                                    uid, "WALLET_CREDIT", f"REFW-{ref_tag}",
+                                    f"Welcome Bonus +{reward_amt:,} Ks!",
+                                    f"ကြိုဆိုဆုကြေး +{reward_amt:,} Ks ရရှိပါပြီ!",
+                                    f"Thanks for ordering! +{reward_amt:,} Ks referral bonus added to your Wallet.",
+                                    f"အော်ဒါပြီးစီး၍ +{reward_amt:,} Ks ဆုကြေး Wallet ထဲသို့ ထည့်ပေးလိုက်ပါပြီ။",
+                                    deep_link_type="wallet", deep_link_id="", db=db,
+                                )
+                            referral_awarded = {"referrer_id": int(ref_by), "buyer_id": uid, "coins": reward_amt, "target": target}
+                        except ValueError:
+                            # Duplicate ledger ref already credited
+                            pass
 
             await db.commit()
             return {
@@ -1710,12 +2444,13 @@ async def record_customer_vouch(
     full_name: str = "",
     ref_id: str = "",
     is_public: bool = True,
-):
+) -> bool:
     if not tg_user_id or int(tg_user_id) <= 0:
-        return
+        return False
 
     uid = int(tg_user_id)
     now_iso = now_mmt_iso()
+    clean_ref = (ref_id or "").strip()
     clean_uname = (username or "").strip().lstrip("@")
     if clean_uname.lower() == "unknown" or clean_uname.isdigit():
         clean_uname = ""
@@ -1723,10 +2458,22 @@ async def record_customer_vouch(
     clean_rev = (review_text or "").strip()
 
     async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute('''
-            INSERT INTO reviews (ref_id, tg_user_id, username, full_name, stars, review_text, is_public, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        ''', (ref_id or "", uid, clean_uname, clean_fname, int(stars), clean_rev, 1 if is_public else 0, now_iso))
+        if clean_ref:
+            dup = await (
+                await db.execute(
+                    "SELECT 1 FROM reviews WHERE UPPER(ref_id) = UPPER(?) LIMIT 1",
+                    (clean_ref,),
+                )
+            ).fetchone()
+            if dup:
+                return False
+        try:
+            await db.execute('''
+                INSERT INTO reviews (ref_id, tg_user_id, username, full_name, stars, review_text, is_public, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ''', (clean_ref, uid, clean_uname, clean_fname, int(stars), clean_rev, 1 if is_public else 0, now_iso))
+        except sqlite3.IntegrityError:
+            return False
 
         cur = await db.execute("SELECT username, full_name, vouch_count FROM customers WHERE tg_user_id = ?", (uid,))
         row = await cur.fetchone()
@@ -1750,6 +2497,123 @@ async def record_customer_vouch(
                 ) VALUES (?, ?, ?, '', 0, 0, 0, ?, ?, 1, 1, ?, ?, ?)
             ''', (uid, clean_uname, clean_fname, now_iso, now_iso, int(stars), clean_rev, now_iso))
         await db.commit()
+    return True
+
+
+async def _aggregate_customer_order_breakdowns(
+    db: aiosqlite.Connection,
+    tg_user_id: int,
+    username: str,
+    legacy_roblox: str = "",
+) -> tuple[dict[str, dict[str, int]], list[dict[str, object]]]:
+    """Aggregates completed order totals by delivery method and by Roblox username."""
+    uname_clean = (username or "").strip().lstrip("@")
+    if tg_user_id > 0:
+        cur = await db.execute(
+            """
+            SELECT UPPER(COALESCE(method, 'GROUP')), roblox_user, robux_amount, sale_price
+            FROM orders
+            WHERE status = 'COMPLETED'
+              AND (customer_chat_id = ? OR (COALESCE(customer_chat_id, 0) = 0 AND ? != '' AND LOWER(REPLACE(customer, '@', '')) = LOWER(?)))
+            """,
+            (tg_user_id, uname_clean, uname_clean),
+        )
+    elif uname_clean:
+        cur = await db.execute(
+            """
+            SELECT UPPER(COALESCE(method, 'GROUP')), roblox_user, robux_amount, sale_price
+            FROM orders
+            WHERE status = 'COMPLETED' AND LOWER(REPLACE(customer, '@', '')) = LOWER(?)
+            """,
+            (uname_clean,),
+        )
+    elif legacy_roblox:
+        cur = await db.execute(
+            """
+            SELECT UPPER(COALESCE(method, 'GROUP')), roblox_user, robux_amount, sale_price
+            FROM orders
+            WHERE status = 'COMPLETED' AND LOWER(roblox_user) LIKE ?
+            """,
+            (f"%{legacy_roblox.lower()}%",),
+        )
+    else:
+        return {}, []
+
+    rows = await cur.fetchall()
+    by_method: dict[str, dict[str, int]] = {}
+    by_roblox: dict[str, dict[str, object]] = {}
+
+    for m_raw, r_user, rbx, sale in rows:
+        m = str(m_raw or "GROUP").upper().strip()
+        rbx_i = int(rbx or 0)
+        sale_i = int(sale or 0)
+        is_rbx_method = m not in ("GIFTCARD", "BLOXFRUIT", "BF_GAMEPASS")
+
+        mb = by_method.setdefault(m, {"count": 0, "robux": 0, "spent_mmk": 0})
+        mb["count"] += 1
+        if is_rbx_method:
+            mb["robux"] += rbx_i
+        mb["spent_mmk"] += sale_i
+
+        if m in ("GIFTCARD", "BLOXFRUIT"):
+            continue
+        raw_ru = str(r_user or "").strip()
+        if not raw_ru or raw_ru.upper() in ("N/A", "GIFT_CARD"):
+            continue
+
+        # Parse multi-account strings like "user1:200, user2:300"
+        parts: list[tuple[str, int]] = []
+        if ":" in raw_ru and "," in raw_ru:
+            for seg in raw_ru.split(","):
+                seg = seg.strip()
+                if ":" in seg:
+                    u_s, a_s = seg.split(":", 1)
+                    u_c = u_s.strip().lstrip("@")
+                    try:
+                        a_i = int(a_s.strip().replace(",", ""))
+                    except ValueError:
+                        a_i = 0
+                    if u_c and u_c.upper() not in ("N/A", "GIFT_CARD"):
+                        parts.append((u_c, a_i))
+        elif ":" in raw_ru and re.match(r"^[A-Za-z0-9_@]{3,21}:\s*[\d,]+$", raw_ru):
+            u_s, a_s = raw_ru.split(":", 1)
+            u_c = u_s.strip().lstrip("@")
+            try:
+                a_i = int(a_s.strip().replace(",", ""))
+            except ValueError:
+                a_i = rbx_i
+            parts.append((u_c, a_i))
+        else:
+            parts.append((raw_ru.lstrip("@"), rbx_i))
+
+        tot_part_rbx = sum(max(0, a) for _, a in parts) or 1
+        for u_c, a_i in parts:
+            key = u_c.lower()
+            entry = by_roblox.get(key)
+            if entry is None:
+                entry = {
+                    "username": u_c,
+                    "count": 0,
+                    "robux": 0,
+                    "spent_mmk": 0,
+                    "methods": [],
+                }
+                by_roblox[key] = entry
+            entry["count"] = int(entry["count"]) + 1
+            if is_rbx_method:
+                entry["robux"] = int(entry["robux"]) + max(0, a_i)
+            share_mmk = sale_i if len(parts) == 1 else int(round(sale_i * (max(0, a_i) / tot_part_rbx)))
+            entry["spent_mmk"] = int(entry["spent_mmk"]) + share_mmk
+            m_list: list[str] = entry["methods"]  # type: ignore[assignment]
+            if m not in m_list:
+                m_list.append(m)
+
+    roblox_list = sorted(
+        by_roblox.values(),
+        key=lambda x: (int(x["spent_mmk"]), int(x["robux"])),
+        reverse=True,
+    )
+    return by_method, roblox_list
 
 
 async def lookup_customer_profile(query_str: str) -> dict | None:
@@ -1761,7 +2625,7 @@ async def lookup_customer_profile(query_str: str) -> dict | None:
         row = None
         if q.isdigit():
             cur = await db.execute(
-                "SELECT tg_user_id, username, full_name, roblox_usernames, total_orders, total_robux, total_spent_mmk, first_order_at, last_order_at, has_vouched, vouch_count, vouch_stars, vouch_text, last_vouched_at "
+                "SELECT tg_user_id, username, full_name, roblox_usernames, total_orders, total_robux, total_spent_mmk, first_order_at, last_order_at, has_vouched, vouch_count, vouch_stars, vouch_text, last_vouched_at, COALESCE(wallet_balance_mmk, 0), COALESCE(wallet_lifetime_topup_mmk, 0), COALESCE(wallet_lifetime_spent_mmk, 0), COALESCE(created_at, '') "
                 "FROM customers WHERE tg_user_id = ?",
                 (int(q),)
             )
@@ -1769,7 +2633,7 @@ async def lookup_customer_profile(query_str: str) -> dict | None:
 
         if not row:
             cur = await db.execute(
-                "SELECT tg_user_id, username, full_name, roblox_usernames, total_orders, total_robux, total_spent_mmk, first_order_at, last_order_at, has_vouched, vouch_count, vouch_stars, vouch_text, last_vouched_at "
+                "SELECT tg_user_id, username, full_name, roblox_usernames, total_orders, total_robux, total_spent_mmk, first_order_at, last_order_at, has_vouched, vouch_count, vouch_stars, vouch_text, last_vouched_at, COALESCE(wallet_balance_mmk, 0), COALESCE(wallet_lifetime_topup_mmk, 0), COALESCE(wallet_lifetime_spent_mmk, 0), COALESCE(created_at, '') "
                 "FROM customers WHERE LOWER(username) = LOWER(?) LIMIT 1",
                 (q,)
             )
@@ -1777,7 +2641,7 @@ async def lookup_customer_profile(query_str: str) -> dict | None:
 
         if not row:
             cur = await db.execute(
-                "SELECT tg_user_id, username, full_name, roblox_usernames, total_orders, total_robux, total_spent_mmk, first_order_at, last_order_at, has_vouched, vouch_count, vouch_stars, vouch_text, last_vouched_at "
+                "SELECT tg_user_id, username, full_name, roblox_usernames, total_orders, total_robux, total_spent_mmk, first_order_at, last_order_at, has_vouched, vouch_count, vouch_stars, vouch_text, last_vouched_at, COALESCE(wallet_balance_mmk, 0), COALESCE(wallet_lifetime_topup_mmk, 0), COALESCE(wallet_lifetime_spent_mmk, 0), COALESCE(created_at, '') "
                 "FROM customers WHERE LOWER(roblox_usernames) LIKE ?",
                 (f"%{q.lower()}%",)
             )
@@ -1791,6 +2655,9 @@ async def lookup_customer_profile(query_str: str) -> dict | None:
                 row = candidates[0]
 
         if row:
+            method_bd, rblx_bd = await _aggregate_customer_order_breakdowns(
+                db, int(row[0] or 0), str(row[1] or "")
+            )
             return {
                 "source": "customers",
                 "tg_user_id": row[0],
@@ -1800,13 +2667,18 @@ async def lookup_customer_profile(query_str: str) -> dict | None:
                 "total_orders": int(row[4] or 0),
                 "total_robux": int(row[5] or 0),
                 "total_spent_mmk": int(row[6] or 0),
-                "first_order_at": row[7] or "",
+                "first_order_at": row[7] or row[17] or "",
                 "last_order_at": row[8] or "",
                 "has_vouched": int(row[9] or 0),
                 "vouch_count": int(row[10] or 0),
                 "vouch_stars": int(row[11] or 0),
                 "vouch_text": row[12] or "",
                 "last_vouched_at": row[13] or "",
+                "wallet_balance_mmk": int(row[14] or 0),
+                "wallet_lifetime_topup_mmk": int(row[15] or 0),
+                "wallet_lifetime_spent_mmk": int(row[16] or 0),
+                "method_breakdown": method_bd,
+                "roblox_breakdown": rblx_bd,
             }
 
         # Fallback: aggregate from legacy orders without a saved customer_chat_id
@@ -1842,6 +2714,9 @@ async def lookup_customer_profile(query_str: str) -> dict | None:
             tot_rbx += int(rbx or 0)
             tot_mmk += int(sale or 0)
 
+        method_bd, rblx_bd = await _aggregate_customer_order_breakdowns(
+            db, int(found_uid or 0), found_uname, legacy_roblox=q
+        )
         return {
             "source": "orders_legacy",
             "tg_user_id": found_uid or 0,
@@ -1858,6 +2733,11 @@ async def lookup_customer_profile(query_str: str) -> dict | None:
             "vouch_stars": 0,
             "vouch_text": "",
             "last_vouched_at": "",
+            "wallet_balance_mmk": 0,
+            "wallet_lifetime_topup_mmk": 0,
+            "wallet_lifetime_spent_mmk": 0,
+            "method_breakdown": method_bd,
+            "roblox_breakdown": rblx_bd,
         }
 
 
@@ -1904,7 +2784,13 @@ def format_duration(seconds: int) -> str:
 
 
 def is_owner_or_db_admin(user_id: int | None) -> bool:
-    return user_id is not None and (user_id in ADMIN_USER_IDS or user_id in _dynamic_admin_ids)
+    if user_id is None:
+        return False
+    if ADMIN_USER_ID > 0 and user_id == ADMIN_USER_ID:
+        return True
+    if user_id in _revoked_admin_ids:
+        return False
+    return user_id in ADMIN_USER_IDS or user_id in _dynamic_admin_ids
 
 
 def is_admin(user_id: int | None, chat_id: int = 0) -> bool:
@@ -1983,6 +2869,118 @@ async def check_anti_spam(user_id: int, chat_id: int, lang: str, update: Update)
         record["muted_until"] = 0
         user_spam_records[user_id] = record
         return False
+
+
+# ==========================================
+# CHRISTMAS / ROBUX PROMO HELPERS
+# ==========================================
+XMAS_PROMO_DEFAULT_CODE = "XMAS2026"
+XMAS_PROMO_DEFAULT_PCT = 10
+XMAS_PROMO_DEFAULT_MAX_ORDER = 100
+XMAS_PROMO_DEFAULT_POOL_CAP = 5000
+
+_promo_cols_ready = False
+
+
+async def ensure_promo_columns(db: aiosqlite.Connection | None = None) -> None:
+    """Idempotently ensures orders.promo_tag and orders.bonus_robux exist."""
+    global _promo_cols_ready
+    if _promo_cols_ready:
+        return
+
+    async def _apply(conn: aiosqlite.Connection) -> None:
+        cur = await conn.execute("PRAGMA table_info(orders)")
+        cols = {row[1] for row in await cur.fetchall()}
+        changed = False
+        if "promo_tag" not in cols:
+            await conn.execute("ALTER TABLE orders ADD COLUMN promo_tag TEXT DEFAULT ''")
+            changed = True
+        if "bonus_robux" not in cols:
+            await conn.execute("ALTER TABLE orders ADD COLUMN bonus_robux INTEGER DEFAULT 0")
+            await conn.execute("UPDATE orders SET bonus_robux = 0 WHERE bonus_robux IS NULL")
+            changed = True
+        if changed and db is None:
+            await conn.commit()
+
+    if db is not None:
+        await _apply(db)
+    else:
+        async with aiosqlite.connect(DB_PATH) as conn:
+            await _apply(conn)
+    _promo_cols_ready = True
+
+
+async def get_xmas_promo_config() -> dict:
+    enabled = await is_feature_enabled("toggle_xmas_promo", default="1")
+    code = (await get_config("promo_xmas_code", XMAS_PROMO_DEFAULT_CODE) or XMAS_PROMO_DEFAULT_CODE).strip().upper()
+    try:
+        pct = max(0, min(100, int(round(float(await get_config("promo_xmas_pct", str(XMAS_PROMO_DEFAULT_PCT)))))))
+    except ValueError:
+        pct = XMAS_PROMO_DEFAULT_PCT
+    try:
+        max_per_order = max(0, int(round(float(await get_config("promo_xmas_max_per_order", str(XMAS_PROMO_DEFAULT_MAX_ORDER))))))
+    except ValueError:
+        max_per_order = XMAS_PROMO_DEFAULT_MAX_ORDER
+    try:
+        pool_cap = max(0, int(round(float(await get_config("promo_xmas_pool_cap", str(XMAS_PROMO_DEFAULT_POOL_CAP))))))
+    except ValueError:
+        pool_cap = XMAS_PROMO_DEFAULT_POOL_CAP
+    return {
+        "enabled": enabled,
+        "promo_code": code,
+        "pct": pct,
+        "max_per_order": max_per_order,
+        "pool_cap": pool_cap,
+    }
+
+
+async def get_promo_bonus_used(
+    promo_code: str = XMAS_PROMO_DEFAULT_CODE,
+    db: aiosqlite.Connection | None = None,
+) -> int:
+    await ensure_promo_columns(db=db)
+    code = (promo_code or XMAS_PROMO_DEFAULT_CODE).strip().upper()
+    sql = (
+        "SELECT COALESCE(SUM(COALESCE(bonus_robux, 0)), 0) FROM orders "
+        "WHERE UPPER(COALESCE(promo_tag, '')) = UPPER(?) "
+        "AND UPPER(COALESCE(status, '')) NOT IN ('CANCELLED', 'REFUNDED')"
+    )
+    if db is not None:
+        row = await (await db.execute(sql, (code,))).fetchone()
+    else:
+        async with aiosqlite.connect(DB_PATH) as conn:
+            row = await (await conn.execute(sql, (code,))).fetchone()
+    return int(row[0] or 0) if row else 0
+
+
+async def compute_xmas_promo_bonus(
+    base_robux: int,
+    db: aiosqlite.Connection | None = None,
+) -> dict:
+    cfg = await get_xmas_promo_config()
+    base = max(0, int(base_robux or 0))
+    pct = cfg["pct"]
+    max_per_order = cfg["max_per_order"]
+    pool_cap = cfg["pool_cap"]
+    code = cfg["promo_code"]
+
+    raw_bonus = min(max_per_order, int(base * pct // 100)) if (base > 0 and pct > 0 and max_per_order > 0) else 0
+    pool_used = await get_promo_bonus_used(code, db=db)
+    pool_remaining = max(0, pool_cap - pool_used)
+    bonus_robux = min(raw_bonus, pool_remaining)
+    return {
+        "enabled": cfg["enabled"],
+        "promo_code": code,
+        "pct": pct,
+        "max_per_order": max_per_order,
+        "pool_cap": pool_cap,
+        "pool_used": pool_used,
+        "pool_remaining": pool_remaining,
+        "raw_bonus": raw_bonus,
+        "bonus_robux": bonus_robux,
+        "total_robux": base + bonus_robux,
+        "capped_by_pool": raw_bonus > bonus_robux,
+    }
 
 
 # ==========================================
@@ -2204,14 +3202,15 @@ def compute_order_debt_delta(
     cost_price: int,
     paid_to: str,
     own_stock: int | bool,
-    settled: int,
+    settled: int = 0,
 ) -> int:
-    """Computes the partner debt delta contributed by an unsettled order."""
+    """Single source of truth for how an order affects partner_balance_mmk."""
     if int(settled) != 0:
         return 0
-    if paid_to == "FRIEND":
+    p_to = str(paid_to or "ME").upper().strip()
+    if p_to == "FRIEND":
         return int(sale_price) if bool(own_stock) else (int(sale_price) - int(cost_price))
-    if paid_to == "ME":
+    if p_to == "ME":
         return 0 if bool(own_stock) else -int(cost_price)
     return 0
 
@@ -2326,20 +3325,14 @@ async def log_order_debt_add(
     actor_id: int = 0,
     note: str = "",
     db: aiosqlite.Connection | None = None,
-) -> None:
+) -> dict | None:
     """Applies an order's partner debt delta directly to running partner_balance_mmk + debt_ledger."""
     if not await is_feature_enabled("toggle_partner_ledger", default="1"):
-        return
-    # Compute delta based on collector & own_stock (ignore legacy settled flag if caller passed 0)
-    if paid_to == "FRIEND":
-        delta = int(sale_price) if bool(own_stock) else (int(sale_price) - int(cost_price))
-    elif paid_to == "ME":
-        delta = 0 if bool(own_stock) else -int(cost_price)
-    else:
-        delta = 0
+        return None
+    delta = compute_order_debt_delta(sale_price, cost_price, paid_to, own_stock, settled)
     if delta == 0:
-        return
-    await apply_partner_debt_delta(
+        return None
+    return await apply_partner_debt_delta(
         delta,
         "ORDER_ADD",
         actor_id=actor_id,
@@ -2354,9 +3347,30 @@ async def get_debt_base() -> int:
 
 
 async def get_current_partner_debt(exclude_ref: str = "") -> int:
-    raw = await get_config('partner_balance_mmk', '0')
+    """Reads live running partner balance directly from SQLite (never stale cache).
+    If exclude_ref is passed and has an ORDER_ADD entry in debt_ledger, returns its exact balance_before
+    so KPay Verify captions never double-count an order that was just inserted.
+    """
+    async with open_db() as db:
+        clean_ref = (exclude_ref or "").strip()
+        if clean_ref:
+            try:
+                cur_l = await db.execute(
+                    """
+                    SELECT balance_before FROM debt_ledger
+                    WHERE ref_id = ? AND event_type = 'ORDER_ADD'
+                    ORDER BY id DESC LIMIT 1
+                    """,
+                    (clean_ref,),
+                )
+                l_row = await cur_l.fetchone()
+                if l_row is not None and l_row[0] is not None:
+                    return int(round(float(l_row[0])))
+            except Exception:
+                pass
+        row = await (await db.execute("SELECT value FROM bot_config WHERE key = 'partner_balance_mmk'")).fetchone()
     try:
-        return int(round(float(raw or 0)))
+        return int(round(float((row[0] if row else "0") or 0)))
     except ValueError:
         return 0
 
@@ -2614,6 +3628,7 @@ async def expire_stale_miniapp_checkouts() -> int:
     now_iso = now_dt.isoformat()
     reupload_cutoff_iso = (now_dt - datetime.timedelta(hours=24)).isoformat()
     hold_ids_to_release: list[int] = []
+    staged_paths_to_unlink: list[str] = []
     async with open_db() as db:
         await db.execute("BEGIN IMMEDIATE")
         try:
@@ -2629,6 +3644,19 @@ async def expire_stale_miniapp_checkouts() -> int:
             expired_rows = await cur_rows.fetchall()
             for cid, holds_raw in expired_rows:
                 await refund_checkout_wallet_if_any(db, cid, "CHECKOUT_EXPIRED_REFUND")
+                try:
+                    sr = await (
+                        await db.execute(
+                            "SELECT COALESCE(local_staging_path, '') FROM miniapp_receipts WHERE checkout_id = ?",
+                            (cid,),
+                        )
+                    ).fetchall()
+                    for (sp,) in sr:
+                        if sp:
+                            staged_paths_to_unlink.append(str(sp))
+                    await db.execute("UPDATE miniapp_receipts SET local_staging_path = '' WHERE checkout_id = ?", (cid,))
+                except Exception:
+                    pass
                 try:
                     parsed = json.loads(holds_raw or "[]")
                     if isinstance(parsed, list):
@@ -2646,10 +3674,19 @@ async def expire_stale_miniapp_checkouts() -> int:
                 """,
                 (now_iso, now_iso, reupload_cutoff_iso),
             )
+            top_sp_rows = await (
+                await db.execute(
+                    "SELECT COALESCE(local_staging_path, '') FROM wallet_topups WHERE status = 'AWAITING_PAYMENT' AND expires_at < ?",
+                    (now_iso,),
+                )
+            ).fetchall()
+            for (sp,) in top_sp_rows:
+                if sp:
+                    staged_paths_to_unlink.append(str(sp))
             cur_top = await db.execute(
                 """
                 UPDATE wallet_topups
-                SET status = 'EXPIRED', updated_at = ?
+                SET status = 'EXPIRED', local_staging_path = '', updated_at = ?
                 WHERE status = 'AWAITING_PAYMENT' AND expires_at < ?
                 """,
                 (now_iso, now_iso),
@@ -2660,10 +3697,15 @@ async def expire_stale_miniapp_checkouts() -> int:
             await db.rollback()
             raise
 
+    for sp in staged_paths_to_unlink:
+        remove_staged_file(sp)
+    cleanup_old_staged_receipts(24)
+
     if hold_ids_to_release:
         try:
             from bshop_client import bshop_bf_release_hold, is_bshop_configured
-            if is_bshop_configured(require_secret=True):
+            dry_run = os.getenv("BSHOP_DRY_RUN_PURCHASES", "0").strip() == "1"
+            if is_bshop_configured(require_secret=True) or dry_run:
                 bot = get_telegram_bot()
                 for aid in dict.fromkeys(hold_ids_to_release):
                     try:
@@ -2672,6 +3714,11 @@ async def expire_stale_miniapp_checkouts() -> int:
                         print(f"[BF HOLD RELEASE ERR] account_id={aid}: {exc_rel}")
                         if bot is not None:
                             await notify_ops_error(bot, "BF_HOLD_RELEASE", f"Failed to release BF hold #{aid}", str(exc_rel))
+                try:
+                    from miniapp_api import invalidate_bf_catalog_cache
+                    invalidate_bf_catalog_cache()
+                except Exception:
+                    pass
         except Exception as exc_imp:
             print(f"[BF HOLD RELEASE IMPORT ERR] {exc_imp}")
     return expired_count

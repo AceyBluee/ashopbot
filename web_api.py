@@ -84,14 +84,17 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_ORIGINS,
     allow_origin_regex=_cors_regex,
+    allow_credentials=True,
     allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Accept", "Content-Type", "Authorization"],
     max_age=600,
 )
 
 from miniapp_api import router as miniapp_router
+from web_auth import router as web_auth_router
 
 app.include_router(miniapp_router)
+app.include_router(web_auth_router)
 
 
 def _get_ro_connection() -> sqlite3.Connection:
