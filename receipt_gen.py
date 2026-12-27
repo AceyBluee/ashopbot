@@ -1737,8 +1737,16 @@ def _render_bf_gp_receipt_sync(
     if not raw_slugs:
         raw_slugs = ["blox-fruits"]
     is_gift_pass = (len(raw_slugs) == 1 and raw_slugs[0].lower() in ("blox-fruits", "blox-fruits-logo")) or ("gamepass gift" in low_lbl)
+    is_gacha = "chromatic" in low_lbl or "gacha" in low_lbl
+    is_limited_bundle = any(k in low_lbl for k in ("elemental bundle", "toxic bundle", "ultimate bundle"))
     is_perm = "permanent" in low_lbl and "+" not in low_lbl
-    if len(raw_slugs) > 1:
+    if is_gacha:
+        kind_pill = "GACHA BOX"
+        val_caption = "GACHA VALUE"
+    elif is_limited_bundle:
+        kind_pill = "LIMITED BUNDLE"
+        val_caption = "BUNDLE VALUE"
+    elif len(raw_slugs) > 1:
         kind_pill = "BF BUNDLE"
         val_caption = "BUNDLE VALUE"
     elif is_gift_pass:
@@ -1789,8 +1797,19 @@ def _render_bf_gp_receipt_sync(
 
     n_ico = len(loaded_icons)
     if n_ico == 1:
-        fit = _fit_rgba_icon(loaded_icons[0], 216)
-        canvas.alpha_composite(fit, dest=(ico_x + (ico_box - fit.width) // 2, ico_y + (ico_box - fit.height) // 2))
+        src_im = loaded_icons[0]
+        sw, sh = src_im.size
+        # Wide banner art (limited bundles / gacha box): fill the frosted box cleanly with rounded clip
+        if sw > sh * 1.35:
+            fit = _fit_rgba_icon(src_im, ico_box - 20)
+            mask = Image.new("L", fit.size, 0)
+            ImageDraw.Draw(mask).rounded_rectangle([0, 0, fit.width - 1, fit.height - 1], radius=16, fill=255)
+            rounded = Image.new("RGBA", fit.size, (0, 0, 0, 0))
+            rounded.paste(fit, (0, 0), mask)
+            canvas.alpha_composite(rounded, dest=(ico_x + (ico_box - fit.width) // 2, ico_y + (ico_box - fit.height) // 2))
+        else:
+            fit = _fit_rgba_icon(src_im, 216)
+            canvas.alpha_composite(fit, dest=(ico_x + (ico_box - fit.width) // 2, ico_y + (ico_box - fit.height) // 2))
     elif n_ico == 2:
         cell = 114
         gap = 12

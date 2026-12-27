@@ -75,10 +75,85 @@ BF_PERM_FRUITS: tuple[dict[str, Any], ...] = (
     {"id": "perm_spike", "name": "Spike", "robux": 380, "category": "perm_fruit", "rarity": "COMMON", "badge": "COMMON", "icon": "spike", "short": "spike"},
 )
 
-BF_GP_TOTAL_COUNT = len(BF_GAMEPASSES) + len(BF_PERM_FRUITS)
+BF_LIMITED_ITEMS: tuple[dict[str, Any], ...] = (
+    {
+        "id": "chromatic_box_1",
+        "name": "Chromatic Gacha Box (x1 Roll)",
+        "robux": 199,
+        "sell_price_mmk": 6000,
+        "buy_price_mmk": 5174,
+        "category": "limited",
+        "rarity": "LIMITED",
+        "badge": "GACHA BOX",
+        "icon": "chromatic-gacha-box",
+        "short": "chroma1",
+    },
+    {
+        "id": "chromatic_box_3",
+        "name": "Chromatic Gacha Box (x3 Rolls)",
+        "robux": 575,
+        "sell_price_mmk": 17250,
+        "buy_price_mmk": 14950,
+        "category": "limited",
+        "rarity": "LIMITED",
+        "badge": "GACHA BOX",
+        "icon": "chromatic-gacha-box",
+        "short": "chroma3",
+    },
+    {
+        "id": "chromatic_box_10",
+        "name": "Chromatic Gacha Box (x10 Rolls)",
+        "robux": 1699,
+        "sell_price_mmk": 51000,
+        "buy_price_mmk": 44174,
+        "category": "limited",
+        "rarity": "LIMITED",
+        "badge": "GACHA BOX",
+        "icon": "chromatic-gacha-box",
+        "short": "chroma10",
+    },
+    {
+        "id": "elemental_bundle",
+        "name": "Elemental Bundle",
+        "robux": 2999,
+        "sell_price_mmk": 90000,
+        "buy_price_mmk": 77974,
+        "category": "limited",
+        "rarity": "LIMITED",
+        "badge": "LIMITED BUNDLE",
+        "icon": "elemental-bundle",
+        "short": "elemental",
+    },
+    {
+        "id": "toxic_bundle",
+        "name": "Toxic Bundle",
+        "robux": 4999,
+        "sell_price_mmk": 150000,
+        "buy_price_mmk": 129974,
+        "category": "limited",
+        "rarity": "LIMITED",
+        "badge": "LIMITED BUNDLE",
+        "icon": "toxic-bundle",
+        "short": "toxic",
+    },
+    {
+        "id": "ultimate_bundle",
+        "name": "2026 Ultimate Bundle",
+        "robux": 9999,
+        "sell_price_mmk": 300000,
+        "buy_price_mmk": 259974,
+        "category": "limited",
+        "rarity": "LIMITED",
+        "badge": "LIMITED BUNDLE",
+        "icon": "ultimate-bundle",
+        "short": "ultimate",
+    },
+)
+
+BF_GP_TOTAL_COUNT = len(BF_GAMEPASSES) + len(BF_PERM_FRUITS) + len(BF_LIMITED_ITEMS)
 
 _BF_GP_INDEX: dict[str, dict[str, Any]] = {
-    it["id"].lower(): it for it in (*BF_GAMEPASSES, *BF_PERM_FRUITS)
+    it["id"].lower(): it for it in (*BF_GAMEPASSES, *BF_PERM_FRUITS, *BF_LIMITED_ITEMS)
 }
 
 BF_GP_ALIASES: dict[str, str] = {
@@ -141,6 +216,54 @@ BF_GP_ALIASES: dict[str, str] = {
     "barrier": "perm_creation",
     "falcon": "perm_eagle",
     "trex": "perm_trex",
+    # Limited items (Chromatic Gacha Box + Bundles)
+    "chroma": "chromatic_box_1",
+    "chroma1": "chromatic_box_1",
+    "chromax1": "chromatic_box_1",
+    "chroma1roll": "chromatic_box_1",
+    "gacha": "chromatic_box_1",
+    "gacha1": "chromatic_box_1",
+    "gachabox": "chromatic_box_1",
+    "gachabox1": "chromatic_box_1",
+    "box1": "chromatic_box_1",
+    "1roll": "chromatic_box_1",
+    "x1": "chromatic_box_1",
+    "chroma3": "chromatic_box_3",
+    "chromax3": "chromatic_box_3",
+    "chroma3roll": "chromatic_box_3",
+    "chroma3rolls": "chromatic_box_3",
+    "gacha3": "chromatic_box_3",
+    "gachabox3": "chromatic_box_3",
+    "box3": "chromatic_box_3",
+    "3roll": "chromatic_box_3",
+    "3rolls": "chromatic_box_3",
+    "x3": "chromatic_box_3",
+    "3xchroma": "chromatic_box_3",
+    "3xgacha": "chromatic_box_3",
+    "chroma10": "chromatic_box_10",
+    "chromax10": "chromatic_box_10",
+    "chroma10roll": "chromatic_box_10",
+    "chroma10rolls": "chromatic_box_10",
+    "gacha10": "chromatic_box_10",
+    "gachabox10": "chromatic_box_10",
+    "box10": "chromatic_box_10",
+    "10roll": "chromatic_box_10",
+    "10rolls": "chromatic_box_10",
+    "x10": "chromatic_box_10",
+    "10xchroma": "chromatic_box_10",
+    "10xgacha": "chromatic_box_10",
+    "elemental": "elemental_bundle",
+    "elem": "elemental_bundle",
+    "elementalbundle": "elemental_bundle",
+    "toxic": "toxic_bundle",
+    "tox": "toxic_bundle",
+    "toxicbundle": "toxic_bundle",
+    "ultimate": "ultimate_bundle",
+    "ult": "ultimate_bundle",
+    "ultimatebundle": "ultimate_bundle",
+    "2026ultimate": "ultimate_bundle",
+    "2026ultimatebundle": "ultimate_bundle",
+    "2026bundle": "ultimate_bundle",
 }
 
 
@@ -156,7 +279,7 @@ def _normalize_bf_key(raw: str) -> str:
 
 # Auto-build normalized alias lookup from canonical ids, shorts, and fruit names
 _BF_NORM_LOOKUP: dict[str, str] = {}
-for _it in (*BF_GAMEPASSES, *BF_PERM_FRUITS):
+for _it in (*BF_GAMEPASSES, *BF_PERM_FRUITS, *BF_LIMITED_ITEMS):
     _cid = _it["id"]
     _BF_NORM_LOOKUP[_normalize_bf_key(_cid)] = _cid
     _BF_NORM_LOOKUP[_normalize_bf_key(_it["name"])] = _cid
@@ -254,13 +377,37 @@ def format_bf_multi_items(resolved: list[tuple[dict[str, Any], int]]) -> tuple[s
     return item_label, total_robux, icon_csv
 
 
+def calc_bf_item_prices(
+    item: dict[str, Any],
+    quantity: int = 1,
+    sell_rate: int = DEFAULT_BF_GP_RATE_MMK,
+    buy_rate: int = DEFAULT_BF_GP_BUY_RATE_MMK,
+) -> tuple[int, int]:
+    """Returns (sell_mmk, buy_mmk). Uses fixed prices for limited SKUs, rate-based for gamepass/perm."""
+    qty = max(1, int(quantity or 1))
+    if item.get("sell_price_mmk") is not None:
+        unit_sell = int(item["sell_price_mmk"])
+    else:
+        unit_sell = calc_bf_gp_mmk(int(item["robux"]), sell_rate)
+    if item.get("buy_price_mmk") is not None:
+        unit_buy = int(item["buy_price_mmk"])
+    else:
+        unit_buy = calc_bf_gp_mmk(int(item["robux"]), buy_rate)
+    return unit_sell * qty, unit_buy * qty
+
+
 def _serialize_item(item: dict[str, Any], rate_mmk: int) -> dict[str, Any]:
+    sell_mmk = (
+        int(item["sell_price_mmk"])
+        if item.get("sell_price_mmk") is not None
+        else calc_bf_gp_mmk(int(item["robux"]), rate_mmk)
+    )
     return {
         "id": item["id"],
         "name": item["name"],
         "display_name": format_bf_gp_display_name(item),
         "robux": int(item["robux"]),
-        "price_mmk": calc_bf_gp_mmk(int(item["robux"]), rate_mmk),
+        "price_mmk": sell_mmk,
         "category": item["category"],
         "rarity": item["rarity"],
         "badge": item["badge"],
@@ -269,19 +416,22 @@ def _serialize_item(item: dict[str, Any], rate_mmk: int) -> dict[str, Any]:
 
 
 def build_bf_gp_catalog(rate_mmk: int = DEFAULT_BF_GP_RATE_MMK) -> dict[str, Any]:
-    """Builds the full Mini App catalog response for Gamepasses & Perm Fruits."""
+    """Builds the full Mini App catalog response for Gamepasses, Perm Fruits & Limited Items."""
     eff_rate = int(rate_mmk) if 1 <= int(rate_mmk or 0) <= 500 else DEFAULT_BF_GP_RATE_MMK
     gamepasses = [_serialize_item(it, eff_rate) for it in BF_GAMEPASSES]
     perm_fruits = [_serialize_item(it, eff_rate) for it in BF_PERM_FRUITS]
+    limited_items = [_serialize_item(it, eff_rate) for it in BF_LIMITED_ITEMS]
     return {
         "rate_mmk": eff_rate,
         "counts": {
             "gamepasses": len(gamepasses),
             "perm_fruits": len(perm_fruits),
-            "total": len(gamepasses) + len(perm_fruits),
+            "limited": len(limited_items),
+            "total": len(gamepasses) + len(perm_fruits) + len(limited_items),
         },
         "gamepasses": gamepasses,
         "perm_fruits": perm_fruits,
+        "limited_items": limited_items,
     }
 
 
@@ -292,6 +442,13 @@ def build_bf_catalog_help_html(
     """Compact Telegram HTML cheat sheet for `/bf` and `.bf` (no args)."""
     s_rate = int(sell_rate or DEFAULT_BF_GP_RATE_MMK)
     b_rate = int(buy_rate or DEFAULT_BF_GP_BUY_RATE_MMK)
+
+    lim_lines = []
+    for it in BF_LIMITED_ITEMS:
+        s_p, b_p = calc_bf_item_prices(it, 1, s_rate, b_rate)
+        code = html.escape(str(it.get("short") or it["id"]))
+        nm = html.escape(str(it["name"]))
+        lim_lines.append(f"• <code>{code}</code> — {nm} · <b>{s_p:,}</b> (cost <code>{b_p:,}</code>)")
 
     gp_lines = []
     for it in BF_GAMEPASSES:
@@ -313,18 +470,20 @@ def build_bf_catalog_help_html(
         fruit_lines.append(f"<b>{rar}:</b> {chips}")
 
     return (
-        f"🎮 <b>Blox Fruits Gamepasses &amp; Perm Fruits</b>\n"
+        f"🎮 <b>Blox Fruits Shop, Bundles &amp; Perm Fruits</b>\n"
         f"Rate: Sell <b>{s_rate:,} Ks/R$</b> | Buy <code>{b_rate:,} Ks/R$</code>\n\n"
-        f"<b>Gamepasses ({len(BF_GAMEPASSES)})</b>\n"
+        f"<b>Limited Items ({len(BF_LIMITED_ITEMS)})</b>\n"
+        + "\n".join(lim_lines)
+        + f"\n\n<b>Gamepasses ({len(BF_GAMEPASSES)})</b>\n"
         + "\n".join(gp_lines)
         + f"\n\n<b>Perm Fruits ({len(BF_PERM_FRUITS)}) — code (R$)</b>\n"
         + "\n".join(fruit_lines)
-        + "\n\n<b>Quick Commands (DM)</b>\n"
-        "• Quote: <code>.bf darkblade</code> | <code>.bf money storage</code> | <code>.pass 100</code>\n"
-        "• Order: <code>.bf user money storage [paid] [cost] [me|fr] [nt]</code>\n"
-        "• Qty: <code>.bf user 2xstorage</code>  <i>(multi-item + qty supported)</i>\n"
-        "• Gift Pass: <code>.pass 100 user [tag] [paid] [cost] [me|fr] [nt]</code>\n"
-        "• Silent Sale: <code>.bfs user money</code> | <code>.passs 100 user</code>\n"
-        "• Preview Card: <code>.receipt bf user money db</code> | <code>.receipt pass 100 user</code>\n"
-        "• Set Rate: <code>/setbfgprate 35 29</code>"
+        + "\n\n<b>Quick Commands</b>\n"
+        "• DM Quote: <code>.bf chroma10</code> | <code>.bf ultimate</code> | <code>.bf money storage</code>\n"
+        "• DM Order: <code>.bf user chroma10 [paid] [cost] [me|fr] [nt]</code>\n"
+        "• DM Silent Sale: <code>.bfs user toxic</code>\n"
+        "• Group Order: <code>/bf @buyer user chroma10 [me|fr]</code>\n"
+        "• Group Silent Sale: <code>/bfs @buyer user ultimate [me|fr]</code>\n"
+        "• Preview Card: <code>.receipt bf user chroma10</code>\n"
+        "• Set Rate: <code>/setbfgprate 35</code>"
     )

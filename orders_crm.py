@@ -19,7 +19,15 @@ import httpx
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, LinkPreviewOptions, Update, WebAppInfo
 from telegram.ext import ContextTypes
 
-from bf_gamepasses import calc_bf_gp_mmk
+from bf_gamepasses import (
+    DEFAULT_BF_GP_BUY_RATE_MMK,
+    DEFAULT_BF_GP_RATE_MMK,
+    build_bf_catalog_help_html,
+    calc_bf_gp_mmk,
+    calc_bf_item_prices,
+    format_bf_multi_items,
+    resolve_bf_gp_token,
+)
 from bshop_client import (
     BShopAPIError,
     bshop_bf_create_order,
@@ -4194,6 +4202,46 @@ async def handle_business_message(update: Update, context: ContextTypes.DEFAULT_
 
     if cmd in (".receipt", ".rec"):
         await _del_trigger()
+        if args and args[0].lower() in ("bf", "bfgp"):
+            bf_args = args[1:]
+            rblx_u = "Roblox"
+            item_toks = bf_args
+            if len(bf_args) >= 2 and not resolve_bf_gp_token(bf_args[0]):
+                rblx_u = bf_args[0].strip().lstrip("@")
+                item_toks = bf_args[1:]
+            parsed_bf = _parse_bf_item_tokens(item_toks)
+            if parsed_bf:
+                item_lbl, total_rbx, icon_csv = format_bf_multi_items(parsed_bf)
+                sell_r = await get_bf_gp_rate_mmk()
+                buy_r_raw = await get_config("bf_gp_buy_rate", str(DEFAULT_BF_GP_BUY_RATE_MMK))
+                buy_r = int(round(float(buy_r_raw or DEFAULT_BF_GP_BUY_RATE_MMK))) if str(buy_r_raw or "").strip() not in ("", "0") else DEFAULT_BF_GP_BUY_RATE_MMK
+                sale_p = sum(calc_bf_item_prices(it, q, sell_r, buy_r)[0] for it, q in parsed_bf)
+                ref_id = f"#TEST-{random.randint(1000, 9999)}"
+                img_buf = await generate_order_receipt_image(
+                    ref_id=ref_id,
+                    roblox_user=rblx_u,
+                    robux_amount=total_rbx,
+                    sale_price=sale_p,
+                    status="PENDING",
+                    method="BF_GAMEPASS",
+                    shop_name=await get_shop_name(),
+                    bot=context.bot,
+                    item_label=item_lbl,
+                    item_icons=icon_csv,
+                )
+                img_buf.seek(0)
+                cap = (
+                    f"🧪 <b>BF Receipt Preview</b> (Not saved in DB)\n\n"
+                    f"• Item: <b>{html.escape(item_lbl)}</b>\n"
+                    f"• Roblox: <code>{html.escape(rblx_u)}</code>\n"
+                    f"• Total: <b>{sale_p:,} MMK</b> ({total_rbx:,} R$)\n"
+                    f"• Ref: <code>{ref_id}</code>"
+                )
+                send_kw = {"chat_id": customer_chat.id, "photo": img_buf, "caption": cap, "parse_mode": "HTML"}
+                if b_conn_id:
+                    send_kw["business_connection_id"] = b_conn_id
+                await context.bot.send_photo(**send_kw)
+                return
         test_data = parse_receipt_test_args(args)
         if test_data:
             await generate_and_send_test_receipt(
@@ -4426,6 +4474,24 @@ async def handle_business_message(update: Update, context: ContextTypes.DEFAULT_
             reply_chat_id=order_chat_id,
         )
         await context.bot.send_message(chat_id=order_chat_id, text=msg_out, parse_mode="HTML")
+        return
+
+    # ------------------------------------------
+    # E0. Blox Fruits Gamepass / Perm / Limited Items (.bf, .bfs)
+    # ------------------------------------------
+    if cmd in (".bf", ".bfs"):
+        replied_pid = _get_replied_photo_id(msg)
+        await _del_trigger()
+        await _handle_bf_dm_command(
+            update, context,
+            customer_chat=customer_chat,
+            b_conn_id=b_conn_id,
+            ops_chat_id=ops_chat_id,
+            order_chat_id=order_chat_id,
+            args=args,
+            is_silent=(cmd == ".bfs"),
+            replied_pid=replied_pid,
+        )
         return
 
     # ------------------------------------------
@@ -12361,5 +12427,365 @@ async def cmd_setreferralreward(update: Update, context: ContextTypes.DEFAULT_TY
             "⚠️ Use <code>on|off|2%|fixed &lt;amt&gt;|min &lt;mmk&gt;|cap &lt;mmk&gt;|scope ...|target ...</code>.",
             parse_mode="HTML",
         )
+
+
+def _parse_bf_item_tokens(tokens: list[str]) -> list[tuple[dict[str, Any], int]]:
+    resolved: list[tuple[dict[str, Any], int]] = []
+    for tok in tokens:
+        hit = resolve_bf_gp_token(tok)
+        if hit:
+            resolved.append(hit)
+    return resolved
+
+
+def _parse_bf_order_args(
+    args: list[str],
+    default_collector: str,
+) -> dict[str, Any]:
+    """Parses `[user] <item(s)...> [paid_mmk] [cost_mmk] [me|fr] [nt]`."""
+    clean_args, exclude_timer = _pop_notime_flag(list(args or []))
+    paid_to = default_collector
+    explicit_paid_to = False
+    if clean_args and clean_args[-1].lower() in ("me", "my", "admin", "fr", "friend", "partner"):
+        tok = clean_args.pop(-1).lower()
+        paid_to = "ME" if tok in ("me", "my", "admin") else "FRIEND"
+        explicit_paid_to = True
+
+    # Pull optional trailing numeric overrides [paid_mmk] [cost_mmk]
+    nums: list[int] = []
+    while clean_args and len(nums) < 2:
+        cand = clean_args[-1].replace(",", "").strip()
+        if cand.lower().endswith("k"):
+            parsed_n = _parse_mmk_token(cand)
+            if parsed_n is not None and parsed_n >= 1000:
+                nums.append(parsed_n)
+                clean_args.pop(-1)
+                continue
+        if cand.isdigit() and int(cand) >= 1000:
+            nums.append(int(cand))
+            clean_args.pop(-1)
+            continue
+        break
+    nums.reverse()
+    custom_sale = nums[0] if len(nums) >= 1 else None
+    custom_cost = nums[1] if len(nums) >= 2 else None
+
+    roblox_user = ""
+    items: list[tuple[dict[str, Any], int]] = []
+    for tok in clean_args:
+        hit = resolve_bf_gp_token(tok)
+        if hit:
+            items.append(hit)
+        elif not roblox_user:
+            roblox_user = tok.strip().lstrip("@")
+
+    return {
+        "roblox_user": roblox_user,
+        "items": items,
+        "custom_sale": custom_sale,
+        "custom_cost": custom_cost,
+        "paid_to": paid_to,
+        "explicit_paid_to": explicit_paid_to,
+        "exclude_timer": exclude_timer,
+    }
+
+
+async def _get_bf_sell_buy_rates() -> tuple[int, int]:
+    sell_r = await get_bf_gp_rate_mmk()
+    raw_buy = await get_config("bf_gp_buy_rate", str(DEFAULT_BF_GP_BUY_RATE_MMK))
+    try:
+        buy_val = int(round(float(raw_buy or 0)))
+        buy_r = buy_val if 1 <= buy_val <= 500 else DEFAULT_BF_GP_BUY_RATE_MMK
+    except (TypeError, ValueError):
+        buy_r = DEFAULT_BF_GP_BUY_RATE_MMK
+    return sell_r, buy_r
+
+
+async def _format_bf_quote_html(items: list[tuple[dict[str, Any], int]]) -> str:
+    sell_r, buy_r = await _get_bf_sell_buy_rates()
+    item_lbl, total_rbx, _ = format_bf_multi_items(items)
+    total_sell = sum(calc_bf_item_prices(it, q, sell_r, buy_r)[0] for it, q in items)
+    total_buy = sum(calc_bf_item_prices(it, q, sell_r, buy_r)[1] for it, q in items)
+    profit = total_sell - total_buy
+    return (
+        f"🎮 <b>BF Price Quote</b>\n"
+        f"• Item: <b>{html.escape(item_lbl)}</b>\n"
+        f"• Robux: <code>{total_rbx:,} R$</code>\n"
+        f"• Sell: <b>{total_sell:,} Ks</b>\n"
+        f"• Buy (Cost): <code>{total_buy:,} Ks</code>\n"
+        f"• Profit: <b>{profit:,} Ks</b>"
+    )
+
+
+async def _save_and_notify_bf_order(
+    bot,
+    *,
+    customer_handle: str,
+    customer_chat_id: int | None,
+    customer_bconn_id: str | None,
+    roblox_user: str,
+    items: list[tuple[dict[str, Any], int]],
+    custom_sale: int | None,
+    custom_cost: int | None,
+    paid_to: str,
+    exclude_timer: bool,
+    is_silent: bool,
+    source: str,
+    order_chat_id: int,
+    ops_chat_id: int,
+    replied_pid: str | None = None,
+    kpay_txn_id: str | None = None,
+    kpay_meta_html: str = "",
+    kpay_warn_html: str = "",
+    qr_cache_key: str = "",
+    triggered_by: str = "Admin",
+) -> str:
+    sell_r, buy_r = await _get_bf_sell_buy_rates()
+    item_lbl, total_rbx, icon_csv = format_bf_multi_items(items)
+    def_sell = sum(calc_bf_item_prices(it, q, sell_r, buy_r)[0] for it, q in items)
+    def_buy = sum(calc_bf_item_prices(it, q, sell_r, buy_r)[1] for it, q in items)
+    sale_price = int(custom_sale) if custom_sale is not None else def_sell
+    cost_price = int(custom_cost) if custom_cost is not None else def_buy
+    profit = sale_price - cost_price
+
+    now_dt = now_mmt()
+    now_iso = now_dt.isoformat()
+    today_str = now_dt.strftime("%Y%m%d")
+    own_stock_on = await is_feature_enabled("toggle_own_stock")
+    own_stock_val = 1 if own_stock_on else 0
+    settled_val = 1 if paid_to == "ME" else 0
+    prefix = "SAL" if is_silent else "ORD"
+    ref_id = await _generate_unique_ref_id(prefix, today_str)
+    status_val = "COMPLETED" if is_silent else "PENDING"
+
+    async with open_db() as db:
+        await db.execute(
+            """
+            INSERT INTO orders (
+                ref_id, customer, roblox_user, robux_amount, sale_price, cost_price, profit,
+                start_time, end_time, duration_seconds, status, method, paid_to, settled,
+                receipt_file_id, customer_chat_id, customer_bconn_id, kpay_txn_id, own_stock,
+                source, exclude_timer, supplier, item_label, bf_title
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'BF_GAMEPASS', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'LOCAL', ?, ?)
+            """,
+            (
+                ref_id, customer_handle, roblox_user or "N/A", total_rbx, sale_price, cost_price, profit,
+                now_iso, now_iso if is_silent else None, 1 if is_silent else None, status_val,
+                paid_to, settled_val, replied_pid, customer_chat_id, customer_bconn_id, kpay_txn_id,
+                own_stock_val, source, 1 if exclude_timer else 0, item_lbl, icon_csv,
+            ),
+        )
+        await db.commit()
+
+    await log_order_debt_add(
+        ref_id, sale_price, cost_price, paid_to, own_stock_val, settled_val,
+        note=f"BF_GAMEPASS {item_lbl}",
+    )
+
+    if paid_to == "FRIEND" and settled_val == 0 and replied_pid:
+        await forward_kpay_receipt_to_friend(
+            bot, ref_id, sale_price, paid_to, [replied_pid], kpay_txn_id,
+            cost_price=cost_price, profit=profit, own_stock=own_stock_on,
+            method="BF_GAMEPASS", roblox_user=roblox_user or "N/A", robux_amount=total_rbx,
+            settled=settled_val, kpay_meta_html=kpay_meta_html, qr_cache_key=qr_cache_key,
+        )
+
+    shop_name = await get_shop_name()
+    img_buf = await generate_order_receipt_image(
+        ref_id=ref_id,
+        roblox_user=roblox_user or "N/A",
+        robux_amount=total_rbx,
+        sale_price=sale_price,
+        status=status_val,
+        method="BF_GAMEPASS",
+        shop_name=shop_name,
+        bot=bot,
+        item_label=item_lbl,
+        item_icons=icon_csv,
+    )
+    img_buf.seek(0)
+    k_blk = f"\n{kpay_meta_html}" if kpay_meta_html else ""
+    w_blk = f"\n{kpay_warn_html}" if kpay_warn_html else ""
+    hdr = "✅ <b>BF Silent Sale</b>" if is_silent else "🎮 <b>BF ORDER LOGGED</b>"
+    cap = (
+        f"{hdr}\n"
+        f"• Item: <b>{html.escape(item_lbl)}</b> ({total_rbx:,} R$)\n"
+        f"• Roblox: <code>{html.escape(roblox_user or 'N/A')}</code>\n"
+        f"• Total: <code>{sale_price:,} Ks</code> | Cost: <code>{cost_price:,}</code> | Profit: <b>{profit:,} Ks</b>\n"
+        f"• Collector: <b>{html.escape(paid_to)}</b> | Buyer: @{html.escape(customer_handle)}\n"
+        f"• Ref: <code>{html.escape(ref_id)}</code>{k_blk}{w_blk}"
+    )
+    kb = None if is_silent else build_order_card_keyboard(ref_id, "BF_GAMEPASS", roblox_user or "N/A", item_lbl[:18])
+    try:
+        await bot.send_photo(
+            chat_id=order_chat_id,
+            photo=io.BytesIO(img_buf.getvalue()),
+            caption=cap,
+            parse_mode="HTML",
+            reply_markup=kb,
+        )
+    except Exception:
+        await bot.send_message(chat_id=order_chat_id, text=cap, parse_mode="HTML", reply_markup=kb)
+
+    if not is_silent and customer_chat_id:
+        dm_dest = await resolve_telegram_dm_chat_id(int(customer_chat_id))
+        if is_telegram_uid(dm_dest):
+            try:
+                kw = {"chat_id": dm_dest, "photo": io.BytesIO(img_buf.getvalue()), "caption": f"🎮 <b>Order Confirmed · <code>{html.escape(ref_id)}</code></b>\n• {html.escape(item_lbl)}\n• Roblox: <code>{html.escape(roblox_user or 'N/A')}</code>\n• Total: <b>{sale_price:,} MMK</b>", "parse_mode": "HTML"}
+                if customer_bconn_id:
+                    kw["business_connection_id"] = customer_bconn_id
+                await bot.send_photo(**kw)
+            except Exception:
+                pass
+    return ref_id
+
+
+async def _handle_bf_dm_command(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    *,
+    customer_chat,
+    b_conn_id: str | None,
+    ops_chat_id: int,
+    order_chat_id: int,
+    args: list[str],
+    is_silent: bool,
+    replied_pid: str | None,
+):
+    if not args:
+        sell_r, buy_r = await _get_bf_sell_buy_rates()
+        await context.bot.send_message(
+            chat_id=ops_chat_id,
+            text=build_bf_catalog_help_html(sell_r, buy_r),
+            parse_mode="HTML",
+        )
+        return
+
+    default_col = await get_config("default_payment_collector", "FRIEND")
+    parsed = _parse_bf_order_args(args, default_col)
+    if not parsed["items"]:
+        await context.bot.send_message(
+            chat_id=ops_chat_id,
+            text="⚠️ No valid BF item found. Run <code>.bf</code> to see codes (e.g. <code>chroma10</code>, <code>elemental</code>, <code>toxic</code>, <code>ultimate</code>).",
+            parse_mode="HTML",
+        )
+        return
+
+    # Quote-only mode when no Roblox username given and not replying to a receipt
+    if not parsed["roblox_user"] and not replied_pid:
+        await context.bot.send_message(
+            chat_id=ops_chat_id,
+            text=await _format_bf_quote_html(parsed["items"]),
+            parse_mode="HTML",
+        )
+        return
+
+    ocr_res = None
+    dup_err = None
+    if replied_pid:
+        ocr_res, dup_err = await _download_and_scan_kpay_photo(context.bot, replied_pid, err_label="DM .bf")
+        if dup_err:
+            await context.bot.send_message(chat_id=ops_chat_id, text=dup_err, parse_mode="HTML")
+            return
+    paid_to = parsed["paid_to"]
+    if ocr_res and not parsed["explicit_paid_to"] and ocr_res.get("detected_collector") in ("ME", "FRIEND"):
+        paid_to = ocr_res["detected_collector"]
+
+    cust_handle = (customer_chat.username or customer_chat.first_name or str(customer_chat.id)).lstrip("@")
+    await _save_and_notify_bf_order(
+        context.bot,
+        customer_handle=cust_handle,
+        customer_chat_id=customer_chat.id,
+        customer_bconn_id=b_conn_id,
+        roblox_user=parsed["roblox_user"] or "N/A",
+        items=parsed["items"],
+        custom_sale=parsed["custom_sale"],
+        custom_cost=parsed["custom_cost"],
+        paid_to=paid_to,
+        exclude_timer=parsed["exclude_timer"],
+        is_silent=is_silent,
+        source="TELEGRAM",
+        order_chat_id=order_chat_id,
+        ops_chat_id=ops_chat_id,
+        replied_pid=replied_pid,
+        kpay_txn_id=ocr_res.get("txn_id") if ocr_res else None,
+        kpay_meta_html=format_kpay_scan_summary_html(ocr_res, compact=True, include_warnings=False) if ocr_res else "",
+        kpay_warn_html=format_kpay_warnings_html(ocr_res) if ocr_res else "",
+        qr_cache_key=(ocr_res.get("qr_cache_key") or "") if ocr_res else "",
+    )
+
+
+async def _handle_bf_group_command(update: Update, context: ContextTypes.DEFAULT_TYPE, is_silent: bool):
+    if not is_admin(update.effective_user.id, update.effective_chat.id):
+        return
+    if not await ensure_order_group_allowed(update):
+        return
+    args = list(context.args or [])
+    if not args:
+        sell_r, buy_r = await _get_bf_sell_buy_rates()
+        await update.message.reply_text(build_bf_catalog_help_html(sell_r, buy_r), parse_mode="HTML")
+        return
+
+    cust_handle = "Buyer"
+    rem = list(args)
+    if rem and rem[0].startswith("@"):
+        cust_handle = rem.pop(0).lstrip("@") or "Buyer"
+
+    default_col = await get_config("default_payment_collector", "FRIEND")
+    parsed = _parse_bf_order_args(rem, default_col)
+    if not parsed["items"]:
+        await update.message.reply_text(
+            "⚠️ No valid BF item found. Run <code>/bf</code> to see all item codes.",
+            parse_mode="HTML",
+        )
+        return
+
+    if not parsed["roblox_user"]:
+        await update.message.reply_text(await _format_bf_quote_html(parsed["items"]), parse_mode="HTML")
+        return
+
+    replied_pid = _get_replied_photo_id(update.message)
+    ocr_res = None
+    if replied_pid:
+        ocr_res, dup_err = await _download_and_scan_kpay_photo(context.bot, replied_pid, err_label="/bf")
+        if dup_err:
+            await update.message.reply_text(dup_err, parse_mode="HTML")
+            return
+    paid_to = parsed["paid_to"]
+    if ocr_res and not parsed["explicit_paid_to"] and ocr_res.get("detected_collector") in ("ME", "FRIEND"):
+        paid_to = ocr_res["detected_collector"]
+
+    order_chat_id = (await get_order_chat_id()) or update.effective_chat.id
+    ops_chat_id = (await get_ops_chat_id()) or update.effective_chat.id
+    await _save_and_notify_bf_order(
+        context.bot,
+        customer_handle=cust_handle,
+        customer_chat_id=None,
+        customer_bconn_id=None,
+        roblox_user=parsed["roblox_user"],
+        items=parsed["items"],
+        custom_sale=parsed["custom_sale"],
+        custom_cost=parsed["custom_cost"],
+        paid_to=paid_to,
+        exclude_timer=parsed["exclude_timer"],
+        is_silent=is_silent,
+        source="TELEGRAM",
+        order_chat_id=order_chat_id,
+        ops_chat_id=ops_chat_id,
+        replied_pid=replied_pid,
+        kpay_txn_id=ocr_res.get("txn_id") if ocr_res else None,
+        kpay_meta_html=format_kpay_scan_summary_html(ocr_res, compact=True, include_warnings=False) if ocr_res else "",
+        kpay_warn_html=format_kpay_warnings_html(ocr_res) if ocr_res else "",
+        qr_cache_key=(ocr_res.get("qr_cache_key") or "") if ocr_res else "",
+    )
+
+
+async def cmd_bf(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await _handle_bf_group_command(update, context, is_silent=False)
+
+
+async def cmd_bfs(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await _handle_bf_group_command(update, context, is_silent=True)
+
 
 

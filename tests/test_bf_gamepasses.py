@@ -80,7 +80,8 @@ class TestBfGamepasses(unittest.TestCase):
         self.assertEqual(cat["rate_mmk"], 35)
         self.assertEqual(cat["counts"]["gamepasses"], 8)
         self.assertEqual(cat["counts"]["perm_fruits"], 36)
-        self.assertEqual(cat["counts"]["total"], 44)
+        self.assertEqual(cat["counts"]["limited"], 6)
+        self.assertEqual(cat["counts"]["total"], 50)
 
         all_items = {it["id"]: it for it in (*cat["gamepasses"], *cat["perm_fruits"])}
         for it in all_items.values():
@@ -99,7 +100,7 @@ class TestBfGamepasses(unittest.TestCase):
         r1 = self.client.get("/api/miniapp/blox-fruits/gamepasses", headers=self.headers)
         self.assertEqual(r1.status_code, 200)
         d1 = r1.json()
-        self.assertEqual(d1["counts"]["total"], 44)
+        self.assertEqual(d1["counts"]["total"], 50)
         self.assertEqual(d1["rate_mmk"], 35)
         dragon_35 = next(x for x in d1["perm_fruits"] if x["id"] == "perm_dragon")["price_mmk"]
         self.assertEqual(dragon_35, 175000)

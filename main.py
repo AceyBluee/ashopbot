@@ -119,6 +119,8 @@ from orders_crm import (
     cmd_addcreator,
     cmd_backup,
     cmd_batchsale,
+    cmd_bf,
+    cmd_bfs,
     cmd_bshop,
     cmd_bshop_cancel,
     cmd_bshop_check,
@@ -2809,6 +2811,8 @@ def main():
     app.add_handler(CommandHandler("setstock", cmd_setstock))
     app.add_handler(CommandHandler("setbfmarkup", cmd_setbfmarkup))
     app.add_handler(CommandHandler("setbfgprate", cmd_setbfgprate))
+    app.add_handler(CommandHandler("bf", cmd_bf))
+    app.add_handler(CommandHandler("bfs", cmd_bfs))
     app.add_handler(CommandHandler("setminiapp", cmd_setminiapp))
     app.add_handler(CommandHandler("setrblxgroups", cmd_setrblxgroups))
     app.add_handler(CommandHandler(["walletadd", "addbal"], cmd_walletadd))
