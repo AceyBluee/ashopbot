@@ -14,7 +14,6 @@ import os
 import re
 import sqlite3
 import statistics
-import subprocess
 import threading
 import time
 from typing import Any
@@ -61,8 +60,9 @@ from miniapp_auth import SlidingWindowRateLimiter
 _public_rl = SlidingWindowRateLimiter(max_keys=2048)
 
 
-def _check_public_rl(request_ip: str, bucket: str, limit: int, window_sec: float = 60.0) -> None:
-    if not _public_rl.check(0, f"{bucket}:{request_ip or 'unknown'}", limit=limit, window_sec=int(window_sec)):
+def _check_public_rl(request_ip: str, bucket: str, limit: int = 30, window_sec: float = 60.0) -> None:
+    ip = (request_ip or "").strip() or "unknown"
+    if not _public_rl.check(0, f"{bucket}:{ip}", limit=limit, window_sec=int(window_sec)):
         raise HTTPException(status_code=429, detail="Too many requests. Please slow down.")
 
 
@@ -156,28 +156,7 @@ def _get_shared_httpx_client() -> httpx.Client:
         return _shared_httpx_client
 
 
-def _roblox_json(method: str, url: str, body: dict | None = None, timeout: float = 4.0) -> dict | None:
-    if url.startswith("https://"):
-        try:
-            cmd = [
-                "curl", "-4", "-sS", "--max-time", str(max(2, int(round(timeout)))),
-                "-A", _ROBLOX_UA,
-                "-H", "Accept: application/json",
-                "-X", method.upper(),
-            ]
-            if body is not None:
-                cmd.extend(["-H", "Content-Type: application/json", "-d", json.dumps(body)])
-            cmd.append(url)
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout + 2.0)
-            if proc.returncode == 0 and proc.stdout:
-                data = json.loads(proc.stdout)
-                if isinstance(data, dict):
-                    return data
-            return None
-        except FileNotFoundError:
-            pass
-        except Exception:
-            return None
+def _roblox_json(method: str, url: str, body: dict | None = None, timeout: float = 2.5) -> dict | None:
     try:
         client = _get_shared_httpx_client()
         resp = client.request(method.upper(), url, json=body, timeout=timeout)
@@ -312,26 +291,39 @@ def _format_order_item_label(method_key: str, raw_amount: int) -> str:
     return f"{int(raw_amount or 0):,} R$"
 
 
+from zoneinfo import ZoneInfo
+
+_MYANMAR_TZ = ZoneInfo("Asia/Yangon")
+
+
 def _format_date_label(iso_str: str | None) -> str:
-    if not iso_str:
+    if not iso_str or not iso_str.strip():
         return "Recent"
     try:
-        dt = datetime.fromisoformat(iso_str.replace("Z", "+00:00"))
-        return dt.strftime("%b %d, %Y")
+        raw = iso_str.strip()
+        if raw.endswith(("Z", "z")):
+            raw = raw[:-1] + "+00:00"
+        dt = datetime.fromisoformat(raw)
+        if dt.tzinfo is None or dt.utcoffset() is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(_MYANMAR_TZ).strftime("%b %d, %Y")
     except ValueError:
         return iso_str[:10]
 
 
 def _relative_time_labels(iso_str: str | None) -> tuple[str, str]:
-    if not iso_str:
+    if not iso_str or not iso_str.strip():
         return "Recently", "မကြာသေးမီက"
     try:
-        dt = datetime.fromisoformat(iso_str.replace("Z", "+00:00"))
-        if dt.tzinfo is None:
-            now = datetime.now()
-        else:
-            now = datetime.now(timezone.utc)
-        days = max(0, int((now - dt).total_seconds() // 86400))
+        raw = iso_str.strip()
+        if raw.endswith(("Z", "z")):
+            raw = raw[:-1] + "+00:00"
+        dt = datetime.fromisoformat(raw)
+        if dt.tzinfo is None or dt.utcoffset() is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        local_dt = dt.astimezone(_MYANMAR_TZ)
+        now_local = datetime.now(timezone.utc).astimezone(_MYANMAR_TZ)
+        days = max(0, (now_local.date() - local_dt.date()).days)
         if days == 0:
             return "Today", "ယနေ့"
         if days == 1:
