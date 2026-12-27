@@ -102,6 +102,7 @@ from miniapp_auth import (
     get_optional_tg_user,
     rate_limiter,
     require_verified_user,
+    verify_csrf_origin,
 )
 from orders_crm import (
     approve_miniapp_checkout,
@@ -1440,9 +1441,6 @@ async def miniapp_bootstrap(user: dict[str, Any] | None = Depends(get_optional_t
             short_ref_code = str(cust_row[10] or "").strip().upper() if cust_row else ""
             has_redeemed_ref = bool(int(cust_row[11] or 0) > 0) if cust_row else False
             rev_cashback_claimed = bool(int(cust_row[12] or 0) > 0) if cust_row else False
-            if not short_ref_code:
-                short_ref_code = await ensure_customer_referral_code(db, uid)
-                await db.commit()
 
             cur_unr_msg = await db.execute(
                 "SELECT COUNT(*) FROM support_messages WHERE tg_user_id = ? AND sender_role = 'admin' AND COALESCE(read_by_buyer, 0) = 0",
@@ -1520,6 +1518,12 @@ async def miniapp_bootstrap(user: dict[str, Any] | None = Depends(get_optional_t
                     val_cnt = _bf_facets_cache[0].get("total_active")
                 if val_cnt is not None:
                     bf_available_count = int(val_cnt)
+        if bf_available_count is None:
+            try:
+                bf_items = await asyncio.wait_for(_get_cached_bf_available_catalog(), timeout=4.0)
+                bf_available_count = len(bf_items)
+            except Exception:
+                bf_available_count = None
     support_handle = (cfg.get("admin_handle") or "").strip() or "@aceyredd"
     if not support_handle.startswith("@"):
         support_handle = f"@{support_handle}"
@@ -5481,16 +5485,16 @@ async def list_roblox_groups(
                 missing_gids.append(gid)
 
     if missing_gids:
-        client = _get_http_client()
         icon_map: dict[int, str] = {}
         try:
             ids_q = ",".join(str(x) for x in missing_gids)
-            r_ic = await client.get(
+            st_ic, body_ic = await roblox_http_request(
+                "GET",
                 f"https://thumbnails.roblox.com/v1/groups/icons?groupIds={ids_q}&size=150x150&format=Png&isCircular=false",
-                timeout=5.0,
+                timeout=6.0,
             )
-            if r_ic.status_code == 200:
-                for it in ((r_ic.json() or {}).get("data") or []):
+            if st_ic == 200 and body_ic:
+                for it in ((json.loads(body_ic) or {}).get("data") or []):
                     tid = int(it.get("targetId") or 0)
                     if tid and it.get("imageUrl"):
                         icon_map[tid] = str(it["imageUrl"])
@@ -5506,9 +5510,13 @@ async def list_roblox_groups(
                 "join_url": f"https://www.roblox.com/communities/{gid}",
             }
             try:
-                r_g = await client.get(f"https://groups.roblox.com/v1/groups/{gid}", timeout=5.0)
-                if r_g.status_code == 200:
-                    d = r_g.json() or {}
+                st_g, body_g = await roblox_http_request(
+                    "GET",
+                    f"https://groups.roblox.com/v1/groups/{gid}",
+                    timeout=6.0,
+                )
+                if st_g == 200 and body_g:
+                    d = json.loads(body_g) or {}
                     if d.get("name"):
                         item["name"] = str(d["name"])
                     if isinstance(d.get("memberCount"), int):
@@ -5521,7 +5529,12 @@ async def list_roblox_groups(
 
         await asyncio.gather(*(_fetch_grp(g) for g in missing_gids), return_exceptions=True)
 
-    return {"groups": [cached_results[g] for g in gids if g in cached_results]}
+    return {
+        "groups": [
+            {**cached_results[g], "index": idx}
+            for idx, g in enumerate([x for x in gids if x in cached_results], start=1)
+        ]
+    }
 
 
 @router.get("/leaderboard")
@@ -6131,8 +6144,25 @@ async def mark_all_notifications_read(
 
 
 # ==========================================
-# REFERRAL CODE REDEEM
+# REFERRAL CODE GENERATE & REDEEM
 # ==========================================
+@router.post("/referral/generate")
+async def generate_referral_code(
+    request: Request,
+    user: dict[str, Any] = Depends(get_current_tg_user),
+) -> dict[str, Any]:
+    verify_csrf_origin(request, allow_missing=True)
+    require_verified_user(user)
+    uid = int(user["id"])
+    if not rate_limiter.check(uid, "referral_generate", limit=5, window_sec=60):
+        raise HTTPException(status_code=429, detail="Too many requests — please wait a minute")
+    async with open_db() as db:
+        await ensure_customer_row(db, uid, user.get("username") or "", user.get("full_name") or "")
+        code = await ensure_customer_referral_code(db, uid)
+        await db.commit()
+    return {"ok": True, "referral_code": code}
+
+
 @router.post("/referral/redeem")
 async def redeem_referral_code(
     body: RedeemReferralRequest,

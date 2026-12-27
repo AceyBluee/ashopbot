@@ -14,6 +14,7 @@ import os
 import re
 import sqlite3
 import statistics
+import subprocess
 import threading
 import time
 from typing import Any
@@ -155,7 +156,28 @@ def _get_shared_httpx_client() -> httpx.Client:
         return _shared_httpx_client
 
 
-def _roblox_json(method: str, url: str, body: dict | None = None, timeout: float = 2.5) -> dict | None:
+def _roblox_json(method: str, url: str, body: dict | None = None, timeout: float = 4.0) -> dict | None:
+    if url.startswith("https://"):
+        try:
+            cmd = [
+                "curl", "-4", "-sS", "--max-time", str(max(2, int(round(timeout)))),
+                "-A", _ROBLOX_UA,
+                "-H", "Accept: application/json",
+                "-X", method.upper(),
+            ]
+            if body is not None:
+                cmd.extend(["-H", "Content-Type: application/json", "-d", json.dumps(body)])
+            cmd.append(url)
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout + 2.0)
+            if proc.returncode == 0 and proc.stdout:
+                data = json.loads(proc.stdout)
+                if isinstance(data, dict):
+                    return data
+            return None
+        except FileNotFoundError:
+            pass
+        except Exception:
+            return None
     try:
         client = _get_shared_httpx_client()
         resp = client.request(method.upper(), url, json=body, timeout=timeout)

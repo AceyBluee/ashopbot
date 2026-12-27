@@ -1395,7 +1395,7 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         mode = data.split(":", 1)[1]
         m_text, m_markup = await build_dm_self_service_menu(mode)
         try:
-            await query.edit_message_text(m_text, parse_mode="HTML", reply_markup=m_markup)
+            await query.message.reply_text(m_text, parse_mode="HTML", reply_markup=m_markup)
         except Exception:
             pass
         return
@@ -2097,7 +2097,7 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             pass
         txt, kb = await render_bshop_recent_orders_view()
         try:
-            await query.edit_message_text(text=txt, parse_mode="HTML", reply_markup=kb)
+            await query.message.reply_text(text=txt, parse_mode="HTML", reply_markup=kb)
         except Exception:
             pass
         return
@@ -2111,7 +2111,7 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             pass
         txt, kb = await render_bshop_ledger_view()
         try:
-            await query.edit_message_text(text=txt, parse_mode="HTML", reply_markup=kb)
+            await query.message.reply_text(text=txt, parse_mode="HTML", reply_markup=kb)
         except Exception:
             pass
         return
@@ -2159,7 +2159,7 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             await query.answer()
         except Exception:
             pass
-        await query.edit_message_text(
+        await query.message.reply_text(
             await render_stock_summary(),
             parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Back to Admin", callback_data="adm_settings_open")]]),
@@ -2173,7 +2173,7 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             await query.answer()
         except Exception:
             pass
-        await query.edit_message_text(
+        await query.message.reply_text(
             await render_creators_summary(),
             parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Back to Admin", callback_data="adm_settings_open")]]),
@@ -2276,7 +2276,7 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
                 InlineKeyboardButton("⬅️ Back to Balance", callback_data="partner_refresh"),
             ]
         ])
-        await query.edit_message_text(log_text, parse_mode="HTML", reply_markup=log_markup)
+        await query.message.reply_text(log_text, parse_mode="HTML", reply_markup=log_markup)
         return
 
     elif data == "partner_refresh":
