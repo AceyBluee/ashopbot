@@ -433,6 +433,110 @@ class StagingUpgradeV4Tests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(ok_del)
         self.assertEqual(await config_db.get_config("stock_qty_gc"), "3")
 
+    async def test_legacy_and_archived_orders_block_review_chat_and_dm(self):
+        import datetime
+
+        buyer = self._user(8008, "oldbuyer", "Old Buyer")
+        admin = self._user(999999, "owner", "Admin Owner")
+        now_dt = config_db.now_mmt()
+        now_iso = now_dt.isoformat()
+        t_1h = (now_dt - datetime.timedelta(hours=1)).isoformat()
+        t_2d = (now_dt - datetime.timedelta(days=2)).isoformat()
+        t_20d = (now_dt - datetime.timedelta(days=20)).isoformat()
+        t_30d = (now_dt - datetime.timedelta(days=30)).isoformat()
+        cutoff_iso = (now_dt - datetime.timedelta(hours=2)).isoformat()
+        await config_db.set_config("miniapp_legacy_cutoff_iso", cutoff_iso)
+
+        async with config_db.open_db() as db:
+            rows = [
+                # Manual #SAL- completed today -> still archived
+                ("#SAL-20261106-1379", "oldbuyer", "SalRbx", 400, 20800, 18000, now_iso, now_iso, "COMPLETED", "PLUS", 8008, ""),
+                # Pre-cutoff completed #ORD- -> archived (naive timestamp too!)
+                ("#ORD-20261101-1001", "oldbuyer", "PreRbx", 300, 16000, 13000, "2026-11-01T12:00:00", "2026-11-01T12:10:00", "COMPLETED", "PLUS", 8008, ""),
+                # Aged post-launch Mini App completed (20d ago) -> archived
+                ("#ORD-20261201-2002", "oldbuyer", "AgedRbx", 500, 28000, 23000, t_20d, t_20d, "COMPLETED", "PLUS", 8008, "CHK-TEST"),
+                # Fresh post-launch completed (1h ago) -> active for review/chat/DM
+                ("#ORD-20261227-3003", "oldbuyer", "NewRbx", 500, 28000, 23000, t_1h, t_1h, "COMPLETED", "PLUS", 8008, "CHK-NEW"),
+                # Recent pre-cutoff active PARTIAL (2d ago) -> chat allowed, review closed
+                ("#ORD-20261225-4004", "oldbuyer", "PartRbx", 500, 28000, 23000, t_2d, "", "PARTIAL", "PLUS", 8008, ""),
+                # Ancient pre-cutoff ON_HOLD (30d ago) -> archived
+                ("#ORD-20261127-5005", "oldbuyer", "HoldRbx", 500, 28000, 23000, t_30d, "", "ON_HOLD", "PLUS", 8008, ""),
+            ]
+            for r in rows:
+                await db.execute(
+                    """
+                    INSERT INTO orders (
+                        ref_id, customer, roblox_user, robux_amount, sale_price, cost_price,
+                        start_time, end_time, status, method, customer_chat_id, checkout_id
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    r,
+                )
+            await db.commit()
+
+        with patch.object(miniapp_api, "_lookup_roblox_user_live", AsyncMock(return_value=None)), \
+             patch.object(miniapp_api, "is_admin", side_effect=lambda uid, cid=None: uid == 999999), \
+             patch.object(miniapp_api, "BOT_TOKEN", ""):
+            listing = await miniapp_api.list_miniapp_orders(status_filter="all", user=buyer)
+            by_id = {it["id"]: it for it in listing["items"]}
+
+            for arch_id in ("#SAL-20261106-1379", "#ORD-20261101-1001", "#ORD-20261201-2002", "#ORD-20261127-5005"):
+                self.assertTrue(by_id[arch_id]["is_archived"], arch_id)
+                self.assertFalse(by_id[arch_id]["can_review"], arch_id)
+                self.assertFalse(by_id[arch_id]["can_chat"], arch_id)
+                self.assertFalse(by_id[arch_id]["can_send_dm_receipt"], arch_id)
+                det = await miniapp_api.get_miniapp_order_detail(arch_id, user=buyer)
+                self.assertTrue(det["is_archived"], arch_id)
+                self.assertFalse(det["can_review"], arch_id)
+                self.assertFalse(det["can_chat"], arch_id)
+                self.assertFalse(det["can_send_dm_receipt"], arch_id)
+
+            # Recent pre-cutoff active PARTIAL: chat open, review/DM closed
+            self.assertFalse(by_id["#ORD-20261225-4004"]["is_archived"])
+            self.assertTrue(by_id["#ORD-20261225-4004"]["can_chat"])
+            self.assertFalse(by_id["#ORD-20261225-4004"]["can_review"])
+            self.assertFalse(by_id["#ORD-20261225-4004"]["can_send_dm_receipt"])
+
+            # Fresh post-launch completed order: all allowed
+            self.assertFalse(by_id["#ORD-20261227-3003"]["is_archived"])
+            self.assertTrue(by_id["#ORD-20261227-3003"]["can_review"])
+            self.assertTrue(by_id["#ORD-20261227-3003"]["can_chat"])
+            self.assertTrue(by_id["#ORD-20261227-3003"]["can_send_dm_receipt"])
+
+            # Server-side 403 enforcement for archived orders
+            for blocked_id in ("#SAL-20261106-1379", "#ORD-20261101-1001", "#ORD-20261201-2002"):
+                with self.assertRaises(HTTPException) as ctx_rev:
+                    await miniapp_api.submit_order_review(
+                        blocked_id, miniapp_api.ReviewSubmitRequest(stars=5, review_text="hi"), user=buyer
+                    )
+                self.assertEqual(ctx_rev.exception.status_code, 403, blocked_id)
+
+                with self.assertRaises(HTTPException) as ctx_chat:
+                    await miniapp_api.post_support_message(
+                        blocked_id, miniapp_api.SupportMessageRequest(text="help"), user=buyer
+                    )
+                self.assertEqual(ctx_chat.exception.status_code, 403, blocked_id)
+
+                with self.assertRaises(HTTPException) as ctx_dm:
+                    await miniapp_api.send_order_receipt_to_dm(blocked_id, user=buyer)
+                self.assertEqual(ctx_dm.exception.status_code, 403, blocked_id)
+
+            # Admin can still reply on archived orders
+            adm_msg = await miniapp_api.post_support_message(
+                "#ORD-20261101-1001",
+                miniapp_api.SupportMessageRequest(text="Admin follow-up note", as_admin=True),
+                user=admin,
+            )
+            self.assertEqual(adm_msg["sender_role"], "admin")
+
+            # Buyer can still review fresh post-launch order
+            ok_rev = await miniapp_api.submit_order_review(
+                "#ORD-20261227-3003",
+                miniapp_api.ReviewSubmitRequest(stars=5, review_text="Awesome!"),
+                user=buyer,
+            )
+            self.assertTrue(ok_rev["ok"])
+
 
 if __name__ == "__main__":
     unittest.main()

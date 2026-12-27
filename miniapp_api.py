@@ -3149,6 +3149,12 @@ async def list_miniapp_orders(
             if u_ref:
                 unread_map[str(u_ref).upper()] = int(u_cnt or 0)
 
+        cur_cut = await db.execute(
+            "SELECT value FROM bot_config WHERE key = 'miniapp_legacy_cutoff_iso' LIMIT 1"
+        )
+        cut_row = await cur_cut.fetchone()
+        legacy_cutoff_iso = str(cut_row[0] or "").strip() if cut_row else ""
+
     # Refresh ALL unique Roblox avatars concurrently (30-min cached) & write fresh URLs back to miniapp_saved_roblox
     all_names: set[str] = set()
     for r in o_rows:
@@ -3205,6 +3211,7 @@ async def list_miniapp_orders(
             except Exception:
                 pass
 
+    now_perm_dt = now_mmt()
     orders_list = []
     for r in o_rows:
         ref_s = str(r[0] or "")
@@ -3222,6 +3229,17 @@ async def list_miniapp_orders(
         gc_codes_l = parse_giftcard_codes(gc_raw) if gc_raw else []
         masked_gc_v = "\n".join(mask_giftcard_codes_list(gc_codes_l)) if gc_codes_l else (mask_giftcard_code(gc_raw) if gc_raw else "")
         rev_hit = rev_map.get(ref_s.upper())
+        perms = _evaluate_order_permissions(
+            kind="ORDER",
+            ref_id=ref_s,
+            status=st_up,
+            created_at=r[6],
+            completed_at=r[7],
+            checkout_id=r[9] or "",
+            has_review=rev_hit is not None,
+            legacy_cutoff_iso=legacy_cutoff_iso,
+            now_dt=now_perm_dt,
+        )
         orders_list.append({
             "kind": "ORDER",
             "id": ref_s,
@@ -3246,6 +3264,7 @@ async def list_miniapp_orders(
             "review_text": rev_hit[1] if rev_hit else "",
             "masked_giftcard_code": masked_gc_v,
             "unread_support_count": unread_map.get(ref_s.upper(), 0),
+            **perms,
         })
 
     combined: list[dict[str, Any]] = []
@@ -3255,6 +3274,17 @@ async def list_miniapp_orders(
         first_rb = next((it for it in c_items if str(it.get("method") or "PLUS").upper() != "GIFTCARD"), None)
         first_prim = _extract_primary_roblox_name(str((first_rb or {}).get("roblox_username") or ""))
         c_avatar = (first_rb or {}).get("avatar_url") or avatar_map.get(first_prim.lower(), "")
+        c_perms = _evaluate_order_permissions(
+            kind="CHECKOUT",
+            ref_id=c_id,
+            status=c["status"],
+            created_at=c.get("created_at"),
+            completed_at=None,
+            checkout_id=c_id,
+            has_review=False,
+            legacy_cutoff_iso=legacy_cutoff_iso,
+            now_dt=now_perm_dt,
+        )
         combined.append({
             "kind": "CHECKOUT",
             "id": c_id,
@@ -3275,6 +3305,7 @@ async def list_miniapp_orders(
             "expires_at": c["expires_at"],
             "created_at": c["created_at"],
             "unread_support_count": unread_map.get(c_id.upper(), 0),
+            **c_perms,
         })
     combined.extend(orders_list)
     combined.sort(key=lambda x: str(x.get("created_at") or ""), reverse=True)
@@ -3288,6 +3319,113 @@ async def list_miniapp_orders(
 
     return {"items": combined[:50]}
 
+
+
+ORDER_REVIEW_WINDOW_DAYS = 7
+ORDER_CHAT_WINDOW_DAYS = 14
+ACTIVE_ORDER_STATUSES = {
+    "AWAITING_PAYMENT",
+    "REUPLOAD_REQUESTED",
+    "PENDING_REVIEW",
+    "PENDING",
+    "PARTIAL",
+    "ON_HOLD",
+}
+LEGACY_READONLY_PREFIXES = ("#SAL-", "#PRE-")
+
+
+def _parse_order_dt(raw: str | None) -> datetime.datetime | None:
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    dt = parse_mmt(s)
+    if dt is None:
+        try:
+            dt = datetime.datetime.fromisoformat(s.replace("Z", "+00:00"))
+        except Exception:
+            return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=MMT_TZ)
+    return dt
+
+
+def _evaluate_order_permissions(
+    kind: str,
+    ref_id: str,
+    status: str,
+    created_at: str | None,
+    completed_at: str | None,
+    checkout_id: str | None,
+    has_review: bool,
+    legacy_cutoff_iso: str = "",
+    now_dt: datetime.datetime | None = None,
+) -> dict[str, bool]:
+    st = str(status or "").upper()
+    ref_up = str(ref_id or "").upper()
+    has_chk = bool(str(checkout_id or "").strip())
+    now = now_dt or now_mmt()
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=MMT_TZ)
+
+    if kind == "CHECKOUT":
+        is_active = st in ACTIVE_ORDER_STATUSES
+        ts = _parse_order_dt(created_at)
+        age_days = (now - ts).total_seconds() / 86400.0 if ts else 9999.0
+        can_chat = is_active or (age_days <= ORDER_CHAT_WINDOW_DAYS)
+        return {
+            "is_archived": not can_chat,
+            "can_review": False,
+            "can_chat": can_chat,
+            "can_send_dm_receipt": False,
+        }
+
+    # Rule A: Manual log / pre-order prefixes are always read-only archived
+    if ref_up.startswith(LEGACY_READONLY_PREFIXES):
+        return {
+            "is_archived": True,
+            "can_review": False,
+            "can_chat": False,
+            "can_send_dm_receipt": False,
+        }
+
+    ref_ts = _parse_order_dt(completed_at) or _parse_order_dt(created_at)
+    age_days = (now - ref_ts).total_seconds() / 86400.0 if ref_ts else 9999.0
+    is_active = st in ACTIVE_ORDER_STATUSES
+
+    is_pre_cutoff = False
+    cut_raw = str(legacy_cutoff_iso or "").strip()
+    if not has_chk and cut_raw:
+        cutoff_dt = _parse_order_dt(cut_raw)
+        if cutoff_dt and (ref_ts is None or ref_ts < cutoff_dt):
+            is_pre_cutoff = True
+
+    # Rule B: Pre-launch legacy non-Mini-App orders
+    if is_pre_cutoff:
+        if is_active and age_days <= ORDER_CHAT_WINDOW_DAYS:
+            return {
+                "is_archived": False,
+                "can_review": False,
+                "can_chat": True,
+                "can_send_dm_receipt": False,
+            }
+        return {
+            "is_archived": True,
+            "can_review": False,
+            "can_chat": False,
+            "can_send_dm_receipt": False,
+        }
+
+    # Rule C: Standard / post-launch & Mini App orders — rolling time windows
+    can_review = (st == "COMPLETED") and (not has_review) and (age_days <= ORDER_REVIEW_WINDOW_DAYS)
+    can_chat = (has_chk and is_active) or (age_days <= ORDER_CHAT_WINDOW_DAYS)
+    is_archived = not can_chat
+    can_send_dm_receipt = not is_archived
+    return {
+        "is_archived": is_archived,
+        "can_review": can_review,
+        "can_chat": can_chat,
+        "can_send_dm_receipt": can_send_dm_receipt,
+    }
 
 
 async def _load_order_access(
@@ -3412,7 +3550,23 @@ async def get_miniapp_order_detail(
         )
         unread_cnt = int((await cur_unr.fetchone())[0] or 0)
 
+        cur_cut = await db.execute(
+            "SELECT value FROM bot_config WHERE key = 'miniapp_legacy_cutoff_iso' LIMIT 1"
+        )
+        cut_row = await cur_cut.fetchone()
+        legacy_cutoff_iso = str(cut_row[0] or "").strip() if cut_row else ""
+
         if kind == "CHECKOUT":
+            c_perms = _evaluate_order_permissions(
+                kind="CHECKOUT",
+                ref_id=rec["checkout_id"],
+                status=rec["status"],
+                created_at=rec.get("created_at"),
+                completed_at=None,
+                checkout_id=rec["checkout_id"],
+                has_review=False,
+                legacy_cutoff_iso=legacy_cutoff_iso,
+            )
             safe_chk = {k: v for k, v in rec.items() if k not in ("b_conn_id", "owner_uid", "owner_username", "owner_full_name")}
             return {
                 "kind": "CHECKOUT",
@@ -3420,6 +3574,7 @@ async def get_miniapp_order_detail(
                 "id": rec["checkout_id"],
                 "total_mmk": rec["quoted_total_mmk"],
                 "unread_support_count": unread_cnt,
+                **c_perms,
             }
 
         cur_rev = await db.execute(
@@ -3469,6 +3624,17 @@ async def get_miniapp_order_detail(
         except Exception:
             bf_creds_out = None
 
+    o_perms = _evaluate_order_permissions(
+        kind="ORDER",
+        ref_id=rec["ref_id"],
+        status=rec["status"],
+        created_at=rec.get("created_at"),
+        completed_at=rec.get("completed_at"),
+        checkout_id=rec.get("checkout_id"),
+        has_review=rev_row is not None,
+        legacy_cutoff_iso=legacy_cutoff_iso,
+    )
+
     return {
         "kind": "ORDER",
         **rec,
@@ -3483,6 +3649,7 @@ async def get_miniapp_order_detail(
         "bf_credentials": bf_creds_out,
         "warranty_label": _WARRANTY_LABELS.get(rec.get("warranty_tier") or "none", "No Warranty"),
         "unread_support_count": unread_cnt,
+        **o_perms,
     }
 
 
@@ -3561,9 +3728,21 @@ async def submit_order_review(
 
         ref_id = rec["ref_id"]
         cfg_rows = await db.execute(
-            "SELECT key, value FROM bot_config WHERE key IN ('vouch_group_id', 'vouch_post_msg_id', 'vouch_comment_count', 'review_channel_id', 'noti_group_id', 'toggle_noti_alerts', 'review_reward_coins', 'toggle_review_cashback')"
+            "SELECT key, value FROM bot_config WHERE key IN ('vouch_group_id', 'vouch_post_msg_id', 'vouch_comment_count', 'review_channel_id', 'noti_group_id', 'toggle_noti_alerts', 'review_reward_coins', 'toggle_review_cashback', 'miniapp_legacy_cutoff_iso')"
         )
         cfg = dict(await cfg_rows.fetchall())
+        rev_perms = _evaluate_order_permissions(
+            kind="ORDER",
+            ref_id=ref_id,
+            status=rec["status"],
+            created_at=rec.get("created_at"),
+            completed_at=rec.get("completed_at"),
+            checkout_id=rec.get("checkout_id"),
+            has_review=False,
+            legacy_cutoff_iso=str(cfg.get("miniapp_legacy_cutoff_iso", "") or ""),
+        )
+        if not rev_perms["can_review"]:
+            raise HTTPException(status_code=403, detail="This order is archived and no longer accepts reviews.")
         rev_cb_enabled = str(cfg.get("toggle_review_cashback", "0") or "0").strip() == "1"
         try:
             reward_coins = max(0, int(cfg.get("review_reward_coins", "300") or 300)) if rev_cb_enabled else 0
@@ -3886,6 +4065,25 @@ async def post_support_message(
         sender_label = ADMIN_CHAT_DISPLAY_NAME if acting_admin else fname
 
         if sender_role == "buyer":
+            cut_row = await (
+                await db.execute(
+                    "SELECT value FROM bot_config WHERE key = 'miniapp_legacy_cutoff_iso' LIMIT 1"
+                )
+            ).fetchone()
+            chat_perms = _evaluate_order_permissions(
+                kind=kind,
+                ref_id=canonical_ref,
+                status=str(rec.get("status") or ""),
+                created_at=rec.get("created_at"),
+                completed_at=rec.get("completed_at"),
+                checkout_id=rec.get("checkout_id"),
+                has_review=False,
+                legacy_cutoff_iso=str(cut_row[0] or "").strip() if cut_row else "",
+                now_dt=now_dt,
+            )
+            if not chat_perms["can_chat"]:
+                raise HTTPException(status_code=403, detail="Support chat is closed for archived orders.")
+
             # Anti-spam: 3s cooldown, 6 msgs/60s, 25 msgs/10m, 15s duplicate-text block
             if not rate_limiter.check(uid, "support_cd", limit=1, window_sec=3):
                 raise HTTPException(status_code=429, detail="Please wait 3 seconds before sending another message.")
@@ -4336,6 +4534,23 @@ async def send_order_receipt_to_dm(
         kind, rec, _ = await _load_order_access(db, order_id, uid, uname)
         if kind != "ORDER":
             raise HTTPException(status_code=400, detail="Receipts are available after checkout approval")
+        cut_row = await (
+            await db.execute(
+                "SELECT value FROM bot_config WHERE key = 'miniapp_legacy_cutoff_iso' LIMIT 1"
+            )
+        ).fetchone()
+        dm_perms = _evaluate_order_permissions(
+            kind="ORDER",
+            ref_id=rec["ref_id"],
+            status=rec["status"],
+            created_at=rec.get("created_at"),
+            completed_at=rec.get("completed_at"),
+            checkout_id=rec.get("checkout_id"),
+            has_review=False,
+            legacy_cutoff_iso=str(cut_row[0] or "").strip() if cut_row else "",
+        )
+        if not dm_perms["can_send_dm_receipt"]:
+            raise HTTPException(status_code=403, detail="DM receipt sending is closed for archived orders. Use Download Receipt instead.")
         shop_name = (await (await db.execute("SELECT value FROM bot_config WHERE key = 'shop_name'")).fetchone() or ("AShop",))[0]
 
     if not BOT_TOKEN:
