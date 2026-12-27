@@ -61,7 +61,7 @@ _public_rl = SlidingWindowRateLimiter(max_keys=2048)
 
 
 def _check_public_rl(request_ip: str, bucket: str, limit: int, window_sec: float = 60.0) -> None:
-    if not _public_rl.allow(f"{bucket}:{request_ip or 'unknown'}", limit=limit, window_sec=window_sec):
+    if not _public_rl.check(0, f"{bucket}:{request_ip or 'unknown'}", limit=limit, window_sec=int(window_sec)):
         raise HTTPException(status_code=429, detail="Too many requests. Please slow down.")
 
 
