@@ -723,6 +723,10 @@ async def init_db(application: Application = None):
             await db.execute("ALTER TABLE customers ADD COLUMN custom_display_name TEXT DEFAULT ''")
         if "hide_from_leaderboard" not in c_cols:
             await db.execute("ALTER TABLE customers ADD COLUMN hide_from_leaderboard INTEGER DEFAULT 0")
+        if "custom_avatar_path" not in c_cols:
+            await db.execute("ALTER TABLE customers ADD COLUMN custom_avatar_path TEXT DEFAULT ''")
+        if "heard_about" not in c_cols:
+            await db.execute("ALTER TABLE customers ADD COLUMN heard_about TEXT DEFAULT ''")
         if "created_at" not in c_cols:
             await db.execute("ALTER TABLE customers ADD COLUMN created_at TEXT DEFAULT ''")
         now_backfill_iso = datetime.datetime.now(MMT_TZ).isoformat()
@@ -1745,6 +1749,40 @@ async def notify_new_user_signup(
             return resp.status_code == 200
     except Exception as exc:
         print(f"[SIGNUP NOTI WARN] {exc}")
+        return False
+
+
+async def notify_heard_about(
+    uid: int,
+    display_name: str,
+    username: str,
+    source_text: str,
+) -> bool:
+    """Best-effort notification to Noti group when a user answers 'Where did you hear about AShop?'."""
+    if not BOT_TOKEN:
+        return False
+    try:
+        if not await is_feature_enabled('toggle_noti_alerts', default='1'):
+            return False
+        target_chat = await get_noti_group_id() or await get_ops_chat_id()
+        if not target_chat:
+            return False
+        u_lbl = f"@{html.escape(username.lstrip('@'))}" if username else html.escape((display_name or "User").strip()[:60])
+        safe_src = html.escape((source_text or "").strip()[:120])
+        msg = (
+            f"📣 <b>Referral Source Response</b>\n"
+            f"• <b>User:</b> {u_lbl} (<code>{int(uid)}</code>)\n"
+            f"• <b>Heard from:</b> <b>{safe_src}</b>"
+        )
+        import httpx as _httpx
+        async with _httpx.AsyncClient(timeout=5.0) as client:
+            resp = await client.post(
+                f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
+                json={"chat_id": target_chat, "text": msg, "parse_mode": "HTML", "disable_web_page_preview": True},
+            )
+            return resp.status_code == 200
+    except Exception as exc:
+        print(f"[HEARD ABOUT NOTI WARN] {exc}")
         return False
 
 

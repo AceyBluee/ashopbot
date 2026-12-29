@@ -83,6 +83,7 @@ from config_db import (
     log_order_debt_add,
     normalize_channel_id,
     normalize_stock_units,
+    notify_heard_about,
     notify_ops_error,
     now_mmt,
     now_mmt_iso,
@@ -415,14 +416,86 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(msg, parse_mode="HTML", reply_markup=adm_kb)
         return
 
-    # 3. Public / Customers: Open Mini App Store + direct link to official shop DM
-    public_msg, btn = await _build_public_redirect_reply()
+    # 3. Public / Customers: Language-synced greeting + optional mini-onboarding survey
+    chosen_lang = ""
+    heard_about = ""
+    try:
+        async with aiosqlite.connect(DB_PATH) as db:
+            l_row = await (await db.execute("SELECT lang FROM user_settings WHERE user_id = ?", (user_id,))).fetchone()
+            if l_row and str(l_row[0] or "").strip().lower() in ("en", "mm", "my"):
+                raw_l = str(l_row[0]).strip().lower()
+                chosen_lang = "mm" if raw_l in ("mm", "my") else "en"
+            h_row = await (await db.execute("SELECT COALESCE(heard_about, '') FROM customers WHERE tg_user_id = ?", (user_id,))).fetchone()
+            if h_row:
+                heard_about = str(h_row[0] or "").strip()
+    except Exception:
+        pass
+
     miniapp_url = (await get_config('miniapp_url', '')).strip()
     miniapp_on = await get_config('toggle_miniapp_enabled', '1') == '1'
-    if miniapp_on and is_valid_http_url(miniapp_url) and miniapp_url.startswith("https://"):
-        rows = [[InlineKeyboardButton("🛒 Open AShop Store", web_app=WebAppInfo(url=miniapp_url))]]
+    has_webapp = miniapp_on and is_valid_http_url(miniapp_url) and miniapp_url.startswith("https://")
+    open_row = [[InlineKeyboardButton("🛒 Open AShop Store", web_app=WebAppInfo(url=miniapp_url))]] if has_webapp else []
+
+    if not chosen_lang:
+        # First-time user: ask EN / MM first
+        welcome_bi = (
+            f"👋 <b>Welcome to {html.escape(shop_name)}!</b>\n"
+            f"<b>{html.escape(shop_name)} မှ ကြိုဆိုပါတယ်!</b>\n\n"
+            "Buy Robux, official Gift Cards &amp; Blox Fruits 24/7 inside our app — zero passwords required.\n"
+            "အက်ပ်ထဲတွင် Robux၊ Gift Card နှင့် Blox Fruits များကို Password မလိုဘဲ ၂၄ နာရီ ဝယ်ယူနိုင်ပါသည်။\n\n"
+            "Choose your language / ဘာသာစကား ရွေးချယ်ပါ:"
+        )
+        kb_rows = [
+            [
+                InlineKeyboardButton("🇬🇧 English", callback_data="onboard_lang:en"),
+                InlineKeyboardButton("🇲🇲 မြန်မာ", callback_data="onboard_lang:mm"),
+            ],
+        ] + open_row
+        await update.message.reply_text(welcome_bi, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb_rows))
+        return
+
+    is_mm = chosen_lang == "mm"
+    if not heard_about:
+        open_btn_lbl = "🛒 AShop စတိုးဖွင့်ရန်" if is_mm else "🛒 Open AShop Store"
+        survey_text = (
+            f"👋 <b>{html.escape(shop_name)} မှ ကြိုဆိုပါတယ်!</b>\n\n"
+            "Robux၊ တရားဝင် Gift Card နှင့် Blox Fruits များကို အက်ပ်ထဲတွင် ၂၄ နာရီ ဝယ်ယူနိုင်ပါသည်။\n\n"
+            "တစ်ခုလောက်မေးပါရစေ — <b>AShop အကြောင်း ဘယ်ကနေ သိခဲ့တာလဲ?</b>"
+            if is_mm
+            else f"👋 <b>Welcome to {html.escape(shop_name)}!</b>\n\n"
+            "Buy Robux, official Gift Cards &amp; Blox Fruits 24/7 right inside our app.\n\n"
+            "Quick question — <b>where did you hear about AShop?</b>"
+        )
+        kb_rows = ([
+            [InlineKeyboardButton(open_btn_lbl, web_app=WebAppInfo(url=miniapp_url))]
+        ] if has_webapp else []) + [
+            [
+                InlineKeyboardButton("👥 Friends", callback_data="heard:Friends"),
+                InlineKeyboardButton("📘 Facebook", callback_data="heard:Facebook"),
+            ],
+            [
+                InlineKeyboardButton("🎵 TikTok", callback_data="heard:TikTok"),
+                InlineKeyboardButton("✈️ Telegram", callback_data="heard:Telegram"),
+            ],
+            [
+                InlineKeyboardButton("▶️ YouTube", callback_data="heard:YouTube"),
+                InlineKeyboardButton("✍️ Other" if not is_mm else "✍️ အခြား (ရိုက်ထည့်)", callback_data="heard:Other"),
+            ],
+            [
+                InlineKeyboardButton("Skip" if not is_mm else "ကျော်မည်", callback_data="heard:skip"),
+                InlineKeyboardButton("🇲🇲 မြန်မာ" if not is_mm else "🇬🇧 English", callback_data=f"onboard_lang:{'mm' if not is_mm else 'en'}"),
+            ],
+        ]
+        await update.message.reply_text(survey_text, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb_rows))
+        return
+
+    public_msg, btn = await _build_public_redirect_reply()
+    if has_webapp:
+        open_btn_lbl = "🛒 AShop စတိုးဖွင့်ရန်" if is_mm else "🛒 Open AShop Store"
+        rows = [[InlineKeyboardButton(open_btn_lbl, web_app=WebAppInfo(url=miniapp_url))]]
         if btn and btn.inline_keyboard:
             rows.extend(list(btn.inline_keyboard))
+        rows.append([InlineKeyboardButton("🇲🇲 မြန်မာ" if not is_mm else "🇬🇧 English", callback_data=f"onboard_lang:{'mm' if not is_mm else 'en'}")])
         btn = InlineKeyboardMarkup(rows)
     await update.message.reply_text(public_msg, parse_mode="HTML", reply_markup=btn)
 
@@ -808,6 +881,33 @@ async def handle_user_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
 
     state_info = user_states.get(user_id)
+    if state_info and state_info.get("state") == "WAITING_HEARD_ABOUT" and update.effective_chat.type == "private":
+        user_states.pop(user_id, None)
+        answer = " ".join(raw_text.split())[:120].strip()
+        if not answer or answer.lower() in ("/cancel", "cancel", "skip"):
+            return
+        u_name = (update.effective_user.username or "").strip().lstrip("@")
+        f_name = (update.effective_user.full_name or "").strip()
+        try:
+            async with open_db() as db:
+                await db.execute("UPDATE customers SET heard_about = ? WHERE tg_user_id = ?", (answer, user_id))
+                await db.commit()
+        except Exception as exc_h:
+            print(f"[HEARD ABOUT SAVE ERR] {exc_h}")
+        asyncio.create_task(notify_heard_about(user_id, f_name, u_name, answer))
+        u_lang = await get_user_lang(user_id)
+        is_mm = u_lang in ("mm", "my")
+        miniapp_url = (await get_config('miniapp_url', '')).strip()
+        miniapp_on = await get_config('toggle_miniapp_enabled', '1') == '1'
+        kb = (
+            InlineKeyboardMarkup([[InlineKeyboardButton("🛒 AShop စတိုးဖွင့်ရန်" if is_mm else "🛒 Open AShop Store", web_app=WebAppInfo(url=miniapp_url))]])
+            if miniapp_on and is_valid_http_url(miniapp_url) and miniapp_url.startswith("https://")
+            else None
+        )
+        thanks = "ကျေးဇူးတင်ပါတယ်ဗျ! အောက်ပါခလုတ်ကိုနှိပ်ပြီး စတင်ဝယ်ယူနိုင်ပါတယ်။" if is_mm else "Thanks for sharing! Tap below to open the AShop Store."
+        await msg.reply_text(thanks, parse_mode="HTML", reply_markup=kb)
+        return
+
     if state_info and is_admin(user_id, chat_id):
         current_state = state_info.get("state")
 
@@ -1289,6 +1389,113 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         if (user_is_partner and not user_can_fulfill)
         else "Authorized fulfiller/admin only."
     )
+
+    if data.startswith("onboard_lang:"):
+        chosen = data.split(":", 1)[1].strip().lower()
+        chosen = "mm" if chosen in ("mm", "my") else "en"
+        try:
+            await query.answer("မြန်မာ 🇲🇲" if chosen == "mm" else "English 🇬🇧")
+        except Exception:
+            pass
+        await set_user_lang(user_id, chosen)
+        heard_about = ""
+        try:
+            async with open_db() as db:
+                h_row = await (await db.execute("SELECT COALESCE(heard_about, '') FROM customers WHERE tg_user_id = ?", (user_id,))).fetchone()
+                if h_row:
+                    heard_about = str(h_row[0] or "").strip()
+        except Exception:
+            pass
+        is_mm = chosen == "mm"
+        shop_name = await get_shop_name()
+        miniapp_url = (await get_config('miniapp_url', '')).strip()
+        miniapp_on = await get_config('toggle_miniapp_enabled', '1') == '1'
+        has_webapp = miniapp_on and is_valid_http_url(miniapp_url) and miniapp_url.startswith("https://")
+        open_btn_lbl = "🛒 AShop စတိုးဖွင့်ရန်" if is_mm else "🛒 Open AShop Store"
+        if not heard_about:
+            txt = (
+                f"✅ ဘာသာစကား: <b>မြန်မာ</b>\n\n"
+                f"တစ်ခုလောက်မေးပါရစေ — <b>{html.escape(shop_name)} အကြောင်း ဘယ်ကနေ သိခဲ့တာလဲ?</b>"
+                if is_mm
+                else f"✅ Language set to <b>English</b>\n\n"
+                f"Quick question — <b>where did you hear about {html.escape(shop_name)}?</b>"
+            )
+            kb_rows = ([[InlineKeyboardButton(open_btn_lbl, web_app=WebAppInfo(url=miniapp_url))]] if has_webapp else []) + [
+                [
+                    InlineKeyboardButton("👥 Friends", callback_data="heard:Friends"),
+                    InlineKeyboardButton("📘 Facebook", callback_data="heard:Facebook"),
+                ],
+                [
+                    InlineKeyboardButton("🎵 TikTok", callback_data="heard:TikTok"),
+                    InlineKeyboardButton("✈️ Telegram", callback_data="heard:Telegram"),
+                ],
+                [
+                    InlineKeyboardButton("▶️ YouTube", callback_data="heard:YouTube"),
+                    InlineKeyboardButton("✍️ Other" if not is_mm else "✍️ အခြား (ရိုက်ထည့်)", callback_data="heard:Other"),
+                ],
+                [
+                    InlineKeyboardButton("Skip" if not is_mm else "ကျော်မည်", callback_data="heard:skip"),
+                ],
+            ]
+        else:
+            txt = (
+                f"✅ ဘာသာစကား: <b>မြန်မာ</b>\n\nအောက်ပါခလုတ်ကိုနှိပ်ပြီး AShop စတိုးထဲတွင် ဝယ်ယူနိုင်ပါသည်။"
+                if is_mm
+                else f"✅ Language set to <b>English</b>\n\nTap below to browse and order in the AShop Store."
+            )
+            kb_rows = [[InlineKeyboardButton(open_btn_lbl, web_app=WebAppInfo(url=miniapp_url))]] if has_webapp else []
+        try:
+            await query.edit_message_text(txt, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb_rows) if kb_rows else None)
+        except Exception:
+            await query.message.reply_text(txt, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb_rows) if kb_rows else None)
+        return
+
+    if data.startswith("heard:"):
+        choice = data.split(":", 1)[1].strip()
+        u_lang = await get_user_lang(user_id)
+        is_mm = u_lang in ("mm", "my")
+        try:
+            await query.answer("Thanks!" if not is_mm else "ကျေးဇူးတင်ပါတယ်!")
+        except Exception:
+            pass
+        if choice == "Other":
+            user_states[user_id] = {"state": "WAITING_HEARD_ABOUT"}
+            prompt = (
+                "✍️ AShop အကြောင်း ဘယ်ကနေ သိခဲ့တာလဲ? အောက်မှာ စာရိုက်ပြီး ပို့ပေးပါနော်။"
+                if is_mm
+                else "✍️ Type where you heard about AShop below (e.g. a friend, Discord, YouTube channel):"
+            )
+            try:
+                await query.edit_message_text(prompt, parse_mode="HTML")
+            except Exception:
+                await query.message.reply_text(prompt, parse_mode="HTML")
+            return
+        save_val = "skipped" if choice == "skip" else choice[:80]
+        try:
+            async with open_db() as db:
+                await db.execute("UPDATE customers SET heard_about = ? WHERE tg_user_id = ?", (save_val, user_id))
+                await db.commit()
+        except Exception as exc_h:
+            print(f"[HEARD ABOUT CB ERR] {exc_h}")
+        if choice != "skip":
+            u_name = (query.from_user.username or "").strip().lstrip("@")
+            f_name = (query.from_user.full_name or "").strip()
+            asyncio.create_task(notify_heard_about(user_id, f_name, u_name, choice))
+        miniapp_url = (await get_config('miniapp_url', '')).strip()
+        miniapp_on = await get_config('toggle_miniapp_enabled', '1') == '1'
+        has_webapp = miniapp_on and is_valid_http_url(miniapp_url) and miniapp_url.startswith("https://")
+        open_btn_lbl = "🛒 AShop စတိုးဖွင့်ရန်" if is_mm else "🛒 Open AShop Store"
+        done_txt = (
+            "🎉 ကျေးဇူးတင်ပါတယ်! အောက်ပါခလုတ်ကိုနှိပ်ပြီး Robux နှင့် Blox Fruits များကို ဝယ်ယူနိုင်ပါသည်။"
+            if is_mm
+            else "🎉 Thanks! Tap below to open the AShop Store anytime."
+        )
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton(open_btn_lbl, web_app=WebAppInfo(url=miniapp_url))]]) if has_webapp else None
+        try:
+            await query.edit_message_text(done_txt, parse_mode="HTML", reply_markup=kb)
+        except Exception:
+            await query.message.reply_text(done_txt, parse_mode="HTML", reply_markup=kb)
+        return
 
     if data.startswith("kpay_clean_qr:"):
         if not user_is_admin and not user_is_partner:
@@ -2710,6 +2917,10 @@ def main():
                 break
             except Exception as exc:
                 print(f"[AUTO BACKUP ERR] {exc}")
+                try:
+                    await notify_ops_error(bot, "AUTO_BACKUP", "Scheduled database backup failed", str(exc))
+                except Exception:
+                    pass
 
     async def _run_bshop_poller(bot):
         last_bal_check = 0.0

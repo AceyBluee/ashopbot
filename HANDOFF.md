@@ -1,14 +1,14 @@
 # HANDOFF.md — Live Snapshot (2026-12-29)
 
 ## Live Environments
-| Component | Production (**v4 + v5 + Wave 1 Ops LIVE**) | Staging |
+| Component | Production (**v4 + v5 + Wave 1 + Wave 2 LIVE**) | Staging |
 |---|---|---|
 | Bot service | `ashop-bot` (`@ashopautobot`, `:8000`) — **ACTIVE** | `ashop-bot-staging` (`@ashoptestbot`, `:8002`) — **STOPPED & DISABLED** (by request to save RAM) |
 | Path / DB | `/home/ashop/ashopbot` · `ashop_orders.db` | `/home/ashop/ashopbot-staging` · `staging_orders.db` |
 | API / App | `api.ashopmyanmar.com` · `app.ashopmyanmar.com` | `staging-api.ashopmyanmar.com` · `staging-app.ashopmyanmar.com` (backend paused) |
 | Website | `ashopmyanmar.com` (`/home/ashop/ashop-website`) | — |
-| Pre-deploy backup | `/home/ashop/ashopbot/backups/pre_deploy_20261229_083910.db` (`2.3 MB`) | — |
-| VPS headroom (after stopping staging) | RAM: `684 Mi / 961 Mi` used (`276 Mi` avail) · Swap: `1.0 Gi / 1.0 Gi` · Disk: `16G / 23G` (`5.8G` free, `74%`) | Prod bot RSS `49.0 MB` (swap `423 MB`) |
+| Pre-deploy backup | `/home/ashop/ashopbot/backups/pre_deploy_20261229_092128.db` (`2.3 MB`) | — |
+| VPS headroom (after stopping staging & deleting unused `cloudflared`) | RAM: `684 Mi / 961 Mi` used (`276 Mi` avail) · Swap: `1.0 Gi / 1.0 Gi` · Disk: `16G / 23G` (`5.9G` free, `73%`) | Reclaimed `~78 MB` unused `cloudflared` binaries |
 
 ## Production Telegram Groups Wired (2026-12-29)
 | Purpose | Config Key | Chat ID | Notes |
@@ -59,9 +59,17 @@
   - Alternative zero-cookie fallback: record `first_seen_in_group_at` in SQLite when a user checks membership (only proves eligibility if tracked for 15+ days inside our DB).
 - **Guardrails:** Keep bounded TTL cache (e.g., 5–10 min per `(user_id, group_id)`), rate-limit per caller (`miniapp_auth.rate_limiter`), use `roblox_http_request` (`curl -4`), handle expired cookie gracefully (alert `action_group_id` via `notify_ops_error`, fall back to manual confirmation — never crash checkout!).
 
-## 3. Pending Wave 2 (Planned — Awaiting Acey's Go-Ahead)
-- Redo Onboarding (add Light/Dark toggle + 4 new Google Flow mascot poses).
-- Interactive Plus 16+ & Transfer Limits pre-checkout flow (using Acey's 6 reference screenshots) + Group 15-day confirmation step.
-- Mini App UI polish: remove tiny wordmark above `Hi Acey`, move Inbox below Wallet, Profile Picture upload + Leaderboard avatars, Cart Clear button + confirmation dialog + sticky checkout bar + Wallet visible at 0 Ks, direct Cancel on unpaid `CHK-` cards + bold Cancel button, confirmation dialogs on destructive actions, KPay-OFF fallback UI in Mini App.
-- Bot `/start` EN/MM mini-onboarding + "Where did you hear about AShop?" survey + app↔bot language sync.
-- Optional security follow-up: rotate Resend API key & Google Client Secret pasted in earlier chat; confirm nginx passes `X-Real-IP` / `X-Forwarded-For` to `:8000`.
+## 3. Wave 2 Shipped to Production (2026-12-29)
+- **VPS Disk Cleanup:** Confirmed no `cloudflared` process running and removed `/home/ashop/cloudflared` + `/home/ashop/ashopbot/cloudflared` (**~78 MB reclaimed**; `5.9G` free).
+- **Backup Failure Alerts:** `_run_auto_db_backup` now calls `notify_ops_error(..., "AUTO_BACKUP", ...)` to `action_group_id` (`-5537701992`) if a scheduled backup ever fails.
+- **Backend (`ashopbot`, 78/78 tests OK):**
+  - Added `customers.custom_avatar_path` & `customers.heard_about` + `notify_heard_about`.
+  - Profile Picture endpoints: `POST /api/miniapp/profile/avatar` (2.5 MB limit, Pillow square crop 256×256 WebP), `DELETE|POST /api/miniapp/profile/avatar[/remove]`, `GET /api/miniapp/avatars/{filename}` (strict regex). Avatars returned on `/bootstrap` & `/leaderboard`.
+  - Language sync: `PATCH|POST /api/miniapp/profile` persists `lang` into `user_settings`; `/bootstrap` returns `saved_lang`.
+  - Bot `/start` mini-onboarding: EN/MM language picker → Open AShop Store + "Where did you hear about AShop?" survey (`Friends`, `Facebook`, `TikTok`, `Telegram`, `YouTube`, `Other` free-text, `Skip`), logged to DB & `noti_group_id`.
+- **Mini App (`app.ashopmyanmar.com`, `tsc` 0 errors, Playwright verified):**
+  - Fixed Tailwind v4 OLED dark mode selector in `src/index.css` (`@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));`).
+  - **Onboarding v2 (`OnboardingSheet.tsx`):** Added Light/Dark toggle next to EN/မြန်မာ and 4 distinct poses (`mascot-welcome.webp`, NEW Nano Banana 3 `mascot-onboard-2.webp` & `mascot-onboard-3.webp`, `mascot-fast-delivery.webp`). *(Slides 1 & 4 Nano Banana calls hit HTTP 503 twice — swap anytime when capacity returns.)*
+  - **Pre-Checkout Flow (`PreCheckoutCheckModal.tsx`):** Plus 16+ check → cropped Age Guide (`roblox-age-checked.webp`) → Under-16 Parent Face Scan → `$10 Gift Card` fallback → Transfer Limits (`roblox-limit-500.webp` / `roblox-limit-5000.webp`) + 30-day other Plus Q2 + split-delivery notice + monthly block with Gift Card switch; plus Group 15-day check.
+  - **UI Polish:** Removed tiny wordmark above `Hi Acey`, moved Notifications & Inbox to 2nd below AShop Wallet, added Profile Picture upload + Leaderboard avatars, Cart Clear button + `ConfirmDialog` + sticky Checkout bar + Wallet visible at `0 Ks`, direct Cancel on unpaid `CHK-` cards + bold Cancel button in `CheckoutModal`, `ConfirmDialog` on destructive actions, and KPay-OFF fallback UI.
+- **Open Optional Follow-Ups:** Rotate Resend API key & Google Client Secret when convenient; optionally regenerate Onboarding Slides 1 & 4 mascots once `gemini-nano-banana-3` capacity is back.

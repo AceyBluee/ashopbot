@@ -76,6 +76,7 @@ from config_db import (
     get_roblox_group_ids,
     get_support_group_id,
     get_telegram_bot,
+    get_user_lang,
     is_admin,
     is_feature_enabled,
     is_telegram_uid,
@@ -93,6 +94,7 @@ from config_db import (
     remove_staged_file,
     resolve_telegram_dm_chat_id,
     save_staged_receipt_jpeg,
+    set_user_lang,
 )
 from kpay_ocr import (
     OCR_SEMAPHORE as _OCR_SEMAPHORE,
@@ -444,6 +446,41 @@ class CreateWalletTopupRequest(BaseModel):
 class ProfileUpdateRequest(BaseModel):
     custom_display_name: str | None = Field(default=None, max_length=40)
     hide_from_leaderboard: bool | None = None
+    lang: str | None = Field(default=None, max_length=8)
+
+
+_AVATAR_FILE_RE = re.compile(r"^av_[0-9]+_[0-9]+\.webp$")
+_MAX_AVATAR_BYTES = int(2.5 * 1024 * 1024)
+
+
+def _get_avatar_dir() -> str:
+    d = os.path.join(os.path.dirname(os.path.abspath(DB_PATH)), "data", "avatars")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def _avatar_public_url(fname: str | None) -> str:
+    clean = str(fname or "").strip()
+    if clean and _AVATAR_FILE_RE.match(clean):
+        return f"/api/miniapp/avatars/{clean}"
+    return ""
+
+
+def _process_avatar_bytes_sync(raw_bytes: bytes) -> bytes:
+    from PIL import Image, ImageOps
+    Image.MAX_IMAGE_PIXELS = 25_000_000
+    with Image.open(io.BytesIO(raw_bytes)) as im:
+        im = ImageOps.exif_transpose(im)
+        im = im.convert("RGB")
+        w, h = im.size
+        side = min(w, h)
+        left = (w - side) // 2
+        top = (h - side) // 2
+        im = im.crop((left, top, left + side, top + side))
+        im = im.resize((256, 256), Image.Resampling.LANCZOS)
+        buf = io.BytesIO()
+        im.save(buf, format="WEBP", quality=82, method=4)
+        return buf.getvalue()
 
 
 class ReviewSubmitRequest(BaseModel):
@@ -1416,12 +1453,17 @@ async def miniapp_bootstrap(user: dict[str, Any] | None = Depends(get_optional_t
                        COALESCE(wallet_lifetime_spent_mmk, 0), COALESCE(custom_display_name, ''),
                        COALESCE(hide_from_leaderboard, 0), COALESCE(created_at, ''),
                        COALESCE(referral_code, ''), COALESCE(referred_by, 0),
-                       COALESCE(review_cashback_claimed, 0)
+                       COALESCE(review_cashback_claimed, 0), COALESCE(custom_avatar_path, '')
                 FROM customers WHERE tg_user_id = ?
                 """,
                 (uid,),
             )
             cust_row = await cur_cust.fetchone()
+            custom_av_file = str(cust_row[13] or "").strip() if cust_row else ""
+            custom_av_url = _avatar_public_url(custom_av_file)
+            saved_lang_row = await (await db.execute("SELECT lang FROM user_settings WHERE user_id = ?", (uid,))).fetchone()
+            raw_saved_lang = str(saved_lang_row[0] or "").strip().lower() if saved_lang_row else ""
+            saved_lang = "mm" if raw_saved_lang in ("mm", "my") else ("en" if raw_saved_lang == "en" else "")
             cur_ref = await db.execute("SELECT COUNT(*) FROM customers WHERE referred_by = ?", (uid,))
             ref_count = int((await cur_ref.fetchone())[0] or 0)
 
@@ -1585,6 +1627,9 @@ async def miniapp_bootstrap(user: dict[str, Any] | None = Depends(get_optional_t
             **user,
             "full_name": custom_display_name or user["full_name"],
             "custom_display_name": custom_display_name,
+            "photo_url": custom_av_url or user.get("photo_url") or "",
+            "has_custom_avatar": bool(custom_av_url),
+            "saved_lang": saved_lang,
             "total_orders": total_orders,
             "total_robux": total_robux,
             "total_spent_mmk": total_spent_mmk,
@@ -5542,6 +5587,14 @@ async def update_miniapp_profile(
                 "UPDATE customers SET hide_from_leaderboard = ? WHERE tg_user_id = ?",
                 (1 if body.hide_from_leaderboard else 0, uid),
             )
+        if body.lang is not None:
+            raw_l = body.lang.strip().lower()
+            if raw_l in ("en", "mm", "my"):
+                norm_l = "mm" if raw_l in ("mm", "my") else "en"
+                await db.execute("INSERT OR REPLACE INTO user_settings (user_id, lang) VALUES (?, ?)", (uid, norm_l))
+                linked_tg = int(user.get("linked_tg_id") or 0)
+                if is_telegram_uid(linked_tg) and linked_tg != uid:
+                    await db.execute("INSERT OR REPLACE INTO user_settings (user_id, lang) VALUES (?, ?)", (linked_tg, norm_l))
         await db.commit()
         _leaderboard_cache.clear()
         r = await (
@@ -5550,11 +5603,98 @@ async def update_miniapp_profile(
                 (uid,),
             )
         ).fetchone()
+        l_r = await (await db.execute("SELECT lang FROM user_settings WHERE user_id = ?", (uid,))).fetchone()
     return {
         "ok": True,
         "custom_display_name": str(r[0] or "") if r else "",
         "hide_from_leaderboard": bool(int(r[1] or 0)) if r else False,
+        "saved_lang": str(l_r[0] or "") if l_r else "",
     }
+
+
+@router.post("/profile/avatar")
+async def upload_profile_avatar(
+    file: UploadFile = File(...),
+    user: dict[str, Any] = Depends(get_current_tg_user),
+) -> dict[str, Any]:
+    uid = int(user["id"])
+    if not rate_limiter.check(uid, "avatar_upload", limit=6, window_sec=300):
+        raise HTTPException(status_code=429, detail="Too many avatar updates — please wait a few minutes.")
+    raw = await file.read()
+    if not raw:
+        raise HTTPException(status_code=400, detail="Empty image file.")
+    if len(raw) > _MAX_AVATAR_BYTES:
+        raise HTTPException(status_code=413, detail="Image too large (max 2.5 MB).")
+    try:
+        webp_bytes = await asyncio.to_thread(_process_avatar_bytes_sync, raw)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Please upload a valid PNG, JPG, or WebP image.")
+
+    av_dir = _get_avatar_dir()
+    new_fname = f"av_{uid}_{int(time.time())}.webp"
+    new_path = os.path.join(av_dir, new_fname)
+    with open(new_path, "wb") as fh:
+        fh.write(webp_bytes)
+
+    old_fname = ""
+    async with open_db() as db:
+        await db.execute("BEGIN IMMEDIATE")
+        await ensure_customer_row(db, uid, user["username"], user["full_name"])
+        old_r = await (await db.execute("SELECT COALESCE(custom_avatar_path, '') FROM customers WHERE tg_user_id = ?", (uid,))).fetchone()
+        old_fname = str(old_r[0] or "").strip() if old_r else ""
+        await db.execute("UPDATE customers SET custom_avatar_path = ? WHERE tg_user_id = ?", (new_fname, uid))
+        await db.commit()
+
+    if old_fname and old_fname != new_fname and _AVATAR_FILE_RE.match(old_fname):
+        try:
+            old_p = os.path.join(av_dir, old_fname)
+            if os.path.isfile(old_p):
+                os.remove(old_p)
+        except Exception:
+            pass
+
+    _leaderboard_cache.clear()
+    return {"ok": True, "photo_url": _avatar_public_url(new_fname)}
+
+
+@router.delete("/profile/avatar")
+@router.post("/profile/avatar/remove")
+async def remove_profile_avatar(
+    user: dict[str, Any] = Depends(get_current_tg_user),
+) -> dict[str, Any]:
+    uid = int(user["id"])
+    old_fname = ""
+    async with open_db() as db:
+        await db.execute("BEGIN IMMEDIATE")
+        old_r = await (await db.execute("SELECT COALESCE(custom_avatar_path, '') FROM customers WHERE tg_user_id = ?", (uid,))).fetchone()
+        old_fname = str(old_r[0] or "").strip() if old_r else ""
+        await db.execute("UPDATE customers SET custom_avatar_path = '' WHERE tg_user_id = ?", (uid,))
+        await db.commit()
+    if old_fname and _AVATAR_FILE_RE.match(old_fname):
+        try:
+            old_p = os.path.join(_get_avatar_dir(), old_fname)
+            if os.path.isfile(old_p):
+                os.remove(old_p)
+        except Exception:
+            pass
+    _leaderboard_cache.clear()
+    return {"ok": True}
+
+
+@router.get("/avatars/{filename}")
+async def serve_profile_avatar(filename: str) -> Response:
+    if not _AVATAR_FILE_RE.match(filename):
+        raise HTTPException(status_code=404, detail="Not found")
+    p = os.path.join(_get_avatar_dir(), filename)
+    if not os.path.isfile(p):
+        raise HTTPException(status_code=404, detail="Not found")
+    with open(p, "rb") as fh:
+        data = fh.read()
+    return Response(
+        content=data,
+        media_type="image/webp",
+        headers={"Cache-Control": "public, max-age=86400"},
+    )
 
 
 @router.delete("/profile/saved-roblox/{username}")
@@ -5810,20 +5950,22 @@ async def get_buyers_leaderboard(
                 SELECT tg_user_id, LOWER(COALESCE(username, '')),
                        COALESCE(NULLIF(custom_display_name, ''), NULLIF(full_name, ''), COALESCE(username, '')),
                        COALESCE(username, ''),
-                       COALESCE(hide_from_leaderboard, 0)
+                       COALESCE(hide_from_leaderboard, 0),
+                       COALESCE(custom_avatar_path, '')
                 FROM customers
                 """
             )
-            cust_by_id: dict[int, tuple[str, str, int]] = {}
-            cust_by_uname: dict[str, tuple[int, str, str, int]] = {}
+            cust_by_id: dict[int, tuple[str, str, int, str]] = {}
+            cust_by_uname: dict[str, tuple[int, str, str, int, str]] = {}
             hidden_ids: set[int] = set()
-            for c_id, c_u_low, c_disp, c_u, c_hide in await cur_c.fetchall():
+            for c_id, c_u_low, c_disp, c_u, c_hide, c_av in await cur_c.fetchall():
+                av_url = _avatar_public_url(c_av)
                 if c_id:
-                    cust_by_id[int(c_id)] = (str(c_disp or "").strip(), str(c_u or "").strip(), int(c_hide or 0))
+                    cust_by_id[int(c_id)] = (str(c_disp or "").strip(), str(c_u or "").strip(), int(c_hide or 0), av_url)
                     if int(c_hide or 0):
                         hidden_ids.add(int(c_id))
                 if c_u_low:
-                    cust_by_uname[c_u_low] = (int(c_id or 0), str(c_disp or "").strip(), str(c_u or "").strip(), int(c_hide or 0))
+                    cust_by_uname[c_u_low] = (int(c_id or 0), str(c_disp or "").strip(), str(c_u or "").strip(), int(c_hide or 0), av_url)
 
             cur_o = await db.execute(
                 """
@@ -5856,11 +5998,12 @@ async def get_buyers_leaderboard(
                 disp_name = ""
                 u_handle = c_u
                 hidden = 0
+                av_u = ""
                 if resolved_uid > 0 and resolved_uid in cust_by_id:
-                    disp_name, db_u, hidden = cust_by_id[resolved_uid]
+                    disp_name, db_u, hidden, av_u = cust_by_id[resolved_uid]
                     u_handle = db_u or c_u
                 elif c_u_low in cust_by_uname:
-                    _, disp_name, db_u, hidden = cust_by_uname[c_u_low]
+                    _, disp_name, db_u, hidden, av_u = cust_by_uname[c_u_low]
                     u_handle = db_u or c_u
                 if not disp_name:
                     disp_name = f"@{u_handle}" if u_handle else "AShop Buyer"
@@ -5869,6 +6012,7 @@ async def get_buyers_leaderboard(
                     "tg_user_id": resolved_uid,
                     "display_name": disp_name,
                     "username": u_handle,
+                    "avatar_url": av_u,
                     "total_spent_mmk": 0,
                     "order_count": 0,
                     "hidden": bool(hidden),
@@ -5898,6 +6042,7 @@ async def get_buyers_leaderboard(
             "rank": idx,
             "display_name": entry["display_name"],
             "username": entry["username"],
+            "avatar_url": entry.get("avatar_url") or "",
             "total_spent_mmk": entry["total_spent_mmk"],
             "order_count": entry["order_count"],
             "is_me": is_me,
