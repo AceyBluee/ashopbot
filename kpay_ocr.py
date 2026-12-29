@@ -1718,3 +1718,113 @@ def format_kpay_scan_summary_html(
     if include_warnings:
         out += format_kpay_warnings_html(scan_res)
     return out
+
+
+_SENDER_LABEL_RE = re.compile(
+    r"(?:transfer\s*from|paid\s*from|from\s*account|payment\s*account|payer|sender|ငွေလွှဲသူ|ပေးချေသူ)",
+    re.IGNORECASE,
+)
+_RECIPIENT_LABEL_RE = re.compile(
+    r"(?:transfer\s*to|paid\s*to|recipient|ငွေလွှဲမည်|လက်ခံသူ)",
+    re.IGNORECASE,
+)
+_FULL_PHONE_RE = re.compile(r"\b(09\d{7,9}|\+?959\d{7,9})\b")
+
+
+def extract_kpay_sender_key(
+    ocr_raw: str | None,
+    qr_raw: str | None = "",
+    exclude_last4s: tuple[str, ...] = ("1232", "2010"),
+) -> str:
+    """
+    Extracts a normalized KBZPay sender identifier for anti-self-referral matching.
+    Checks QR JSON sender/payer fields first, then label-anchored sender lines in OCR text
+    (strictly skipping recipient/Transfer To lines), then non-recipient masked phone lines.
+    Returns '' when no reliable sender signal is present.
+    """
+    excl = {re.sub(r"[^\d]", "", x)[-4:] for x in (exclude_last4s or ()) if x}
+
+    def _norm_phone(raw_phone: str) -> str:
+        digs = re.sub(r"[^\d]", "", raw_phone or "")
+        if digs.startswith("959") and len(digs) >= 10:
+            digs = "0" + digs[2:]
+        return digs if len(digs) >= 9 else ""
+
+    def _build_key(val: str) -> str:
+        cleaned = _normalize_parens(str(val or ""))
+        if not cleaned:
+            return ""
+        m_ph = _FULL_PHONE_RE.search(cleaned)
+        if m_ph:
+            ph = _norm_phone(m_ph.group(1))
+            if ph and ph[-4:] not in excl:
+                return f"kpay:phone|{ph}"
+        if _looks_non_recipient(cleaned):
+            return ""
+        last4 = _extract_last4_from_raw(cleaned) or ""
+        if last4 and last4 in excl:
+            return ""
+        name_only = re.sub(r"\([^)]*\)", "", cleaned)
+        name_only = re.sub(r"\b(?:09|\+?959)\d{7,9}\b", "", name_only)
+        name_ns = _normalize_nospace(name_only)
+        if name_ns and last4:
+            return f"kpay:{name_ns[:32]}|{last4}"
+        if last4:
+            return f"kpay:last4|{last4}"
+        if len(name_ns) >= 4:
+            return f"kpay:{name_ns[:32]}"
+        return ""
+
+    # 1. JSON QR payload sender/payer keys
+    qr_s = str(qr_raw or "").strip()
+    if qr_s.startswith("{"):
+        try:
+            obj = json.loads(qr_s)
+            if isinstance(obj, dict):
+                sender_fields = ("sender_phone", "sender_name", "sender", "payer", "from_account", "from")
+                for key in sender_fields:
+                    for ok, ov in obj.items():
+                        if str(ok).strip().lower() == key and ov:
+                            built = _build_key(str(ov))
+                            if built:
+                                return built
+        except Exception:
+            pass
+
+    # 2. OCR label-anchored sender rows (strictly skip Transfer To / recipient lines)
+    lines = [ln.strip() for ln in str(ocr_raw or "").splitlines() if ln.strip()]
+    recipient_indices: set[int] = set()
+    for idx, ln in enumerate(lines):
+        if _RECIPIENT_LABEL_RE.search(ln):
+            recipient_indices.add(idx)
+            if idx + 1 < len(lines):
+                recipient_indices.add(idx + 1)
+
+    for idx, ln in enumerate(lines):
+        if _SENDER_LABEL_RE.search(ln):
+            m_lbl = _SENDER_LABEL_RE.search(ln)
+            tail = ln[m_lbl.end():].strip(" :-\t|") if m_lbl else ""
+            if tail:
+                built = _build_key(tail)
+                if built:
+                    return built
+            if idx + 1 < len(lines) and (idx + 1) not in recipient_indices:
+                built = _build_key(lines[idx + 1])
+                if built:
+                    return built
+
+    # 3. Masked phone pattern "Name (******XXXX)" on non-recipient lines excluding our shop accounts
+    for idx, ln in enumerate(lines):
+        if idx in recipient_indices or _RECIPIENT_LABEL_RE.search(ln):
+            continue
+        norm_ln = _normalize_parens(ln)
+        m = _MASKED_PHONE_REC_RE.search(norm_ln)
+        if m:
+            last4 = m.group(2)
+            if last4 in excl:
+                continue
+            built = _build_key(norm_ln)
+            if built:
+                return built
+
+    return ""

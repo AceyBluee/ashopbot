@@ -11007,15 +11007,52 @@ async def approve_miniapp_checkout(
                 method = str(it.get("method") or "PLUS").upper()
                 rblx_u = str(it.get("roblox_username") or "N/A")
                 raw_amt = int(it.get("amount") or 0)
+                bonus_r = 0
+                promo_tag_val = ""
                 if method == "GIFTCARD" and 0 < raw_amt <= 20:
                     amt = raw_amt * DEFAULT_GIFTCARD_ROBUX
                 elif method == "BF_GAMEPASS":
                     amt = int(it.get("gp_robux") or 0) or raw_amt
                 else:
                     amt = raw_amt
+                    # +5% First App Order Robux Bonus (PLUS ONLY, atomic anti-account-switching guard)
+                    raw_bonus = max(0, int(it.get("bonus_robux") or 0))
+                    raw_ptag = str(it.get("promo_tag") or "").strip().upper()
+                    if method == "PLUS" and raw_bonus > 0 and raw_ptag == "APP_FIRST_5PCT":
+                        r_uid_it = int(it.get("roblox_user_id") or 0) or None
+                        u_low_it = rblx_u.strip().lstrip("@").lower()
+                        if r_uid_it is not None:
+                            dup_claim = await (await db.execute(
+                                """
+                                SELECT 1 FROM app_first_bonus_claims
+                                WHERE (tg_user_id = ? AND UPPER(checkout_id) != ?)
+                                   OR roblox_username_lower = ?
+                                   OR (roblox_user_id IS NOT NULL AND roblox_user_id = ?)
+                                LIMIT 1
+                                """,
+                                (int(tg_uid), cid, u_low_it, r_uid_it),
+                            )).fetchone()
+                        else:
+                            dup_claim = await (await db.execute(
+                                """
+                                SELECT 1 FROM app_first_bonus_claims
+                                WHERE (tg_user_id = ? AND UPPER(checkout_id) != ?)
+                                   OR roblox_username_lower = ?
+                                LIMIT 1
+                                """,
+                                (int(tg_uid), cid, u_low_it),
+                            )).fetchone()
+                        if not dup_claim:
+                            bonus_r = raw_bonus
+                            promo_tag_val = "APP_FIRST_5PCT"
                 item_lbl = str(it.get("item_label") or it.get("title_en") or "").strip() if method == "BF_GAMEPASS" else ""
                 sale_p = int(it.get("sale_price") or 0)
                 cost_p = int(it.get("cost_price") or 0)
+                if method == "PLUS" and int(it.get("bonus_robux") or 0) > 0 and bonus_r == 0 and raw_amt > 0:
+                    # Bonus was dropped due to duplicate claim; scale cost back to base amount
+                    base_ratio = raw_amt / float(raw_amt + int(it.get("bonus_robux") or 0))
+                    cost_p = int(round(cost_p * base_ratio))
+                delivered_amt = amt + bonus_r
                 bf_aid = int(it.get("bf_account_id") or 0) if method == "BLOXFRUIT" else None
                 bf_code = str(it.get("bf_account_code") or (f"BF-{bf_aid}" if bf_aid else "")) if method == "BLOXFRUIT" else ""
                 bf_title = str(it.get("bf_title") or it.get("title_en") or "") if method == "BLOXFRUIT" else ""
@@ -11042,22 +11079,39 @@ async def approve_miniapp_checkout(
                         start_time, status, method, paid_to, settled, receipt_file_id,
                         customer_chat_id, customer_bconn_id, kpay_txn_id, own_stock, source, checkout_id,
                         bf_account_id, bf_account_code, bf_title, warranty_tier, warranty_fee_mmk, idempotency_key,
-                        item_label, creator_code
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        item_label, creator_code, bonus_robux, promo_tag
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
-                        ref_id, cust_label, rblx_u, amt, sale_p, c_price,
+                        ref_id, cust_label, rblx_u, delivered_amt, sale_p, c_price,
                         now_iso, method, order_paid_to, settled_val, joined_pids,
                         int(tg_uid), b_conn_id or None, item_txn, own_stock_val, order_source, cid,
                         bf_aid, bf_code, bf_title, w_tier, w_fee, idem_key,
-                        item_lbl, checkout_creator_code,
+                        item_lbl, checkout_creator_code, bonus_r, promo_tag_val,
                     ),
                 )
+                if method == "PLUS" and bonus_r > 0 and promo_tag_val == "APP_FIRST_5PCT":
+                    await db.execute(
+                        """
+                        INSERT INTO app_first_bonus_claims (
+                            tg_user_id, roblox_user_id, roblox_username_lower,
+                            checkout_id, ref_id, base_robux, bonus_robux, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            int(tg_uid),
+                            int(it.get("roblox_user_id") or 0) or None,
+                            rblx_u.strip().lstrip("@").lower(),
+                            cid, ref_id, amt, bonus_r, now_iso,
+                        ),
+                    )
                 created_orders.append({
                     "ref_id": ref_id,
                     "method": method,
                     "roblox_user": rblx_u,
-                    "amount": amt,
+                    "amount": delivered_amt,
+                    "bonus_robux": bonus_r,
+                    "promo_tag": promo_tag_val,
                     "sale_price": sale_p,
                     "cost_price": c_price,
                     "profit": profit,
@@ -11264,11 +11318,16 @@ async def approve_miniapp_checkout(
                         f"<i>Tap <b>🎁 Enter PIN(s)</b> or run <code>/giftdone {html.escape(co['ref_id'])} &lt;code&gt;</code></i>"
                     )
                 else:
+                    bonus_line = (
+                        f" (incl. <b>+{int(co.get('bonus_robux') or 0):,} R$</b> first app bonus)"
+                        if int(co.get("bonus_robux") or 0) > 0
+                        else ""
+                    )
                     card_kb = build_order_card_keyboard(co["ref_id"], m_up_co, co["roblox_user"], f"{co['amount']:,} R$")
                     card_text = (
                         f"<b>{format_method_badge(m_up_co)} ORDER READY</b> • <code>{html.escape(order_source)}</code>\n"
                         f"• Roblox User: <code>{html.escape(co['roblox_user'])}</code>\n"
-                        f"• Amount: <b>{co['amount']:,} R$</b>\n"
+                        f"• Amount: <b>{co['amount']:,} R$</b>{bonus_line}\n"
                         f"• Total: <code>{co['sale_price']:,} Ks</code> ({pay_lbl})\n"
                         f"• Buyer: @{html.escape(cust_label)}{creator_line}\n"
                         f"• Ref: <code>{html.escape(co['ref_id'])}</code>\n\n"

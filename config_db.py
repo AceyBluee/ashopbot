@@ -1030,10 +1030,31 @@ async def init_db(application: Application = None):
             await db.execute("ALTER TABLE miniapp_receipts ADD COLUMN local_staging_path TEXT DEFAULT ''")
         if "reupload_rejected" not in mr_cols:
             await db.execute("ALTER TABLE miniapp_receipts ADD COLUMN reupload_rejected INTEGER DEFAULT 0")
+        if "sender_key" not in mr_cols:
+            await db.execute("ALTER TABLE miniapp_receipts ADD COLUMN sender_key TEXT DEFAULT ''")
 
         wt_cols = {r[1] for r in await (await db.execute("PRAGMA table_info(wallet_topups)")).fetchall()}
         if "local_staging_path" not in wt_cols:
             await db.execute("ALTER TABLE wallet_topups ADD COLUMN local_staging_path TEXT DEFAULT ''")
+        if "sender_key" not in wt_cols:
+            await db.execute("ALTER TABLE wallet_topups ADD COLUMN sender_key TEXT DEFAULT ''")
+
+        await db.execute('''
+            CREATE TABLE IF NOT EXISTS app_first_bonus_claims (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                tg_user_id INTEGER NOT NULL,
+                roblox_user_id INTEGER,
+                roblox_username_lower TEXT NOT NULL,
+                checkout_id TEXT NOT NULL,
+                ref_id TEXT NOT NULL,
+                base_robux INTEGER NOT NULL,
+                bonus_robux INTEGER NOT NULL,
+                created_at TEXT NOT NULL
+            )
+        ''')
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_afbc_tg_uid ON app_first_bonus_claims (tg_user_id)")
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_afbc_rblx_name ON app_first_bonus_claims (roblox_username_lower)")
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_afbc_rblx_uid ON app_first_bonus_claims (roblox_user_id)")
 
         ord_cols_v4 = {r[1] for r in await (await db.execute("PRAGMA table_info(orders)")).fetchall()}
         if "creator_code" not in ord_cols_v4:
@@ -1357,13 +1378,15 @@ async def init_db(application: Application = None):
             ('review_reward_coins', '300'),
             ('referral_reward_coins', '500'),
             ('toggle_review_cashback', '0'),
-            ('toggle_referral_reward', '0'),
+            ('toggle_referral_reward', '1'),
             ('referral_reward_mode', 'percent'),
-            ('referral_reward_pct', '2'),
+            ('referral_reward_pct', '3'),
             ('referral_min_order_mmk', '5000'),
-            ('referral_reward_cap_mmk', '5000'),
+            ('referral_reward_cap_mmk', '3000'),
             ('referral_scope', 'first_order'),
             ('referral_payout_target', 'referrer_only'),
+            ('toggle_app_first_bonus', '1'),
+            ('app_first_bonus_pct', '5'),
             ('max_pending_review_checkouts', '2'),
             ('roblox_group_ids', ''),
             ('bf_markup_mmk', '0'),
@@ -1982,6 +2005,151 @@ _IDEMPOTENT_WALLET_TX_TYPES = {
 }
 
 
+async def get_customer_completed_order_count(db: aiosqlite.Connection, tg_user_id: int) -> int:
+    """Returns live count of COMPLETED orders owned by tg_user_id."""
+    uid = int(tg_user_id or 0)
+    if uid <= 0:
+        return 0
+    row = await (
+        await db.execute(
+            "SELECT COUNT(*) FROM orders WHERE customer_chat_id = ? AND status = 'COMPLETED'",
+            (uid,),
+        )
+    ).fetchone()
+    return int((row[0] if row else 0) or 0)
+
+
+async def is_user_eligible_for_app_first_bonus(db: aiosqlite.Connection, tg_user_id: int) -> bool:
+    """
+    True if user is eligible for the +5% first app order Plus bonus.
+    Returning Telegram DM customers (source='TELEGRAM', empty checkout_id) ARE eligible
+    as long as they have never completed/submitted an app order or claimed the bonus before.
+    """
+    uid = int(tg_user_id or 0)
+    if uid <= 0:
+        return False
+    cfg_row = await (
+        await db.execute("SELECT value FROM bot_config WHERE key = 'toggle_app_first_bonus'")
+    ).fetchone()
+    if cfg_row is not None and str(cfg_row[0] or "1").strip() != "1":
+        return False
+    claim_hit = await (
+        await db.execute("SELECT 1 FROM app_first_bonus_claims WHERE tg_user_id = ? LIMIT 1", (uid,))
+    ).fetchone()
+    if claim_hit:
+        return False
+    app_ord_hit = await (
+        await db.execute(
+            """
+            SELECT 1 FROM orders
+            WHERE customer_chat_id = ?
+              AND (UPPER(COALESCE(source, '')) = 'MINIAPP' OR COALESCE(checkout_id, '') != '')
+              AND status IN ('PENDING', 'PARTIAL', 'ON_HOLD', 'COMPLETED')
+            LIMIT 1
+            """,
+            (uid,),
+        )
+    ).fetchone()
+    if app_ord_hit:
+        return False
+    chk_hit = await (
+        await db.execute(
+            """
+            SELECT 1 FROM miniapp_checkouts
+            WHERE tg_user_id = ?
+              AND status IN ('PENDING_REVIEW', 'APPROVED')
+            LIMIT 1
+            """,
+            (uid,),
+        )
+    ).fetchone()
+    if chk_hit:
+        return False
+    return True
+
+
+async def is_roblox_eligible_for_app_first_bonus(
+    db: aiosqlite.Connection,
+    roblox_user_id: int | None,
+    roblox_username: str,
+    exclude_checkout_id: str = "",
+) -> bool:
+    """
+    Prevents multi-account farming of the +5% first app order Plus bonus on the same
+    Roblox username or Roblox user ID (checks claims table, orders, and active checkouts).
+    """
+    u_low = str(roblox_username or "").strip().lstrip("@").lower()
+    r_uid = int(roblox_user_id) if roblox_user_id else None
+    if not u_low and not r_uid:
+        return False
+    if r_uid is not None:
+        c_row = await (
+            await db.execute(
+                """
+                SELECT 1 FROM app_first_bonus_claims
+                WHERE roblox_username_lower = ? OR (roblox_user_id IS NOT NULL AND roblox_user_id = ?)
+                LIMIT 1
+                """,
+                (u_low, r_uid),
+            )
+        ).fetchone()
+    else:
+        c_row = await (
+            await db.execute(
+                "SELECT 1 FROM app_first_bonus_claims WHERE roblox_username_lower = ? LIMIT 1",
+                (u_low,),
+            )
+        ).fetchone()
+    if c_row:
+        return False
+    if u_low:
+        o_row = await (
+            await db.execute(
+                """
+                SELECT 1 FROM orders
+                WHERE LOWER(TRIM(REPLACE(COALESCE(roblox_user, ''), '@', ''))) = ?
+                  AND COALESCE(bonus_robux, 0) > 0
+                  AND UPPER(COALESCE(promo_tag, '')) = 'APP_FIRST_5PCT'
+                  AND status NOT IN ('CANCELLED', 'REFUNDED')
+                LIMIT 1
+                """,
+                (u_low,),
+            )
+        ).fetchone()
+        if o_row:
+            return False
+    now_iso = now_mmt_iso()
+    excl_cid = str(exclude_checkout_id or "").strip().upper()
+    chk_rows = await (
+        await db.execute(
+            """
+            SELECT checkout_id, items_json FROM miniapp_checkouts
+            WHERE status IN ('AWAITING_PAYMENT', 'PENDING_REVIEW', 'REUPLOAD_REQUESTED')
+              AND expires_at > ?
+              AND UPPER(checkout_id) != ?
+            """,
+            (now_iso, excl_cid),
+        )
+    ).fetchall()
+    for _, ij in chk_rows:
+        try:
+            items = json.loads(ij or "[]")
+        except Exception:
+            continue
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            if int(it.get("bonus_robux") or 0) <= 0:
+                continue
+            if str(it.get("promo_tag") or "").upper() != "APP_FIRST_5PCT":
+                continue
+            it_u = str(it.get("roblox_username") or "").strip().lstrip("@").lower()
+            it_uid = int(it.get("roblox_user_id") or 0) or None
+            if (u_low and it_u == u_low) or (r_uid is not None and it_uid == r_uid):
+                return False
+    return True
+
+
 async def ensure_customer_referral_code(db: aiosqlite.Connection, tg_user_id: int) -> str:
     """Returns or generates a unique 6-character unambiguous referral code for tg_user_id."""
     uid = int(tg_user_id)
@@ -2111,7 +2279,9 @@ async def ensure_customer_row(
             """,
             (clean_u, clean_u, clean_f, clean_f, now_iso, uid),
         )
-    await ensure_customer_referral_code(db, uid)
+    # 1-completed-order unlock gate: only generate referral code once the user has >= 1 COMPLETED order
+    if await get_customer_completed_order_count(db, uid) >= 1:
+        await ensure_customer_referral_code(db, uid)
 
 
 async def credit_wallet_mmk(
@@ -2336,6 +2506,10 @@ async def record_customer_completed_order(
             )).fetchone()
             new_tot_ord, new_tot_rbx, new_tot_mmk = (int(tot_row[0] or 0), int(tot_row[1] or 0), int(tot_row[2] or 0)) if tot_row else (1, int(robux_amount or 0), int(sale_price or 0))
 
+            # Unlock buyer's own referral code as soon as they have >= 1 completed order
+            if await get_customer_completed_order_count(db, uid) >= 1:
+                await ensure_customer_referral_code(db, uid)
+
             if int(ref_by or 0) > 0 and int(ref_by) != uid:
                 cfg_ref = dict(await (await db.execute(
                     """
@@ -2356,13 +2530,13 @@ async def record_customer_completed_order(
                 except ValueError:
                     min_mmk = 5000
                 try:
-                    cap_mmk = max(0, int(cfg_ref.get("referral_reward_cap_mmk", "5000") or 5000))
+                    cap_mmk = max(0, int(cfg_ref.get("referral_reward_cap_mmk", "3000") or 3000))
                 except ValueError:
-                    cap_mmk = 5000
+                    cap_mmk = 3000
                 try:
-                    pct = max(0.0, min(25.0, float(cfg_ref.get("referral_reward_pct", "2") or 2)))
+                    pct = max(0.0, min(25.0, float(cfg_ref.get("referral_reward_pct", "3") or 3)))
                 except ValueError:
-                    pct = 2.0
+                    pct = 3.0
                 try:
                     fixed_amt = max(0, int(cfg_ref.get("referral_reward_coins", "500") or 500))
                 except ValueError:
@@ -2381,8 +2555,14 @@ async def record_customer_completed_order(
                 else:
                     scope_ok = int(ref_rew or 0) == 0
 
+                # 1-Completed-Order Unlock Gate on the Referrer
+                referrer_completed = await get_customer_completed_order_count(db, int(ref_by))
+                if referrer_completed < 1:
+                    scope_ok = False
+                    print(f"[REFERRAL BLOCKED] buyer={uid} referrer={ref_by} reason=referrer_no_completed_order order={order_ref_id}")
+
                 if ref_enabled and scope_ok and eligible_mmk >= min_mmk:
-                    # Anti-abuse multi-signal check (device/fp overlap, Roblox username overlap, same-IP 24h)
+                    # Anti-abuse multi-signal check (device/fp overlap, Roblox username overlap, KPay sender overlap, same-IP 24h)
                     abuse_reason = ""
                     try:
                         # 1. Device ID or Fingerprint overlap
@@ -2410,15 +2590,93 @@ async def record_customer_completed_order(
                         pass
 
                     if not abuse_reason:
-                        # 2. Roblox username overlap between buyer and referrer
+                        # 2. Roblox username overlap between buyer and referrer (customers, orders, saved Roblox)
                         ref_r_row = await (await db.execute(
                             "SELECT COALESCE(roblox_usernames, '') FROM customers WHERE tg_user_id = ?",
                             (int(ref_by),),
                         )).fetchone()
                         ref_names = {x.lower() for x in extract_clean_roblox_names(ref_r_row[0] if ref_r_row else "")}
+                        try:
+                            ref_ord_rows = await (await db.execute(
+                                "SELECT COALESCE(roblox_user, '') FROM orders WHERE customer_chat_id = ? AND status != 'CANCELLED'",
+                                (int(ref_by),),
+                            )).fetchall()
+                            for rr in ref_ord_rows:
+                                ref_names.update(x.lower() for x in extract_clean_roblox_names(rr[0] or ""))
+                            ref_saved_rows = await (await db.execute(
+                                "SELECT COALESCE(roblox_username, '') FROM miniapp_saved_roblox WHERE tg_user_id = ?",
+                                (int(ref_by),),
+                            )).fetchall()
+                            for sr in ref_saved_rows:
+                                if sr[0]:
+                                    ref_names.add(str(sr[0]).strip().lstrip("@").lower())
+                        except Exception:
+                            pass
                         buyer_names = {x.lower() for x in merged_rblx} | {x.lower() for x in new_rblx}
+                        try:
+                            buy_saved_rows = await (await db.execute(
+                                "SELECT COALESCE(roblox_username, '') FROM miniapp_saved_roblox WHERE tg_user_id = ?",
+                                (uid,),
+                            )).fetchall()
+                            for sr in buy_saved_rows:
+                                if sr[0]:
+                                    buyer_names.add(str(sr[0]).strip().lstrip("@").lower())
+                        except Exception:
+                            pass
                         if ref_names and buyer_names and (ref_names & buyer_names):
                             abuse_reason = "shared_roblox"
+
+                    if not abuse_reason:
+                        # 3. Matching KBZPay sender account or transaction ID overlap
+                        try:
+                            from kpay_ocr import extract_kpay_sender_key
+
+                            async def _gather_kpay_keys(target_uid: int) -> tuple[set[str], set[str]]:
+                                s_keys: set[str] = set()
+                                t_ids: set[str] = set()
+                                mr_rows = await (await db.execute(
+                                    """
+                                    SELECT COALESCE(r.sender_key, ''), COALESCE(r.ocr_raw, ''), COALESCE(r.qr_raw, ''), COALESCE(r.resolved_txn_id, '')
+                                    FROM miniapp_receipts r
+                                    LEFT JOIN miniapp_checkouts c ON c.checkout_id = r.checkout_id
+                                    WHERE r.tg_user_id = ?
+                                      AND COALESCE(c.status, '') NOT IN ('REJECTED', 'CANCELLED', 'EXPIRED')
+                                    """,
+                                    (target_uid,),
+                                )).fetchall()
+                                for sk, ocrr, qrr, tid in mr_rows:
+                                    sk_c = str(sk or "").strip().lower()
+                                    if not sk_c and (ocrr or qrr):
+                                        sk_c = extract_kpay_sender_key(ocrr, qrr)
+                                    if sk_c:
+                                        s_keys.add(sk_c)
+                                    if tid and str(tid).strip():
+                                        t_ids.add(str(tid).strip())
+                                wt_rows = await (await db.execute(
+                                    """
+                                    SELECT COALESCE(sender_key, ''), COALESCE(qr_raw, ''), COALESCE(resolved_txn_id, '')
+                                    FROM wallet_topups
+                                    WHERE tg_user_id = ?
+                                      AND status NOT IN ('REJECTED', 'CANCELLED', 'EXPIRED')
+                                    """,
+                                    (target_uid,),
+                                )).fetchall()
+                                for sk, qrr, tid in wt_rows:
+                                    sk_c = str(sk or "").strip().lower()
+                                    if not sk_c and qrr:
+                                        sk_c = extract_kpay_sender_key("", qrr)
+                                    if sk_c:
+                                        s_keys.add(sk_c)
+                                    if tid and str(tid).strip():
+                                        t_ids.add(str(tid).strip())
+                                return s_keys, t_ids
+
+                            buyer_sk, buyer_txns = await _gather_kpay_keys(uid)
+                            ref_sk, ref_txns = await _gather_kpay_keys(int(ref_by))
+                            if (buyer_sk and ref_sk and (buyer_sk & ref_sk)) or (buyer_txns and ref_txns and (buyer_txns & ref_txns)):
+                                abuse_reason = "shared_kpay_sender"
+                        except Exception as exc_kp:
+                            print(f"[REFERRAL KPAY CHECK NOTE] {exc_kp}")
 
                     if not abuse_reason:
                         try:
@@ -2512,6 +2770,8 @@ async def record_customer_completed_order(
                 int(robux_amount or 0), int(sale_price or 0),
                 now_iso, now_iso
             ))
+            if await get_customer_completed_order_count(db, uid) >= 1:
+                await ensure_customer_referral_code(db, uid)
             await db.commit()
             return {
                 "tg_user_id": uid,

@@ -67,6 +67,7 @@ from config_db import (
     get_app_order_chat_id,
     get_bf_gp_rate_mmk,
     get_config,
+    get_customer_completed_order_count,
     get_kpay_group_id,
     get_method_rates,
     get_ops_chat_id,
@@ -79,7 +80,9 @@ from config_db import (
     get_user_lang,
     is_admin,
     is_feature_enabled,
+    is_roblox_eligible_for_app_first_bonus,
     is_telegram_uid,
+    is_user_eligible_for_app_first_bonus,
     mask_giftcard_code,
     mask_giftcard_codes_list,
     normalize_stock_units,
@@ -100,6 +103,7 @@ from kpay_ocr import (
     OCR_SEMAPHORE as _OCR_SEMAPHORE,
     check_duplicate_receipt_hash,
     check_duplicate_txn_id,
+    extract_kpay_sender_key,
     verify_kpay_receipt_cross_check_async,
 )
 from miniapp_auth import (
@@ -1336,17 +1340,17 @@ def _build_store_referral_meta(cfg: dict[str, str]) -> dict[str, Any]:
     if ref_mode not in ("percent", "fixed"):
         ref_mode = "percent"
     try:
-        ref_pct = float(cfg.get("referral_reward_pct", "2") or 2)
+        ref_pct = float(cfg.get("referral_reward_pct", "3") or 3)
     except ValueError:
-        ref_pct = 2.0
+        ref_pct = 3.0
     try:
         ref_min_mmk = int(float(cfg.get("referral_min_order_mmk", "5000") or 5000))
     except ValueError:
         ref_min_mmk = 5000
     try:
-        ref_cap_mmk = int(float(cfg.get("referral_reward_cap_mmk", "5000") or 5000))
+        ref_cap_mmk = int(float(cfg.get("referral_reward_cap_mmk", "3000") or 3000))
     except ValueError:
-        ref_cap_mmk = 5000
+        ref_cap_mmk = 3000
     try:
         ref_fixed_mmk = int(cfg.get("referral_reward_coins", "500") or 500)
     except ValueError:
@@ -1357,6 +1361,10 @@ def _build_store_referral_meta(cfg: dict[str, str]) -> dict[str, Any]:
     ref_target = str(cfg.get("referral_payout_target", "referrer_only") or "referrer_only").strip().lower()
     if ref_target not in ("referrer_only", "both"):
         ref_target = "referrer_only"
+    try:
+        afb_pct = max(0, min(50, int(float(cfg.get("app_first_bonus_pct", "5") or 5))))
+    except ValueError:
+        afb_pct = 5
     return {
         "referral_reward_enabled": ref_rw_enabled,
         "referral_reward_mmk": ref_fixed_mmk if ref_rw_enabled else 0,
@@ -1367,6 +1375,8 @@ def _build_store_referral_meta(cfg: dict[str, str]) -> dict[str, Any]:
         "referral_reward_cap_mmk": ref_cap_mmk,
         "referral_scope": ref_scope,
         "referral_payout_target": ref_target,
+        "first_app_bonus_enabled": cfg.get("toggle_app_first_bonus", "1") == "1",
+        "first_app_bonus_pct": afb_pct,
     }
 
 
@@ -1484,6 +1494,7 @@ async def miniapp_bootstrap(user: dict[str, Any] | None = Depends(get_optional_t
             total_orders = int(o_cnt or 0)
             total_robux = int(o_rbx or 0)
             total_spent_mmk = int(o_mmk or 0)
+            referral_unlocked = total_orders >= 1
             joined_raw = (cust_row[3] if cust_row else None) or o_first or (cust_row[9] if cust_row else None)
             member_since = _format_date_short(joined_raw)
             wallet_balance_mmk = int(cust_row[4] or 0) if cust_row else 0
@@ -1491,9 +1502,40 @@ async def miniapp_bootstrap(user: dict[str, Any] | None = Depends(get_optional_t
             wallet_spent_total = int(cust_row[6] or 0) if cust_row else 0
             custom_display_name = str(cust_row[7] or "").strip() if cust_row else ""
             hide_from_leaderboard = bool(int(cust_row[8] or 0)) if cust_row else False
-            short_ref_code = str(cust_row[10] or "").strip().upper() if cust_row else ""
+            short_ref_code = str(cust_row[10] or "").strip().upper() if (cust_row and referral_unlocked) else ""
+            if referral_unlocked and not short_ref_code:
+                short_ref_code = await ensure_customer_referral_code(db, uid)
+                await db.commit()
             has_redeemed_ref = bool(int(cust_row[11] or 0) > 0) if cust_row else False
             rev_cashback_claimed = bool(int(cust_row[12] or 0) > 0) if cust_row else False
+            ref_earn_row = await (
+                await db.execute(
+                    "SELECT COALESCE(SUM(delta_mmk), 0) FROM wallet_ledger WHERE tg_user_id = ? AND tx_type = 'REFERRAL_CASHBACK'",
+                    (uid,),
+                )
+            ).fetchone()
+            referral_earnings_mmk = int((ref_earn_row[0] if ref_earn_row else 0) or 0)
+            ref_hist_rows = await (
+                await db.execute(
+                    """
+                    SELECT delta_mmk, ref_id, note, created_at
+                    FROM wallet_ledger
+                    WHERE tg_user_id = ? AND tx_type = 'REFERRAL_CASHBACK'
+                    ORDER BY id DESC LIMIT 15
+                    """,
+                    (uid,),
+                )
+            ).fetchall()
+            referral_history = [
+                {
+                    "amount_mmk": int(r[0] or 0),
+                    "ref_id": str(r[1] or ""),
+                    "note": str(r[2] or ""),
+                    "created_at": str(r[3] or ""),
+                }
+                for r in ref_hist_rows
+            ]
+            first_app_bonus_eligible = await is_user_eligible_for_app_first_bonus(db, uid)
 
             cur_unr_msg = await db.execute(
                 "SELECT COUNT(*) FROM support_messages WHERE tg_user_id = ? AND sender_role = 'admin' AND COALESCE(read_by_buyer, 0) = 0",
@@ -1591,7 +1633,8 @@ async def miniapp_bootstrap(user: dict[str, Any] | None = Depends(get_optional_t
         "shop_name": cfg.get("shop_name", "AShop"),
         "support_handle": support_handle,
         "support_url": support_url,
-        "bot_username": bot_uname,
+        "bot_username": bot_uname or "ashopautobot",
+        "miniapp_web_url": (os.getenv("WEB_APP_URL", "") or "https://app.ashopmyanmar.com").rstrip("/"),
         "orders_delivered": store_completed,
         "avg_delivery_minutes": avg_delivery_minutes,
         "review_cashback_enabled": rev_cb_enabled,
@@ -1640,10 +1683,14 @@ async def miniapp_bootstrap(user: dict[str, Any] | None = Depends(get_optional_t
             "a_coins": wallet_balance_mmk,
             "hide_from_leaderboard": hide_from_leaderboard,
             "unread_inbox_count": unread_inbox_count,
-            "referral_code": short_ref_code,
+            "referral_unlocked": referral_unlocked,
+            "referral_code": short_ref_code if referral_unlocked else "",
+            "referral_earnings_mmk": referral_earnings_mmk,
+            "referral_history": referral_history,
             "has_redeemed_referral": has_redeemed_ref,
             "review_cashback_claimed": rev_cashback_claimed,
             "referral_count": ref_count,
+            "first_app_bonus_eligible": first_app_bonus_eligible,
             "is_admin": bool(is_admin(uid, uid)),
         },
         "store": store_payload,
@@ -1674,12 +1721,19 @@ async def miniapp_roblox_lookup(
         raise HTTPException(status_code=404, detail=f"Roblox account '{clean}' was not found")
     if not res or not res.get("id"):
         raise HTTPException(status_code=503, detail="Roblox account lookup is temporarily unavailable — try again")
+    bonus_avail = True
+    try:
+        async with open_db() as db_bfchk:
+            bonus_avail = await is_roblox_eligible_for_app_first_bonus(db_bfchk, res["id"], res["username"])
+    except Exception:
+        bonus_avail = True
     return {
         "username": res["username"],
         "display_name": res["display_name"],
         "user_id": res["id"],
         "avatar_url": res["avatar_url"],
         "verified": True,
+        "first_app_bonus_available": bool(bonus_avail),
     }
 
 
@@ -1804,6 +1858,16 @@ async def create_miniapp_checkout(
     requested_qty_by_method: dict[str, int] = {"PLUS": 0, "GROUP": 0, "GIFTCARD": 0}
     total_mmk = 0
     saved_to_record: list[tuple[str, int | None, str]] = []
+    try:
+        afb_pct = max(0, min(50, int(float(cfg.get("app_first_bonus_pct", "5") or 5))))
+    except ValueError:
+        afb_pct = 5
+    afb_enabled = cfg.get("toggle_app_first_bonus", "1") == "1" and afb_pct > 0
+    user_afb_eligible = False
+    if afb_enabled:
+        async with open_db() as db_afb:
+            user_afb_eligible = await is_user_eligible_for_app_first_bonus(db_afb, uid)
+    bonus_seen_roblox_keys: set[str] = set()
 
     for raw_item in payload.items:
         if _is_bf_account_item(raw_item):
@@ -1935,6 +1999,23 @@ async def create_miniapp_checkout(
         if method in requested_qty_by_method:
             requested_qty_by_method[method] += amt
         total_mmk += sale_price
+        bonus_r = 0
+        promo_tag_it = ""
+        if method == "PLUS" and user_afb_eligible and afb_pct > 0 and roblox_user:
+            r_key_u = f"u:{roblox_user.strip().lstrip('@').lower()}"
+            r_key_id = f"id:{roblox_uid}" if roblox_uid else ""
+            if r_key_u not in bonus_seen_roblox_keys and (not r_key_id or r_key_id not in bonus_seen_roblox_keys):
+                async with open_db() as db_rchk:
+                    rblx_ok = await is_roblox_eligible_for_app_first_bonus(db_rchk, roblox_uid, roblox_user)
+                if rblx_ok:
+                    bonus_r = int(amt * afb_pct // 100)
+                    if bonus_r > 0:
+                        promo_tag_it = "APP_FIRST_5PCT"
+                        bonus_seen_roblox_keys.add(r_key_u)
+                        if r_key_id:
+                            bonus_seen_roblox_keys.add(r_key_id)
+                        _, buy_r_b = await get_method_rates("PLUS", amt)
+                        cost_price = int(round((amt + bonus_r) * buy_r_b))
         validated_items.append({
             "product_id": prod["product_id"],
             "title_en": prod["title_en"],
@@ -1943,6 +2024,9 @@ async def create_miniapp_checkout(
             "roblox_user_id": roblox_uid,
             "avatar_url": avatar_url,
             "amount": amt,
+            "base_amount": amt,
+            "bonus_robux": bonus_r,
+            "promo_tag": promo_tag_it,
             "sale_price": sale_price,
             "cost_price": cost_price,
         })
@@ -2752,21 +2836,22 @@ async def _process_checkout_receipt_bytes(
                 await db.rollback()
                 raise HTTPException(status_code=400, detail=f"Maximum {_MAX_RECEIPTS_PER_CHECKOUT} receipts per checkout")
 
+            sender_key_val = extract_kpay_sender_key(scan_res.get("raw_text") or "", scan_res.get("qr_raw") or "")
             await db.execute(
                 """
                 INSERT INTO miniapp_receipts (
                     checkout_id, tg_user_id, image_sha256, tg_file_id, local_staging_path,
                     qr_raw, qr_txn_id, qr_amount_mmk,
                     ocr_txn_id, ocr_amount_mmk, ocr_raw,
-                    resolved_txn_id, resolved_amount_mmk, verify_status, warning_flags, is_active, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+                    resolved_txn_id, resolved_amount_mmk, verify_status, warning_flags, is_active, sender_key, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
                 """,
                 (
                     cid, uid, sha_hex, tg_file_id, staged_path,
                     scan_res["qr_raw"], scan_res["qr_txn_id"], scan_res["qr_amount_mmk"],
                     scan_res["ocr_txn_id"], scan_res["ocr_amount_mmk"], (scan_res["raw_text"] or "")[:2000],
                     resolved_txn, scan_res["resolved_amount_mmk"], scan_res["verify_status"],
-                    json.dumps(warnings), now_iso,
+                    json.dumps(warnings), sender_key_val, now_iso,
                 ),
             )
             cur_all = await db.execute(
@@ -5259,16 +5344,17 @@ async def _process_topup_receipt_bytes(
                     await db.rollback()
                     raise HTTPException(status_code=409, detail="This KBZPay payment receipt has already been submitted.")
 
+            wt_sender_key = extract_kpay_sender_key(scan_res.get("raw_text") or "", scan_res.get("qr_raw") or "")
             upd = await db.execute(
                 """
                 UPDATE wallet_topups
                 SET receipt_file_id = ?, local_staging_path = ?, receipt_sha256 = ?, resolved_txn_id = ?,
-                    qr_raw = ?, verification_json = ?, is_receipt_active = 1, updated_at = ?
+                    qr_raw = ?, verification_json = ?, is_receipt_active = 1, sender_key = ?, updated_at = ?
                 WHERE topup_id = ? AND tg_user_id = ? AND status = 'AWAITING_PAYMENT'
                 """,
                 (
                     tg_file_id or "staged", staged_topup_path, sha_hex, resolved_txn or "",
-                    scan_res["qr_raw"] or "", json.dumps(ver_payload), now_iso, tid, uid,
+                    scan_res["qr_raw"] or "", json.dumps(ver_payload), wt_sender_key, now_iso, tid, uid,
                 ),
             )
             if upd.rowcount != 1:
@@ -6544,6 +6630,11 @@ async def generate_referral_code(
         raise HTTPException(status_code=429, detail="Too many requests — please wait a minute")
     async with open_db() as db:
         await ensure_customer_row(db, uid, user.get("username") or "", user.get("full_name") or "")
+        if await get_customer_completed_order_count(db, uid) < 1:
+            raise HTTPException(
+                status_code=403,
+                detail="Complete your first order to unlock your referral link & earn 3% Wallet Credit.",
+            )
         code = await ensure_customer_referral_code(db, uid)
         await db.commit()
     return {"ok": True, "referral_code": code}
@@ -6617,6 +6708,9 @@ async def redeem_referral_code(
             if int(ref_row[4] or 0) == uid:
                 await db.rollback()
                 raise HTTPException(status_code=400, detail="Circular referral is not allowed")
+            if await get_customer_completed_order_count(db, ref_uid) < 1:
+                await db.rollback()
+                raise HTTPException(status_code=400, detail="This referral link is not unlocked yet")
 
             upd = await db.execute(
                 "UPDATE customers SET referred_by = ? WHERE tg_user_id = ? AND COALESCE(referred_by, 0) = 0",

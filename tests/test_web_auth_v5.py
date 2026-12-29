@@ -404,8 +404,17 @@ class WebAuthV5Tests(unittest.IsolatedAsyncioTestCase):
                 await config_db.ensure_customer_row(db, u, un, un)
             for b in (ok_buyer, dev_buyer, rblx_buyer, ip_buyer):
                 await db.execute("UPDATE customers SET referred_by = ? WHERE tg_user_id = ?", (ref_uid, b))
-            # Seed referrer signals
+            # Seed referrer signals (+ 1 completed order to satisfy 1-order referral unlock gate)
             await db.execute("UPDATE customers SET roblox_usernames = 'SharedHero' WHERE tg_user_id = ?", (ref_uid,))
+            await db.execute(
+                """
+                INSERT INTO orders (
+                    ref_id, customer, roblox_user, robux_amount, sale_price, cost_price,
+                    start_time, end_time, status, method, paid_to, settled, customer_chat_id
+                ) VALUES ('#ORD-REF-SEED', 'referrer', 'SharedHero', 200, 12800, 9200, ?, ?, 'COMPLETED', 'PLUS', 'ME', 1, ?)
+                """,
+                (now_iso, now_iso, ref_uid),
+            )
             await db.execute(
                 "INSERT INTO auth_device_logs (customer_uid, event_type, ip_hash, ip_subnet, device_id, fp_hash, created_at) VALUES (?, 'register', 'ip_ref', 'sub_ref', 'dev_ref', 'fp_ref', ?)",
                 (ref_uid, now_iso),

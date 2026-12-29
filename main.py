@@ -59,6 +59,7 @@ from config_db import (
     check_anti_spam,
     create_online_db_backup,
     expire_stale_miniapp_checkouts,
+    ensure_customer_referral_code,
     get_action_chat_id,
     get_admin_dm_url,
     get_admin_handle,
@@ -66,6 +67,7 @@ from config_db import (
     get_backup_chat_id,
     get_config,
     get_current_partner_debt,
+    get_customer_completed_order_count,
     get_friend_id,
     get_kpay_label,
     get_method_rates,
@@ -316,10 +318,11 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         if r_code_row:
                             ref_uid = int(r_code_row[0] or 0)
                     if ref_uid > 0 and ref_uid != user_id:
+                        ref_completed = await get_customer_completed_order_count(db, ref_uid)
                         circ_row = await (
                             await db.execute("SELECT COALESCE(referred_by, 0) FROM customers WHERE tg_user_id = ?", (ref_uid,))
                         ).fetchone()
-                        if not circ_row or int(circ_row[0] or 0) != user_id:
+                        if ref_completed >= 1 and (not circ_row or int(circ_row[0] or 0) != user_id):
                             await db.execute(
                                 """
                                 INSERT OR IGNORE INTO customers (
@@ -338,10 +341,13 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
                                   AND COALESCE(referred_by, 0) = 0
                                   AND COALESCE(total_orders, 0) = 0
                                   AND NOT EXISTS (
+                                      SELECT 1 FROM orders o WHERE o.customer_chat_id = ? AND o.status = 'COMPLETED'
+                                  )
+                                  AND NOT EXISTS (
                                       SELECT 1 FROM customers r WHERE r.tg_user_id = ? AND COALESCE(r.referred_by, 0) = ?
                                   )
                                 """,
-                                (ref_uid, user_id, ref_uid, user_id),
+                                (ref_uid, user_id, user_id, ref_uid, user_id),
                             )
                             await db.commit()
             except Exception as exc_ref:
@@ -498,6 +504,84 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         rows.append([InlineKeyboardButton("🇲🇲 မြန်မာ" if not is_mm else "🇬🇧 English", callback_data=f"onboard_lang:{'mm' if not is_mm else 'en'}")])
         btn = InlineKeyboardMarkup(rows)
     await update.message.reply_text(public_msg, parse_mode="HTML", reply_markup=btn)
+
+
+async def cmd_referral(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Public /referral command with 1-completed-order unlock gate."""
+    if not update.effective_user or not update.message:
+        return
+    if update.effective_chat and update.effective_chat.type in ("group", "supergroup"):
+        return
+    user_id = int(update.effective_user.id)
+    chosen_lang = await get_user_lang(user_id)
+    is_mm = str(chosen_lang or "").strip().lower() in ("mm", "my")
+    miniapp_url = (await get_config("miniapp_url", "")).strip() or "https://app.ashopmyanmar.com"
+    web_base = (os.getenv("WEB_APP_URL", "") or "https://app.ashopmyanmar.com").rstrip("/")
+    bot_username = (context.bot.username or "ashopautobot").strip().lstrip("@")
+    has_webapp = is_valid_http_url(miniapp_url) and miniapp_url.startswith("https://")
+    open_btn = (
+        InlineKeyboardButton("🛒 Robux ဝယ်ယူရန်" if is_mm else "🛒 Open AShop / Browse Robux", web_app=WebAppInfo(url=miniapp_url))
+        if has_webapp
+        else InlineKeyboardButton("🛒 Browse Robux", url=web_base)
+    )
+
+    async with open_db() as db:
+        completed_cnt = await get_customer_completed_order_count(db, user_id)
+        if completed_cnt < 1:
+            msg = (
+                "🔒 <b>ဖိတ်ခေါ်မှု လင့်ခ် ပိတ်ထားဆဲဖြစ်ပါသည်</b>\n\n"
+                "သင့်ဖိတ်ခေါ်မှုလင့်ခ်ကို ဖွင့်ပြီး <b>3% Wallet Credit</b> ရယူရန် ပထမဆုံး အော်ဒါ (၁) ခု ပြီးစီးအောင် ဝယ်ယူပါ။"
+                if is_mm
+                else "🔒 <b>Referral Link Locked</b>\n\n"
+                "Complete your first order to unlock your referral link &amp; earn <b>3% Wallet Credit</b>!"
+            )
+            await update.message.reply_text(msg, parse_mode="HTML", reply_markup=InlineKeyboardMarkup([[open_btn]]))
+            return
+
+        code = await ensure_customer_referral_code(db, user_id)
+        await db.commit()
+        ref_cnt_row = await (
+            await db.execute("SELECT COUNT(*) FROM customers WHERE referred_by = ?", (user_id,))
+        ).fetchone()
+        ref_count = int((ref_cnt_row[0] if ref_cnt_row else 0) or 0)
+        earn_row = await (
+            await db.execute(
+                "SELECT COALESCE(SUM(delta_mmk), 0) FROM wallet_ledger WHERE tg_user_id = ? AND tx_type = 'REFERRAL_CASHBACK'",
+                (user_id,),
+            )
+        ).fetchone()
+        earned_mmk = int((earn_row[0] if earn_row else 0) or 0)
+
+    tg_link = f"https://t.me/{bot_username}?start=ref_{code}"
+    web_link = f"{web_base}/?ref={code}"
+    pct_val = await get_config("referral_reward_pct", "3")
+    min_val = await get_config("referral_min_order_mmk", "5000")
+    try:
+        min_fmt = f"{int(float(min_val)):,}"
+    except ValueError:
+        min_fmt = "5,000"
+    if is_mm:
+        msg = (
+            f"🎁 <b>AShop ဖိတ်ခေါ်မှု အစီအစဉ် ({html.escape(str(pct_val))}% Wallet Credit)</b>\n\n"
+            f"• <b>သင့်ကုဒ်:</b> <code>{html.escape(code)}</code>\n"
+            f"• <b>Telegram လင့်ခ်:</b>\n<code>{html.escape(tg_link)}</code>\n"
+            f"• <b>Web App လင့်ခ်:</b>\n<code>{html.escape(web_link)}</code>\n\n"
+            f"• ဖိတ်ခေါ်ထားသူ: <b>{ref_count:,}</b> ဦး\n"
+            f"• ရရှိပြီး Wallet Credit: <b>{earned_mmk:,} Ks</b>\n\n"
+            f"<i>သူငယ်ချင်း၏ ပထမဆုံး အော်ဒါ ({min_fmt} Ks နှင့်အထက်) ပြီးစီးပါက သင့် Wallet ထဲသို့ {html.escape(str(pct_val))}% အော်တိုဝင်ပါမည်။</i>"
+        )
+    else:
+        msg = (
+            f"🎁 <b>AShop Referral Program ({html.escape(str(pct_val))}% Wallet Credit)</b>\n\n"
+            f"• <b>Your Code:</b> <code>{html.escape(code)}</code>\n"
+            f"• <b>Telegram Link:</b>\n<code>{html.escape(tg_link)}</code>\n"
+            f"• <b>Web App Link:</b>\n<code>{html.escape(web_link)}</code>\n\n"
+            f"• Friends Invited: <b>{ref_count:,}</b>\n"
+            f"• Total Earned: <b>{earned_mmk:,} Ks</b>\n\n"
+            f"<i>You earn {html.escape(str(pct_val))}% Wallet Credit when a referred friend completes their first order ({min_fmt} Ks+).</i>"
+        )
+    await update.message.reply_text(msg, parse_mode="HTML", reply_markup=InlineKeyboardMarkup([[open_btn]]))
+
 
 # ==========================================
 # /CALC & /EMOJI
@@ -3018,6 +3102,7 @@ def main():
     app.add_handler(MessageHandler(filters.UpdateType.BUSINESS_MESSAGE, handle_business_message))
 
     app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CommandHandler("referral", cmd_referral))
     app.add_handler(CommandHandler("ping", cmd_ping))
     app.add_handler(CommandHandler("calc", cmd_calc))
     app.add_handler(CommandHandler("emoji", cmd_emoji))
