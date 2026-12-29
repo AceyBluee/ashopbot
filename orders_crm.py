@@ -122,6 +122,10 @@ from config_db import (
     get_admin_dm_url,
     get_admin_handle,
     get_admin_name,
+    get_app_order_chat_id,
+    get_app_orders_group_id,
+    get_backup_chat_id,
+    get_backup_group_id,
     get_bf_gp_rate_mmk,
     get_config,
     get_current_partner_debt,
@@ -9099,15 +9103,18 @@ async def render_admin_settings(target, is_edit=False):
     t_own_stock = "🟢" if await get_config('toggle_own_stock', '0') == '1' else "🔴"
     t_noti = "🟢" if await get_config('toggle_noti_alerts', '1') == '1' else "🔴"
     t_kpay_gp = "🟢" if await get_config('toggle_kpay_group', '0') == '1' else "🔴"
+    t_kpay_app = "🟢" if await get_config('toggle_kpay_enabled', '1') == '1' else "🔴"
 
     def_col = await get_config('default_payment_collector', 'FRIEND')
     kpay_label = await get_kpay_label(def_col)
     curr_debt = await get_current_partner_debt()
     kpay_gid = await get_kpay_group_id()
     ord_gid = await get_order_group_id()
+    app_ord_gid = await get_app_orders_group_id()
     noti_gid = await get_noti_group_id()
     sup_gid = await get_support_group_id()
     act_gid = await get_action_group_id()
+    bkp_gid = await get_backup_group_id()
 
     t1 = await get_config('tier1_rate', '59')
     t2 = await get_config('tier2_rate', '58')
@@ -9121,9 +9128,9 @@ async def render_admin_settings(target, is_edit=False):
 
     msg = (
         f"⚙️ <b>{html.escape(shop_name)} Admin Control Center</b>\n\n"
-        f"• <b>Active KPay:</b> <code>kpay - {html.escape(kpay_label)}</code> | <b>Debt:</b> <code>{curr_debt:,} Ks</code>\n"
-        f"• <b>Groups:</b> Ord <code>{ord_gid or '—'}</code> | KPay {t_kpay_gp} <code>{kpay_gid or '—'}</code>\n"
-        f"  Noti {t_noti} <code>{noti_gid or '—'}</code> | Sup <code>{sup_gid or '—'}</code> | Act <code>{act_gid or '—'}</code>\n"
+        f"• <b>Active KPay:</b> <code>kpay - {html.escape(kpay_label)}</code> (App KPay {t_kpay_app}) | <b>Debt:</b> <code>{curr_debt:,} Ks</code>\n"
+        f"• <b>Groups:</b> Ord <code>{ord_gid or '—'}</code> | AppOrd <code>{app_ord_gid or '—'}</code> | KPay {t_kpay_gp} <code>{kpay_gid or '—'}</code>\n"
+        f"  Noti {t_noti} <code>{noti_gid or '—'}</code> | Sup <code>{sup_gid or '—'}</code> | Act <code>{act_gid or '—'}</code> | Bkp <code>{bkp_gid or '—'}</code>\n"
         f"• <b>Plus (100/200/500+):</b> {t1}/{t2}/{t3} Ks (Cost {plus_buy})\n"
         f"• <b>Group:</b> {gp_sell}/{gp_buy} Ks | <b>GC:</b> {int(float(gc_sell)):,}/{int(float(gc_buy)):,} Ks ({t_gc})\n"
         f"• <b>BF Gamepass/Perm:</b> {bf_gp_rate} Ks/R$ (<code>/setbfgprate</code>)"
@@ -9146,18 +9153,18 @@ async def render_admin_settings(target, is_edit=False):
         ],
         [
             InlineKeyboardButton(f"💳 kpay - {kpay_label}", callback_data="switch_collector_default"),
+            InlineKeyboardButton("🛠️ KPay Setup", callback_data="kpay_center:open"),
             InlineKeyboardButton(f"🤝 Debt: {t_ledger}", callback_data="tgl_toggle_partner_ledger"),
-            InlineKeyboardButton(f"📦 OwnStk: {t_own_stock}", callback_data="tgl_toggle_own_stock"),
         ],
         [
+            InlineKeyboardButton(f"📦 OwnStk: {t_own_stock}", callback_data="tgl_toggle_own_stock"),
             InlineKeyboardButton(f"🛠️ Maint: {t_maint}", callback_data="tgl_toggle_maintenance"),
             InlineKeyboardButton(f"⚡ Tiered: {t_tiered}", callback_data="tgl_toggle_plus_tiered"),
-            InlineKeyboardButton(f"🎁 GC: {t_gc}", callback_data="tgl_toggle_gc_available"),
         ],
         [
+            InlineKeyboardButton(f"🎁 GC: {t_gc}", callback_data="tgl_toggle_gc_available"),
             InlineKeyboardButton(f"⭐ RevCB: {t_rev_cb}", callback_data="tgl_toggle_review_cashback"),
             InlineKeyboardButton(f"🔗 RefRW: {t_ref_cb}", callback_data="tgl_toggle_referral_reward"),
-            InlineKeyboardButton("📦 Stock", callback_data="adm_stock_view"),
         ],
         [
             InlineKeyboardButton("✏️ Plus Tiers", callback_data="cfg_prompt:PLUS_TIERS"),
@@ -9165,11 +9172,12 @@ async def render_admin_settings(target, is_edit=False):
             InlineKeyboardButton("🎁 GC Price", callback_data="cfg_prompt:GC_RATES"),
         ],
         [
+            InlineKeyboardButton("📦 Stock", callback_data="adm_stock_view"),
             InlineKeyboardButton("🛡️ Admins", callback_data="adm_refresh"),
             InlineKeyboardButton("👥 App Users", callback_data="appusers:1:"),
-            InlineKeyboardButton("🎬 Creators", callback_data="adm_creators_view"),
         ],
         [
+            InlineKeyboardButton("🎬 Creators", callback_data="adm_creators_view"),
             InlineKeyboardButton("📖 Help", callback_data="help_cat:main"),
         ],
     ])
@@ -9256,10 +9264,13 @@ async def render_app_hub(target, section: str = "main", is_edit: bool = False):
                 ],
                 [
                     InlineKeyboardButton("👥 Users & Balances", callback_data="appusers:1:"),
-                    InlineKeyboardButton("🤖 BShop Status", callback_data="bshop_refresh"),
+                    InlineKeyboardButton("💳 KPay Setup", callback_data="kpay_center:open"),
                 ],
                 [
+                    InlineKeyboardButton("🤖 BShop Status", callback_data="bshop_refresh"),
                     InlineKeyboardButton("🔄 Refresh", callback_data="apphub:main"),
+                ],
+                [
                     InlineKeyboardButton("⚙️ Control Center", callback_data="adm_settings_open"),
                 ],
             ])
@@ -9345,6 +9356,104 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user.id, update.effective_chat.id):
         return
     await render_help_menu(update.message, category="main", is_edit=False)
+
+
+async def render_kpay_center(target, is_edit: bool = False):
+    """Button-driven KPay setup & swap panel inside Admin Settings / App Hub."""
+    kpay_on = await get_config('toggle_kpay_enabled', '1') == '1'
+    def_col = (await get_config('default_payment_collector', 'FRIEND')).strip().upper()
+    if def_col not in ("FRIEND", "ME"):
+        def_col = "FRIEND"
+
+    f_name = (await get_config('friend_kpay_name', 'Partner')).strip() or 'Partner'
+    f_phone = (await get_config('friend_kpay_phone', '')).strip() or 'Not set'
+    f_qr = "✅" if (await get_config('friend_kpay_qr_file_id', '')).strip() else "❌"
+    m_name = (await get_config('my_kpay_name', 'Admin')).strip() or 'Admin'
+    m_phone = (await get_config('my_kpay_phone', '')).strip() or 'Not set'
+    m_qr = "✅" if (await get_config('my_kpay_qr_file_id', '')).strip() else "❌"
+
+    active_name = f_name if def_col == "FRIEND" else m_name
+    other_name = m_name if def_col == "FRIEND" else f_name
+    active_badge = "Partner (adds to debt)" if def_col == "FRIEND" else "Owner (0 debt added)"
+    state_line = "🟢 <b>ON</b> — Buyers see KPay in app" if kpay_on else "🔴 <b>OFF</b> — Hidden in app (buyers ask on Telegram or use Wallet)"
+
+    text_out = (
+        f"💳 <b>AShop KPay Setup &amp; Swap Center</b>\n\n"
+        f"• <b>App KPay Checkout:</b> {state_line}\n"
+        f"• <b>Active Collector:</b> <b>{html.escape(active_name)}</b> ({active_badge})\n\n"
+        f"{'▶️ ' if def_col == 'FRIEND' else ''}<b>Partner KPay (FRIEND):</b>\n"
+        f"   Name: <code>{html.escape(f_name)}</code> | Phone: <code>{html.escape(f_phone)}</code> | QR: {f_qr}\n\n"
+        f"{'▶️ ' if def_col == 'ME' else ''}<b>Owner KPay (ME):</b>\n"
+        f"   Name: <code>{html.escape(m_name)}</code> | Phone: <code>{html.escape(m_phone)}</code> | QR: {m_qr}\n\n"
+        f"<i>Debt rule: Partner KPay adds to partner debt. Owner KPay adds 0 debt.</i>\n"
+        f"<i>To replace a QR image anytime, reply to the photo with <code>/setkpayqr friend</code> or <code>/setkpayqr me</code>.</i>"
+    )
+    markup = InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton(f"🔄 Swap → {other_name[:18]}", callback_data="kpay_center:swap"),
+        ],
+        [
+            InlineKeyboardButton(
+                "🟢 App KPay: ON (tap to turn OFF)" if kpay_on else "🔴 App KPay: OFF (tap to turn ON)",
+                callback_data="kpay_center:toggle",
+            ),
+        ],
+        [
+            InlineKeyboardButton("✏️ Partner Phone", callback_data="cfg_prompt:FRIEND_KPAY_PHONE"),
+            InlineKeyboardButton("✏️ My Phone", callback_data="cfg_prompt:MY_KPAY_PHONE"),
+        ],
+        [
+            InlineKeyboardButton("✏️ Edit Names", callback_data="cfg_prompt:KPAY_NAMES"),
+        ],
+        [
+            InlineKeyboardButton("⬅️ App Hub", callback_data="apphub:main"),
+            InlineKeyboardButton("⚙️ Control Center", callback_data="adm_settings_open"),
+        ],
+    ])
+    if is_edit:
+        await target.edit_message_text(text_out, parse_mode="HTML", reply_markup=markup)
+    else:
+        await target.reply_text(text_out, parse_mode="HTML", reply_markup=markup)
+
+
+async def cmd_setappordergroup(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id, update.effective_chat.id):
+        return
+    args = context.args or []
+    if not args:
+        target_id = update.effective_chat.id
+    elif args[0].lower() in ("off", "0", "clear"):
+        await set_config("app_orders_group_id", "0")
+        await update.message.reply_text("✅ App Orders group cleared (falls back to Orders group).", parse_mode="HTML")
+        return
+    else:
+        norm = normalize_channel_id(args[0])
+        target_id = int(norm) if str(norm).lstrip("-").isdigit() else 0
+    if not target_id:
+        await update.message.reply_text("⚠️ Usage: <code>/setappordergroup [chat_id|off]</code>", parse_mode="HTML")
+        return
+    await set_config("app_orders_group_id", str(target_id))
+    await update.message.reply_text(f"✅ <b>App Orders Group</b> set to <code>{target_id}</code>.", parse_mode="HTML")
+
+
+async def cmd_setbackupgroup(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id, update.effective_chat.id):
+        return
+    args = context.args or []
+    if not args:
+        target_id = update.effective_chat.id
+    elif args[0].lower() in ("off", "0", "clear"):
+        await set_config("backup_group_id", "0")
+        await update.message.reply_text("✅ Data Backup group cleared (falls back to Noti group).", parse_mode="HTML")
+        return
+    else:
+        norm = normalize_channel_id(args[0])
+        target_id = int(norm) if str(norm).lstrip("-").isdigit() else 0
+    if not target_id:
+        await update.message.reply_text("⚠️ Usage: <code>/setbackupgroup [chat_id|off]</code>", parse_mode="HTML")
+        return
+    await set_config("backup_group_id", str(target_id))
+    await update.message.reply_text(f"✅ <b>Data Backup Group</b> set to <code>{target_id}</code>.", parse_mode="HTML")
 
 
 async def cmd_setactiongroup(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -11047,7 +11156,8 @@ async def approve_miniapp_checkout(
                         except Exception as exc_dm_bf:
                             print(f"[BF BUYER DM ERR] {co['ref_id']}: {type(exc_dm_bf).__name__}")
                     # Ops log (NO credentials!)
-                    ops_c = (await get_order_chat_id()) or (await get_ops_chat_id())
+                    ops_c = (await get_app_order_chat_id()) if order_source == "MINIAPP" else (await get_order_chat_id())
+                    ops_c = ops_c or (await get_ops_chat_id())
                     if ops_c:
                         try:
                             await active_bot.send_photo(
@@ -11123,7 +11233,8 @@ async def approve_miniapp_checkout(
                 bshop_results.append((co["ref_id"], ok_bs, msg_bs))
                 bshop_auto_ok = bool(ok_bs)
 
-            ops_c = (await get_order_chat_id()) or (await get_ops_chat_id()) or ADMIN_USER_ID
+            ops_c = (await get_app_order_chat_id()) if order_source == "MINIAPP" else (await get_order_chat_id())
+            ops_c = ops_c or (await get_ops_chat_id()) or ADMIN_USER_ID
             if ops_c and not bshop_auto_ok:
                 pay_lbl = "💰 AShop Wallet" if is_pure_wallet else ("💳 KBZPay + 💰 Wallet" if wallet_used > 0 else "💳 KBZPay")
                 creator_line = f"\n• Creator: <code>{html.escape(checkout_creator_code)}</code>" if checkout_creator_code else ""

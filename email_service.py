@@ -55,10 +55,22 @@ def _build_branded_html(
       <td align="center">
         <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:480px;background-color:#FFFFFF;border-radius:20px;border:1px solid #E5E7EB;overflow:hidden;">
           <tr>
-            <td style="padding:28px 28px 18px 28px;border-bottom:1px solid #F1F5F9;">
-              <div style="font-size:18px;font-weight:800;letter-spacing:-0.02em;color:#111111;">
-                AShop <span style="color:#0284C7;">Myanmar</span>
-              </div>
+            <td style="padding:26px 28px 18px 28px;border-bottom:1px solid #F1F5F9;">
+              <table role="presentation" cellspacing="0" cellpadding="0" border="0">
+                <tr>
+                  <td style="padding-right:12px;vertical-align:middle;">
+                    <img src="https://ashopmyanmar.com/android-chrome-192x192.png" width="40" height="40" alt="AShop Myanmar" style="display:block;border-radius:10px;border:1px solid #E5E7EB;" />
+                  </td>
+                  <td style="vertical-align:middle;">
+                    <div style="font-size:18px;font-weight:800;letter-spacing:-0.02em;color:#111111;line-height:1.15;">
+                      AShop <span style="color:#0284C7;">Myanmar</span>
+                    </div>
+                    <div style="font-size:11.5px;font-weight:600;color:#64748B;margin-top:2px;">
+                      Trusted Roblox Store &bull; MMK
+                    </div>
+                  </td>
+                </tr>
+              </table>
             </td>
           </tr>
           <tr>
@@ -80,12 +92,16 @@ def _build_branded_html(
                 {html.escape(body_my)}
               </p>
 
-              <div style="background-color:#F4F5F7;border-radius:14px;padding:18px 16px;text-align:center;margin:0 0 20px 0;">
-                <div style="font-size:11px;font-weight:700;letter-spacing:0.12em;text-transform:uppercase;color:#64748B;margin-bottom:6px;">
+              <div style="background-color:#F0F7FF;border:1px solid #BAE6FD;border-radius:16px;padding:18px 16px;text-align:center;margin:0 0 20px 0;">
+                <div style="font-size:11px;font-weight:700;letter-spacing:0.12em;text-transform:uppercase;color:#0369A1;margin-bottom:8px;">
                   VERIFICATION CODE
                 </div>
-                <div style="font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;font-size:32px;font-weight:800;letter-spacing:0.22em;color:#111111;">
+                <div style="font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;font-size:34px;font-weight:800;letter-spacing:0.22em;color:#0284C7;line-height:1.2;user-select:all;-webkit-user-select:all;-moz-user-select:all;cursor:pointer;">
                   {safe_otp}
+                </div>
+                <div style="font-size:11.5px;color:#475569;margin-top:8px;line-height:1.45;">
+                  Tap the code above to select &amp; copy, or use the 1-tap button below.<br/>
+                  ကုဒ်ကိုနှိပ်၍ Copy ကူးနိုင်သည် သို့မဟုတ် အောက်ပါခလုတ်ဖြင့် တိုက်ရိုက်အတည်ပြုပါ။
                 </div>
               </div>
 

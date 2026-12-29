@@ -59,9 +59,11 @@ from config_db import (
     check_anti_spam,
     create_online_db_backup,
     expire_stale_miniapp_checkouts,
+    get_action_chat_id,
     get_admin_dm_url,
     get_admin_handle,
     get_admin_name,
+    get_backup_chat_id,
     get_config,
     get_current_partner_debt,
     get_friend_id,
@@ -210,6 +212,8 @@ from orders_crm import (
     cmd_appusers,
     cmd_help,
     cmd_setactiongroup,
+    cmd_setappordergroup,
+    cmd_setbackupgroup,
     cmd_setbal,
     cmd_walletadd,
     render_admin_settings,
@@ -217,6 +221,7 @@ from orders_crm import (
     render_appusers_view,
     render_creators_summary,
     render_help_menu,
+    render_kpay_center,
     render_stock_summary,
     complete_all_pending_orders,
     complete_giftcard_order_by_ref,
@@ -948,6 +953,19 @@ async def handle_user_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             else:
                 await set_config('friend_kpay_name', raw_text)
                 await msg.reply_text(f"✅ Partner KPay Name updated to: <code>{html.escape(raw_text)}</code>", parse_mode="HTML")
+            return
+
+        elif current_state in ("WAITING_SET_FRIEND_KPAY_PHONE", "WAITING_SET_MY_KPAY_PHONE"):
+            user_states.pop(user_id, None)
+            clean_ph = "".join(ch for ch in raw_text if ch.isdigit())
+            if len(clean_ph) < 7 or len(clean_ph) > 15:
+                await msg.reply_text("⚠️ Please send a valid phone number (digits only, e.g. <code>09692921232</code>).", parse_mode="HTML")
+                return
+            is_fr = current_state == "WAITING_SET_FRIEND_KPAY_PHONE"
+            await set_config('friend_kpay_phone' if is_fr else 'my_kpay_phone', clean_ph)
+            await set_config('friend_kpay_last4' if is_fr else 'my_kpay_last4', clean_ph[-4:])
+            lbl = "Partner" if is_fr else "Owner"
+            await msg.reply_text(f"✅ Updated <b>{lbl} KPay Phone</b> to <code>{html.escape(clean_ph)}</code> (last4: <code>{clean_ph[-4:]}</code>).", parse_mode="HTML")
             return
 
         elif current_state == "WAITING_SET_SHOP_INFO":
@@ -2300,6 +2318,24 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         await render_partner_ledger(query, is_edit=True, banner=status_text.split(chr(10))[0].replace("<b>", "").replace("</b>", ""))
         return
 
+    elif data.startswith("kpay_center:"):
+        if not user_is_admin:
+            return
+        try:
+            await query.answer()
+        except Exception:
+            pass
+        act = data.split(":", 1)[1].strip()
+        if act == "swap":
+            curr = await get_config('default_payment_collector', 'FRIEND')
+            new_col = 'ME' if curr == 'FRIEND' else 'FRIEND'
+            await set_config('default_payment_collector', new_col)
+        elif act == "toggle":
+            curr_on = await get_config('toggle_kpay_enabled', '1') == '1'
+            await set_config('toggle_kpay_enabled', '0' if curr_on else '1')
+        await render_kpay_center(query, is_edit=True)
+        return
+
     elif data == "switch_collector_default":
         if not user_is_admin:
             return
@@ -2333,6 +2369,8 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             "GP_RATES": ("WAITING_SET_GP_RATES", "✏️ Send Group Payout <b>Sell</b> and <b>Buy</b> rates (e.g. <code>46 36</code>):"),
             "GC_RATES": ("WAITING_SET_GC_RATES", "✏️ Send <b>$10 Gift Card</b> Sell and Buy MMK prices (e.g. <code>58000 50000</code>):"),
             "KPAY_NAMES": ("WAITING_SET_KPAY_NAMES", "✏️ Send Partner KPay Name and Your KPay Name separated by <code>|</code> (e.g. <code>Partner Name | Admin Name</code>):"),
+            "FRIEND_KPAY_PHONE": ("WAITING_SET_FRIEND_KPAY_PHONE", "📱 Send the new <b>Partner KPay phone number</b> (e.g. <code>09692921232</code>):"),
+            "MY_KPAY_PHONE": ("WAITING_SET_MY_KPAY_PHONE", "📱 Send your new <b>Owner KPay phone number</b> (e.g. <code>09780322010</code>):"),
             "SHOP_INFO": ("WAITING_SET_SHOP_INFO", "✏️ Send Shop Info separated by <code>|</code>:\n<code>ShopName | AdminName | @adminhandle | https://t.me/adminhandle</code>"),
             "DONE_TEXT": ("WAITING_SET_DONE_TEXT", "✏️ Send the new <b>Order Completed &amp; Review</b> message below.\n<i>(You can include Telegram Premium Emojis directly or use :emoji_ID:!)</i>"),
             "PLUS_GUIDE": ("WAITING_SET_PLUS_GUIDE", "✏️ Send the new <b>Plus Transfer Guide</b> text below.\n<i>(Supports Telegram Premium Emojis &amp; HTML!)</i>"),
@@ -2587,7 +2625,7 @@ def main():
             if _stop_event.is_set():
                 break
             try:
-                ops_chat = await get_ops_chat_id() or await get_noti_group_id()
+                ops_chat = await get_action_chat_id() or await get_ops_chat_id() or await get_noti_group_id()
                 if not ops_chat:
                     continue
                 chk_mins = max(5, int(await get_config("stale_checkout_alert_mins", "20") or 20))
@@ -2655,8 +2693,8 @@ def main():
                     keep_n = 14
                 deleted = prune_old_backups(bdir, keep_count=keep_n)
                 ts_lbl = now_mmt().strftime("%Y-%m-%d %H:%M:%S MMT")
-                noti_chat = await get_noti_group_id() or await get_ops_chat_id()
-                if noti_chat:
+                bkp_chat = await get_backup_chat_id() or await get_noti_group_id() or await get_ops_chat_id()
+                if bkp_chat:
                     del_note = f"\n🧹 Pruned {len(deleted)} older backup(s)" if deleted else ""
                     caption = (
                         f"🗄️ <b>AShop Database Backed Up</b>\n"
@@ -2665,9 +2703,9 @@ def main():
                     )
                     if size_bytes <= 45 * 1024 * 1024:
                         with open(backup_path, "rb") as fh:
-                            await bot.send_document(document=fh, chat_id=noti_chat, filename=os.path.basename(backup_path), caption=caption, parse_mode="HTML")
+                            await bot.send_document(document=fh, chat_id=bkp_chat, filename=os.path.basename(backup_path), caption=caption, parse_mode="HTML")
                     else:
-                        await bot.send_message(chat_id=noti_chat, text=caption, parse_mode="HTML")
+                        await bot.send_message(chat_id=bkp_chat, text=caption, parse_mode="HTML")
             except asyncio.CancelledError:
                 break
             except Exception as exc:
@@ -2779,6 +2817,8 @@ def main():
     app.add_handler(CommandHandler("app", cmd_app))
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("setactiongroup", cmd_setactiongroup))
+    app.add_handler(CommandHandler("setappordergroup", cmd_setappordergroup))
+    app.add_handler(CommandHandler("setbackupgroup", cmd_setbackupgroup))
     app.add_handler(CommandHandler("admins", cmd_admins))
     app.add_handler(CommandHandler("addadmin", cmd_addadmin))
     app.add_handler(CommandHandler("removeadmin", cmd_removeadmin))

@@ -1345,6 +1345,9 @@ async def init_db(application: Application = None):
             ('collab_business_conn_id', ''),
             ('support_group_id', '0'),
             ('action_group_id', '0'),
+            ('app_orders_group_id', '0'),
+            ('backup_group_id', '0'),
+            ('toggle_kpay_enabled', '1'),
             ('revoked_admin_ids', ''),
             ('review_channel_id', '0'),
             ('review_reward_coins', '300'),
@@ -1672,6 +1675,77 @@ async def get_action_chat_id() -> int:
     if act_id != 0:
         return act_id
     return await get_ops_chat_id()
+
+
+async def get_app_orders_group_id() -> int:
+    raw = (await get_config('app_orders_group_id', '0')).strip()
+    try:
+        return int(raw) if raw else 0
+    except ValueError:
+        return 0
+
+
+async def get_app_order_chat_id() -> int:
+    """Destination for Mini App checkout reviews & approved order cards (falls back to Order Group)."""
+    app_id = await get_app_orders_group_id()
+    if app_id != 0:
+        return app_id
+    return await get_order_chat_id()
+
+
+async def get_backup_group_id() -> int:
+    raw = (await get_config('backup_group_id', '0')).strip()
+    try:
+        return int(raw) if raw else 0
+    except ValueError:
+        return 0
+
+
+async def get_backup_chat_id() -> int:
+    """Destination for scheduled database backups (falls back to Noti/Ops Group)."""
+    bkp_id = await get_backup_group_id()
+    if bkp_id != 0:
+        return bkp_id
+    return (await get_noti_group_id()) or (await get_ops_chat_id())
+
+
+async def notify_new_user_signup(
+    uid: int,
+    display_name: str,
+    provider: str,
+    identifier: str = "",
+) -> bool:
+    """Best-effort notification to Noti group when a brand-new user registers or opens the app."""
+    if not BOT_TOKEN:
+        return False
+    try:
+        if not await is_feature_enabled('toggle_noti_alerts', default='1'):
+            return False
+        target_chat = await get_noti_group_id() or await get_ops_chat_id()
+        if not target_chat:
+            return False
+        safe_name = html.escape((display_name or "New User").strip()[:60])
+        safe_prov = html.escape((provider or "App").strip()[:32])
+        safe_ident = html.escape((identifier or "").strip()[:80])
+        ident_line = f"\n• <b>Account:</b> <code>{safe_ident}</code>" if safe_ident else ""
+        ts_lbl = datetime.datetime.now(MMT_TZ).strftime("%Y-%m-%d %H:%M MMT")
+        msg = (
+            f"🆕 <b>New User Joined AShop!</b>\n"
+            f"• <b>Name:</b> {safe_name}\n"
+            f"• <b>Method:</b> {safe_prov}{ident_line}\n"
+            f"• <b>User ID:</b> <code>{int(uid)}</code>\n"
+            f"• <b>Time:</b> <code>{ts_lbl}</code>"
+        )
+        import httpx as _httpx
+        async with _httpx.AsyncClient(timeout=5.0) as client:
+            resp = await client.post(
+                f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
+                json={"chat_id": target_chat, "text": msg, "parse_mode": "HTML", "disable_web_page_preview": True},
+            )
+            return resp.status_code == 200
+    except Exception as exc:
+        print(f"[SIGNUP NOTI WARN] {exc}")
+        return False
 
 
 def get_revoked_admin_ids() -> set[int]:

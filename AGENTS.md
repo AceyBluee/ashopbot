@@ -1,7 +1,7 @@
 # AGENTS.md — AShop Bot + Mini App Backend
 
 ## Overview
-AShop Myanmar (`@ashopautobot`, ashopmyanmar.com) sells Roblox Robux (Plus transfer, Group payout), $10 Roblox gift cards, and (in progress) Blox Fruits 1‑of‑1 accounts to mostly kids/teens in Myanmar, priced in MMK and paid by **KBZPay (KPay) receipt screenshots** reviewed by admins, or by the prepaid **AShop Wallet**. This repo (`AceyBluee/ashopbot`) is the backend: a Telegram CRM bot (orders, partner debt ledger, receipts, KPay OCR, BShop supplier auto‑send) plus the FastAPI backend for the Telegram Mini App. **Current goal:** finish the Blox Fruits Vault (see `plan.md`, `CHECKPOINT_BLOXFRUITS.md`, `HANDOFF.md`) and ship it to staging.
+AShop Myanmar (`@ashopautobot`, ashopmyanmar.com) sells Roblox Robux (Plus transfer, Group payout), $10 Roblox gift cards, Blox Fruits 1-of-1 accounts (Vault), and Blox Fruits Perm Fruits & Gamepasses to mostly kids/teens in Myanmar, priced in MMK and paid by **KBZPay (KPay) receipt screenshots** reviewed by admins, or by the prepaid **AShop Wallet**. This repo (`AceyBluee/ashopbot`) is the backend: a Telegram CRM bot (orders, partner debt ledger, receipts, KPay OCR, BShop supplier auto-send) plus the FastAPI backend for the Web App / Telegram Mini App (`app.ashopmyanmar.com`). **Current live state (2026-12-29):** v4 + v5 + Wave 1 Ops are LIVE on production; staging bot (`ashop-bot-staging`) is temporarily stopped & disabled to save RAM. Always treat `HANDOFF.md` as the latest live source of truth.
 
 ## Related repos
 | Repo | Local path | Purpose |
@@ -19,20 +19,23 @@ AShop Myanmar (`@ashopautobot`, ashopmyanmar.com) sells Roblox Robux (Plus trans
 ## Folder map
 ```
 main.py            Bot entry: handlers, callback router, starts uvicorn(web_api.app) in-process on WEB_API_PORT
-orders_crm.py      ~460 KB core: order commands, approvals (approve/reject_miniapp_checkout), stats, export, BShop sync
-miniapp_api.py     FastAPI router /api/miniapp/* (bootstrap, checkouts, receipts, orders, wallet, support, tools, leaderboard)
-miniapp_auth.py    Telegram initData HMAC auth + in-memory rate_limiter
-web_api.py         FastAPI app (public storefront API) + includes miniapp router
-config_db.py       Env loading, DB schema/migrations, bot_config, wallet ledger helpers, pricing
+orders_crm.py      ~600 KB core: order commands, approvals, KPay Setup Center, stats, export, BShop sync
+miniapp_api.py     FastAPI router /api/miniapp/* (bootstrap, checkouts, receipts, orders, wallet, support, tools, leaderboard, BF)
+miniapp_auth.py    Telegram initData HMAC + browser session cookie auth + in-memory rate_limiter
+web_api.py         FastAPI app (public storefront API) + includes miniapp & web_auth routers
+web_auth.py        Browser auth (/api/auth/*): Email+Password (scrypt), Google OAuth, Telegram Login Widget
+email_service.py   Resend REST API transactional email (verification + password reset OTP)
+bf_delivery.py     Blox Fruits credential DM delivery helpers
+bf_gamepasses.py   Blox Fruits Perm Fruits & Gamepasses catalog and pricing
+bf_vault_filters.py Blox Fruits Vault search/filter/sort helpers
+config_db.py       Env loading, DB schema/migrations, bot_config, group routing, wallet ledger helpers, pricing
 bshop_client.py    Typed BShop Wholesale client (Robux + Blox Fruits endpoints, retries, idempotency)
 kpay_ocr.py        KPay receipt OCR + QR decode + fraud/duplicate checks
 receipt_gen.py     Pillow receipts, vouchers (gift card, Blox Fruits), stats/user cards
-dm_selfhelp.py     Business-DM self-help checkout flow
-ai_assistant.py    Optional Gemini assistant
-deploy.ps1         Windows → VPS deploy (production path by default!)
-deploy/            systemd unit for read-only storefront API
+deploy.ps1         Windows → VPS deploy (-Env staging default; -Env prod -ConfirmProd for prod)
+deploy/            systemd unit template
 assets/            fonts + receipt templates (tracked)
-tests/             test_miniapp_v3.py, test_kpay_ocr.py, simulate_bot.py (kpay_samples/ is gitignored: real receipts)
+tests/             test_miniapp_v3.py, test_bloxfruits_v1.py, test_bf_gamepasses.py, test_kpay_debt_audit.py, test_security_and_timing.py, test_web_auth_v5.py, test_wave1_ops.py, test_kpay_ocr.py
 plan.md            Blox Fruits engineering spec (AI-oriented)
 CHECKPOINT_BLOXFRUITS.md  Phase-by-phase progress tracker
 ```
@@ -83,10 +86,10 @@ $env:VITE_API_BASE="https://staging-api.ashopmyanmar.com"; npm run build
 - Runtime settings live in SQLite `bot_config` (`get_config`/`set_config`), not env, once set via admin commands.
 - Order completion notifications go to the **orders group**, not the noti group.
 
-**UI rules (Mini App)**
-- Light only: white `#FFFFFF` / `#F4F5F7` surfaces, `#111111` ink, `#0284C7` blue accents. No large black cards (wallet/leaderboard are blue/grey), no gradients/glow "AI slop", no clone of BShop's dark green.
-- 5 tabs (Home, Shop, Cart, Orders, Profile), Apple‑style bottom bar. Every string in EN + Burmese; must fit 360–430 px.
-- Numbers as `1,000` not `1k`. Disable all inputs while a request is in flight. Robux min 100 per account on multi‑account orders.
+- **UI rules (Mini App)**
+- Supports **Light + OLED Dark Mode** (default clean neutral light: `#FFFFFF` / `#F4F5F7` surfaces, `#111111` ink, `#0284C7` blue accents; OLED dark mode supported via theme toggle). No gradients/glow "AI slop", no clone of BShop's dark green.
+- 5 tabs (Home, Shop, Cart, Orders, Profile), Apple-style bottom bar. Every string in EN + Burmese; must fit 360–430 px.
+- Numbers as `1,000` not `1k`. Disable all inputs while a request is in flight. Robux min 100 per account on multi-account orders.
 - No buzzwords exposing internals ("checking KPay OCR", "compressing…").
 
 ## Secrets policy

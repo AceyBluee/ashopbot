@@ -63,6 +63,8 @@ from config_db import (
     debit_wallet_mmk,
     ensure_customer_referral_code,
     ensure_customer_row,
+    get_action_chat_id,
+    get_app_order_chat_id,
     get_bf_gp_rate_mmk,
     get_config,
     get_kpay_group_id,
@@ -80,6 +82,7 @@ from config_db import (
     mask_giftcard_code,
     mask_giftcard_codes_list,
     normalize_stock_units,
+    notify_new_user_signup,
     now_mmt,
     now_mmt_iso,
     open_db,
@@ -663,7 +666,7 @@ async def _send_ops_approval_card(
     """
     if not BOT_TOKEN:
         return None, None, {}
-    target_chat = await get_order_chat_id() or await get_ops_chat_id() or ADMIN_USER_ID
+    target_chat = await get_app_order_chat_id() or await get_ops_chat_id() or ADMIN_USER_ID
     if not target_chat:
         return None, None, {}
 
@@ -1366,10 +1369,13 @@ async def miniapp_bootstrap(user: dict[str, Any] | None = Depends(get_optional_t
                 now_m,
             )
 
+        is_new_tg_cust = False
         if user is not None:
             # Ensure customer row + expire overdue checkouts inside BEGIN IMMEDIATE (prevents SQLITE_BUSY lock upgrade)
             await db.execute("BEGIN IMMEDIATE")
             try:
+                ex_cust = await (await db.execute("SELECT 1 FROM customers WHERE tg_user_id = ? LIMIT 1", (uid,))).fetchone()
+                is_new_tg_cust = ex_cust is None
                 await ensure_customer_row(db, uid, uname, user["full_name"])
                 expired_bf_holds = await _expire_user_checkouts(db, uid=uid)
                 await db.commit()
@@ -1378,6 +1384,11 @@ async def miniapp_bootstrap(user: dict[str, Any] | None = Depends(get_optional_t
                 raise
         else:
             expired_bf_holds = []
+
+        if is_new_tg_cust and user is not None:
+            ident_tg = f"@{uname}" if uname else str(uid)
+            prov_tg = "Telegram Mini App" if user.get("auth_type") == "telegram_miniapp" else str(user.get("auth_provider") or "App")
+            asyncio.create_task(notify_new_user_signup(uid, user["full_name"], prov_tg, ident_tg))
 
         # Inject live soft-reserved available_stock per method
         stock_map = await _get_available_stock_map(db, cfg)
@@ -1428,9 +1439,9 @@ async def miniapp_bootstrap(user: dict[str, Any] | None = Depends(get_optional_t
             )
             o_cnt, o_rbx, o_mmk, o_first = await cur_ord_stats.fetchone()
 
-            total_orders = max(int(cust_row[0] or 0) if cust_row else 0, int(o_cnt or 0))
-            total_robux = max(int(cust_row[1] or 0) if cust_row else 0, int(o_rbx or 0))
-            total_spent_mmk = max(int(cust_row[2] or 0) if cust_row else 0, int(o_mmk or 0))
+            total_orders = int(o_cnt or 0)
+            total_robux = int(o_rbx or 0)
+            total_spent_mmk = int(o_mmk or 0)
             joined_raw = (cust_row[3] if cust_row else None) or o_first or (cust_row[9] if cust_row else None)
             member_since = _format_date_short(joined_raw)
             wallet_balance_mmk = int(cust_row[4] or 0) if cust_row else 0
@@ -1547,6 +1558,7 @@ async def miniapp_bootstrap(user: dict[str, Any] | None = Depends(get_optional_t
         **_build_store_referral_meta(cfg),
         "auto_delivery_online": auto_online,
         "maintenance": cfg.get("toggle_maintenance", "0") == "1",
+        "kpay_enabled": cfg.get("toggle_kpay_enabled", "1") == "1",
         "bf_enabled": bf_enabled,
         "bf_available_count": bf_available_count,
         "bf_gp_rate_mmk": await get_bf_gp_rate_mmk(),
@@ -2028,6 +2040,15 @@ async def create_miniapp_checkout(
                 avail_wallet = max(0, int(w_row_bal[0] or 0) if w_row_bal else 0)
                 wallet_used = min(avail_wallet, total_mmk)
                 final_total_mmk = total_mmk - wallet_used
+
+            if final_total_mmk > 0 and cfg.get("toggle_kpay_enabled", "1") != "1":
+                await db.rollback()
+                if created_hold_ids:
+                    asyncio.create_task(_release_bf_holds_best_effort(created_hold_ids))
+                raise HTTPException(
+                    status_code=400,
+                    detail="KBZPay checkout is temporarily paused. Please message us on Telegram or pay with AShop Wallet.",
+                )
 
             initial_status = "PENDING_REVIEW" if (final_total_mmk == 0 and wallet_used > 0) else "AWAITING_PAYMENT"
             instant_approval_needed = initial_status == "PENDING_REVIEW"
@@ -4607,7 +4628,7 @@ async def _send_topup_ops_card(
 ) -> tuple[int | None, int | None, str]:
     if not BOT_TOKEN:
         return None, None, ""
-    target_chat = await get_order_chat_id() or await get_ops_chat_id() or ADMIN_USER_ID
+    target_chat = await get_app_order_chat_id() or await get_ops_chat_id() or ADMIN_USER_ID
     if not target_chat:
         return None, None, ""
     try:
@@ -4812,6 +4833,11 @@ async def create_wallet_topup(
         cfg = dict(await (await db.execute("SELECT key, value FROM bot_config")).fetchall())
         if cfg.get("toggle_miniapp_enabled", "1") != "1" or cfg.get("toggle_maintenance", "0") == "1":
             raise HTTPException(status_code=503, detail="Store is temporarily paused for maintenance")
+        if cfg.get("toggle_kpay_enabled", "1") != "1":
+            raise HTTPException(
+                status_code=400,
+                detail="KBZPay top-ups are temporarily paused. Please message us on Telegram.",
+            )
         paid_to = (cfg.get("default_payment_collector") or "FRIEND").strip().upper()
         if paid_to not in ("FRIEND", "ME"):
             paid_to = "FRIEND"

@@ -43,6 +43,7 @@ from config_db import (
     ensure_customer_row,
     get_web_app_url,
     is_telegram_uid,
+    notify_new_user_signup,
     now_mmt,
     now_mmt_iso,
     open_db,
@@ -575,6 +576,7 @@ async def register_email_account(
 
     verify_url = f"{get_web_app_url()}/?verify_token={link_tok}"
     mail_res = await send_verification_email(norm_email, clean_name, otp, verify_url)
+    asyncio.create_task(notify_new_user_signup(new_uid, clean_name, "Email", norm_email))
     return {
         "ok": True,
         "user": user_out,
@@ -1042,6 +1044,8 @@ async def login_with_google(
         except Exception:
             await db.rollback()
             raise
+    if ev_type == "register":
+        asyncio.create_task(notify_new_user_signup(target_uid, name, "Google", norm_email))
     return {"ok": True, "user": user_out}
 
 
@@ -1066,6 +1070,7 @@ async def login_with_telegram_widget(
                 (str(tg_id),),
             )).fetchone()
             target_uid = int(id_row[0]) if id_row else tg_id
+            existed_cust = await (await db.execute("SELECT 1 FROM customers WHERE tg_user_id = ? LIMIT 1", (target_uid,))).fetchone()
             await ensure_customer_row(db, target_uid, tg_user["username"], tg_user["full_name"])
             if not id_row:
                 await db.execute(
@@ -1083,6 +1088,9 @@ async def login_with_telegram_widget(
         except Exception:
             await db.rollback()
             raise
+    if not existed_cust:
+        ident = f"@{tg_user['username']}" if tg_user["username"] else str(tg_id)
+        asyncio.create_task(notify_new_user_signup(target_uid, tg_user["full_name"], "Telegram Web", ident))
     return {"ok": True, "user": user_out}
 
 
@@ -1141,6 +1149,8 @@ async def link_telegram_to_web_account(
         except Exception:
             await db.rollback()
             raise
+    if ev_type == "register":
+        asyncio.create_task(notify_new_user_signup(target_uid, name, "Google", norm_email))
     return {"ok": True, "user": user_out}
 
 
