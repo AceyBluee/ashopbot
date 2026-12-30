@@ -810,8 +810,18 @@ async def build_friend_dispatch_text(
     if (promo_tag or "").strip() or int(bonus_robux or 0) > 0:
         b_val = max(0, int(bonus_robux or 0))
         paid_r = max(0, int(robux_amount or 0) - b_val)
-        p_lbl = html.escape((promo_tag or "PROMO").strip())
-        promo_line = f"🎄 <b>{p_lbl}</b> (+{b_val:,} R$ bonus · {paid_r:,} paid → {int(robux_amount or 0):,} total)\n"
+        p_raw = (promo_tag or "BONUS").strip()
+        p_up = p_raw.upper()
+        if p_up.startswith("XMAS"):
+            promo_icon = "🎄"
+            p_lbl = html.escape(p_raw)
+        elif p_up == "APP_FIRST_5PCT":
+            promo_icon = "🎁"
+            p_lbl = "First App +5% Bonus"
+        else:
+            promo_icon = "🎁"
+            p_lbl = html.escape(p_raw)
+        promo_line = f"{promo_icon} <b>{p_lbl}</b> (+{b_val:,} R$ bonus · {paid_r:,} paid → {int(robux_amount or 0):,} total)\n"
 
     return (
         f"{method_hdr}{src_tag}\n"
@@ -1202,6 +1212,11 @@ async def approve_wallet_topup(
 ) -> dict:
     """Atomically approves a PENDING_REVIEW AShop Wallet top-up and credits MMK once."""
     tid = topup_id.strip().upper()
+    try:
+        from miniapp_api import await_pending_receipt_scans
+        await await_pending_receipt_scans(tid)
+    except Exception:
+        pass
     now_iso = datetime.datetime.now(MMT_TZ).isoformat()
     active_bot = bot or (_HttpBotFallback(BOT_TOKEN) if BOT_TOKEN else None)
 
@@ -5307,7 +5322,11 @@ async def complete_order_by_ref(
         )
 
         shop_name = await get_shop_name()
-        done_chat = (await get_order_chat_id()) or (await get_ops_chat_id())
+        p_order_source = str(order[20] if len(order) > 20 else "TELEGRAM").upper()
+        if p_order_source == "MINIAPP":
+            done_chat = (await get_app_order_chat_id()) or (await get_order_chat_id()) or (await get_ops_chat_id())
+        else:
+            done_chat = (await get_order_chat_id()) or (await get_ops_chat_id())
         if done_chat:
             try:
                 partial_banner = await generate_order_receipt_image(
@@ -5386,7 +5405,10 @@ async def complete_order_by_ref(
     private_log += f"\n✅ <b>Completed by {html.escape(triggered_by)} ({duration_str})</b>"
 
     shop_name = await get_shop_name()
-    done_chat = (await get_order_chat_id()) or (await get_ops_chat_id())
+    if str(order_source or "").upper() == "MINIAPP":
+        done_chat = (await get_app_order_chat_id()) or (await get_order_chat_id()) or (await get_ops_chat_id())
+    else:
+        done_chat = (await get_order_chat_id()) or (await get_ops_chat_id())
     if done_chat:
         try:
             admin_done_banner = await generate_order_receipt_image(
@@ -6883,7 +6905,10 @@ async def complete_giftcard_order_by_ref(
     if not delivered_to_dm and reply_chat_id:
         await _send_buyer_bundle(reply_chat_id, b_conn=None, with_review=False)
 
-    done_chat = (await get_order_chat_id()) or (await get_ops_chat_id())
+    if str(order_source or "").upper() == "MINIAPP":
+        done_chat = (await get_app_order_chat_id()) or (await get_order_chat_id()) or (await get_ops_chat_id())
+    else:
+        done_chat = (await get_order_chat_id()) or (await get_ops_chat_id())
     if done_chat and (delivered_to_dm or done_chat != reply_chat_id):
         private_log = await build_friend_dispatch_text(
             ref_id, roblox_user, robux_amount, sale_price, cost_price, profit, paid_to,
@@ -10905,6 +10930,11 @@ async def approve_miniapp_checkout(
     dispatches cards, and optionally submits Plus items to BShop.
     """
     cid = checkout_id.strip().upper()
+    try:
+        from miniapp_api import await_pending_receipt_scans
+        await await_pending_receipt_scans(cid)
+    except Exception:
+        pass
     now_dt = datetime.datetime.now(MMT_TZ)
     now_iso = now_dt.isoformat()
     today_str = now_dt.strftime("%Y%m%d")

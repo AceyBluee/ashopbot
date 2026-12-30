@@ -815,6 +815,8 @@ def _draw_promo_badge(
     right_x: int,
     center_y: int,
     text: str,
+    fill_rgba: tuple[int, int, int, int] = (224, 242, 254, 255),
+    text_rgba: tuple[int, int, int, int] = (3, 105, 161, 255),
 ) -> int:
     font = _get_font("Outfit-Bold.ttf", 24)
     tmp_draw = ImageDraw.Draw(canvas)
@@ -827,8 +829,8 @@ def _draw_promo_badge(
 
     pill = Image.new("RGBA", (pill_w + 2, pill_h + 2), (0, 0, 0, 0))
     pd = ImageDraw.Draw(pill)
-    pd.rounded_rectangle([0, 0, pill_w, pill_h], radius=pill_h // 2, fill=(220, 38, 38, 255))
-    pd.text((pill_w // 2, pill_h // 2), text, font=font, fill=(255, 255, 255, 255), anchor="mm")
+    pd.rounded_rectangle([0, 0, pill_w, pill_h], radius=pill_h // 2, fill=fill_rgba)
+    pd.text((pill_w // 2, pill_h // 2), text, font=font, fill=text_rgba, anchor="mm")
     canvas.alpha_composite(pill, dest=(x0, y0))
     return pill_w
 
@@ -931,12 +933,23 @@ def _render_receipt_sync(
     promo_clean = (promo_tag or "").strip()
     bonus_val = max(0, int(bonus_robux or 0))
     has_promo = bool(promo_clean or bonus_val > 0)
-    if promo_clean.upper().startswith("XMAS"):
+    is_xmas_promo = promo_clean.upper().startswith("XMAS")
+    if is_xmas_promo:
         promo_pill_txt = "XMAS PROMO"
+        promo_fill_rgba = (220, 38, 38, 255)
+        promo_text_rgba = (255, 255, 255, 255)
+    elif promo_clean.upper() == "APP_FIRST_5PCT":
+        promo_pill_txt = "FIRST APP +5%"
+        promo_fill_rgba = (224, 242, 254, 255)
+        promo_text_rgba = (3, 105, 161, 255)
     elif promo_clean:
-        promo_pill_txt = promo_clean.upper()[:18]
+        promo_pill_txt = promo_clean.upper().replace("_", " ")[:18]
+        promo_fill_rgba = (224, 242, 254, 255)
+        promo_text_rgba = (3, 105, 161, 255)
     else:
-        promo_pill_txt = "PROMO BONUS"
+        promo_pill_txt = "BONUS ROBUX"
+        promo_fill_rgba = (224, 242, 254, 255)
+        promo_text_rgba = (3, 105, 161, 255)
     status_upper = status.upper().replace("-", "_").strip()
     is_hold = status_upper in ("ON_HOLD", "HOLD", "FAILED")
     is_completed = status_upper == "COMPLETED"
@@ -976,7 +989,7 @@ def _render_receipt_sync(
         _draw_brand_logo(canvas, PAD_X, 40, target_h=68, shop_name=shop_name)
         status_w = _draw_status_badge(canvas, W - PAD_X, 74, badge_txt, badge_bg, badge_fg)
         if has_promo:
-            _draw_promo_badge(canvas, W - PAD_X - status_w - 16, 74, promo_pill_txt)
+            _draw_promo_badge(canvas, W - PAD_X - status_w - 16, 74, promo_pill_txt, promo_fill_rgba, promo_text_rgba)
 
         # Avatar + starry ring
         av_container_x = PAD_X
@@ -1131,7 +1144,7 @@ def _render_receipt_sync(
         _draw_brand_logo(canvas, PAD_X, 40, target_h=68, shop_name=shop_name)
         status_w = _draw_status_badge(canvas, W - PAD_X, 74, badge_txt, badge_bg, badge_fg)
         if has_promo:
-            _draw_promo_badge(canvas, W - PAD_X - status_w - 16, 74, promo_pill_txt)
+            _draw_promo_badge(canvas, W - PAD_X - status_w - 16, 74, promo_pill_txt, promo_fill_rgba, promo_text_rgba)
 
         draw = ImageDraw.Draw(canvas)
         f_ref = _get_font("JetBrainsMono-SemiBold.ttf", 27)

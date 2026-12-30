@@ -46,6 +46,7 @@ from bshop_client import (
     bshop_bf_get_values,
     bshop_bf_list_accounts,
     bshop_bf_release_hold,
+    get_balance as get_bshop_balance,
     get_status as get_bshop_status,
     is_bshop_configured,
 )
@@ -86,6 +87,7 @@ from config_db import (
     mask_giftcard_code,
     mask_giftcard_codes_list,
     normalize_stock_units,
+    notify_heard_about,
     notify_new_user_signup,
     now_mmt,
     now_mmt_iso,
@@ -117,9 +119,14 @@ from orders_crm import (
     approve_miniapp_checkout,
     approve_wallet_topup,
     build_support_reply_dm_payload,
+    complete_giftcard_order_by_ref,
+    complete_order_by_ref,
+    pause_order_timer_by_ref,
     reject_miniapp_checkout,
     reject_wallet_topup,
     request_checkout_reupload,
+    resume_held_order_by_ref,
+    submit_order_to_bshop,
 )
 from receipt_gen import generate_order_receipt_image, roblox_http_request
 
@@ -266,6 +273,76 @@ def _get_http_client() -> httpx.AsyncClient:
             follow_redirects=True,
         )
     return _http_async_client
+
+
+_pending_ocr_tasks: dict[str, asyncio.Task] = {}
+_bshop_stock_cache: tuple[dict[str, Any], float] | None = None
+
+
+async def _get_live_bshop_plus_stock(force: bool = False) -> dict[str, Any]:
+    """60s TTL cached read-only BShop balance + live Plus stock snapshot."""
+    global _bshop_stock_cache
+    if not is_bshop_configured(require_secret=False):
+        return {"configured": False, "available_robux": None, "balance_mmk": None, "online": None, "status": "unconfigured"}
+    now = time.monotonic()
+    if not force and _bshop_stock_cache is not None and (now - _bshop_stock_cache[1]) < 60.0:
+        return _bshop_stock_cache[0]
+    snap: dict[str, Any] = {
+        "configured": True,
+        "available_robux": None,
+        "balance_mmk": None,
+        "online": None,
+        "status": "unknown",
+    }
+    try:
+        bal_res = await asyncio.wait_for(get_bshop_balance(client=_get_http_client()), timeout=3.5)
+        if isinstance(bal_res, dict):
+            dealer = bal_res.get("dealer") or {}
+            stock_plus = (bal_res.get("stock") or {}).get("plus") or {}
+            raw_avail = stock_plus.get("available_robux")
+            if raw_avail is not None:
+                snap["available_robux"] = max(0, int(raw_avail))
+            if dealer.get("balance_mmk") is not None:
+                snap["balance_mmk"] = float(dealer.get("balance_mmk") or 0)
+            st_str = str(stock_plus.get("status") or "")
+            if not st_str and snap["available_robux"] is not None:
+                st_str = "available" if snap["available_robux"] > 0 else "refilling"
+            snap["status"] = st_str or "unknown"
+            snap["online"] = bool(stock_plus.get("online", (snap["available_robux"] or 0) > 0))
+    except Exception:
+        if _bshop_stock_cache is not None:
+            return _bshop_stock_cache[0]
+    _bshop_stock_cache = (snap, time.monotonic())
+    return snap
+
+
+async def await_pending_receipt_scans(scope_id: str) -> None:
+    """Awaits any in-flight background OCR/submission tasks for checkout_id or topup_id."""
+    sid = str(scope_id or "").strip().upper()
+    if not sid:
+        return
+    matching = [
+        task for key, task in list(_pending_ocr_tasks.items())
+        if (key.startswith(f"chk:{sid}:") or key == f"sub:{sid}" or key == f"top:{sid}" or key == f"tsub:{sid}")
+        and not task.done()
+    ]
+    if matching:
+        try:
+            await asyncio.wait_for(asyncio.gather(*matching, return_exceptions=True), timeout=25.0)
+        except Exception:
+            pass
+
+
+def _track_bg_task(key: str, coro) -> asyncio.Task:
+    task = asyncio.create_task(coro)
+    _pending_ocr_tasks[key] = task
+
+    def _cleanup(_t: asyncio.Task) -> None:
+        if _pending_ocr_tasks.get(key) is _t:
+            _pending_ocr_tasks.pop(key, None)
+
+    task.add_done_callback(_cleanup)
+    return task
 
 
 async def _get_live_auto_delivery_online() -> bool:
@@ -451,6 +528,7 @@ class ProfileUpdateRequest(BaseModel):
     custom_display_name: str | None = Field(default=None, max_length=40)
     hide_from_leaderboard: bool | None = None
     lang: str | None = Field(default=None, max_length=8)
+    heard_about: str | None = Field(default=None, max_length=80)
 
 
 _AVATAR_FILE_RE = re.compile(r"^av_[0-9]+_[0-9]+\.webp$")
@@ -1437,8 +1515,17 @@ async def miniapp_bootstrap(user: dict[str, Any] | None = Depends(get_optional_t
             prov_tg = "Telegram Mini App" if user.get("auth_type") == "telegram_miniapp" else str(user.get("auth_provider") or "App")
             asyncio.create_task(notify_new_user_signup(uid, user["full_name"], prov_tg, ident_tg))
 
-        # Inject live soft-reserved available_stock per method
+        # Inject live soft-reserved available_stock per method (+ optional BShop Plus sync)
         stock_map = await _get_available_stock_map(db, cfg)
+        bshop_stock_snap = (
+            await _get_live_bshop_plus_stock()
+            if cfg.get("bshop_sync_plus_stock", "1") == "1"
+            else {"configured": is_bshop_configured(require_secret=False), "available_robux": None, "status": "disabled"}
+        )
+        bshop_plus_avail = bshop_stock_snap.get("available_robux")
+        if cfg.get("bshop_sync_plus_stock", "1") == "1" and bshop_plus_avail is not None:
+            local_plus = stock_map.get("PLUS")
+            stock_map["PLUS"] = int(bshop_plus_avail) if local_plus is None else min(int(local_plus), int(bshop_plus_avail))
         products_out = []
         for p in products:
             pc = dict(p)
@@ -1463,7 +1550,8 @@ async def miniapp_bootstrap(user: dict[str, Any] | None = Depends(get_optional_t
                        COALESCE(wallet_lifetime_spent_mmk, 0), COALESCE(custom_display_name, ''),
                        COALESCE(hide_from_leaderboard, 0), COALESCE(created_at, ''),
                        COALESCE(referral_code, ''), COALESCE(referred_by, 0),
-                       COALESCE(review_cashback_claimed, 0), COALESCE(custom_avatar_path, '')
+                       COALESCE(review_cashback_claimed, 0), COALESCE(custom_avatar_path, ''),
+                       COALESCE(heard_about, ''), COALESCE(linked_tg_id, 0)
                 FROM customers WHERE tg_user_id = ?
                 """,
                 (uid,),
@@ -1471,6 +1559,12 @@ async def miniapp_bootstrap(user: dict[str, Any] | None = Depends(get_optional_t
             cust_row = await cur_cust.fetchone()
             custom_av_file = str(cust_row[13] or "").strip() if cust_row else ""
             custom_av_url = _avatar_public_url(custom_av_file)
+            user_heard_about = str(cust_row[14] or "").strip() if cust_row else ""
+            linked_tg_val = int(cust_row[15] or 0) if cust_row else 0
+            if not user_heard_about and is_telegram_uid(linked_tg_val):
+                lh_row = await (await db.execute("SELECT COALESCE(heard_about, '') FROM customers WHERE tg_user_id = ?", (linked_tg_val,))).fetchone()
+                if lh_row:
+                    user_heard_about = str(lh_row[0] or "").strip()
             saved_lang_row = await (await db.execute("SELECT lang FROM user_settings WHERE user_id = ?", (uid,))).fetchone()
             raw_saved_lang = str(saved_lang_row[0] or "").strip().lower() if saved_lang_row else ""
             saved_lang = "mm" if raw_saved_lang in ("mm", "my") else ("en" if raw_saved_lang == "en" else "")
@@ -1644,6 +1738,9 @@ async def miniapp_bootstrap(user: dict[str, Any] | None = Depends(get_optional_t
         "auto_delivery_online": auto_online,
         "maintenance": cfg.get("toggle_maintenance", "0") == "1",
         "kpay_enabled": cfg.get("toggle_kpay_enabled", "1") == "1",
+        "bshop_sync_plus_stock": cfg.get("bshop_sync_plus_stock", "1") == "1",
+        "bshop_plus_available_robux": bshop_plus_avail,
+        "bshop_plus_status": str(bshop_stock_snap.get("status") or ""),
         "bf_enabled": bf_enabled,
         "bf_available_count": bf_available_count,
         "bf_gp_rate_mmk": await get_bf_gp_rate_mmk(),
@@ -1673,6 +1770,7 @@ async def miniapp_bootstrap(user: dict[str, Any] | None = Depends(get_optional_t
             "photo_url": custom_av_url or user.get("photo_url") or "",
             "has_custom_avatar": bool(custom_av_url),
             "saved_lang": saved_lang,
+            "heard_about": user_heard_about,
             "total_orders": total_orders,
             "total_robux": total_robux,
             "total_spent_mmk": total_spent_mmk,
@@ -2646,6 +2744,170 @@ async def upload_checkout_receipt_chunked(
     return await _process_checkout_receipt_bytes(checkout_id, raw_bytes, user)
 
 
+async def _scan_checkout_receipt_bg(
+    cid: str,
+    receipt_id: int,
+    clean_jpeg: bytes,
+    raw_bytes: bytes,
+    paid_to_expected: str,
+    quoted_expected: int | None,
+    now_dt: datetime.datetime,
+) -> None:
+    """Runs OCR + QR + duplicate-txn check asynchronously after fast upload response."""
+    try:
+        scan_res = await verify_kpay_receipt_cross_check_async(
+            clean_jpeg,
+            reference_dt=now_dt,
+            raw_metadata_bytes=raw_bytes,
+            expected_amount_mmk=quoted_expected,
+        )
+        warnings = list(scan_res.get("warnings") or [])
+        if not _is_confident_kpay_receipt(scan_res) and "NOT_A_KPAY_RECEIPT" not in warnings:
+            warnings.append("NOT_A_KPAY_RECEIPT")
+        resolved_txn = scan_res.get("resolved_txn_id")
+        if resolved_txn:
+            is_dup_txn, dup_ref, _ = await check_duplicate_txn_id(resolved_txn)
+            if is_dup_txn and str(dup_ref or "").upper() != cid and "DUPLICATE_TXN_ID" not in warnings:
+                warnings.append("DUPLICATE_TXN_ID")
+        det_collector = (scan_res.get("detected_collector") or "").upper()
+        if det_collector in ("ME", "FRIEND") and det_collector != paid_to_expected:
+            if "WRONG_KPAY_ACCOUNT" not in warnings:
+                warnings.append("WRONG_KPAY_ACCOUNT")
+        sender_key_val = extract_kpay_sender_key(scan_res.get("raw_text") or "", scan_res.get("qr_raw") or "")
+        async with open_db() as db:
+            await db.execute("BEGIN IMMEDIATE")
+            try:
+                await db.execute(
+                    """
+                    UPDATE miniapp_receipts
+                    SET qr_raw = ?, qr_txn_id = ?, qr_amount_mmk = ?,
+                        ocr_txn_id = ?, ocr_amount_mmk = ?, ocr_raw = ?,
+                        resolved_txn_id = ?, resolved_amount_mmk = ?,
+                        verify_status = ?, warning_flags = ?, sender_key = ?
+                    WHERE id = ? AND checkout_id = ?
+                    """,
+                    (
+                        scan_res["qr_raw"], scan_res["qr_txn_id"], scan_res["qr_amount_mmk"],
+                        scan_res["ocr_txn_id"], scan_res["ocr_amount_mmk"], (scan_res["raw_text"] or "")[:2000],
+                        resolved_txn, scan_res["resolved_amount_mmk"],
+                        scan_res["verify_status"], json.dumps(warnings), sender_key_val,
+                        int(receipt_id), cid,
+                    ),
+                )
+                c_q_row = await (await db.execute("SELECT quoted_total_mmk FROM miniapp_checkouts WHERE checkout_id = ?", (cid,))).fetchone()
+                quoted_mmk = int((c_q_row[0] if c_q_row else 0) or 0)
+                cur_all = await db.execute(
+                    "SELECT resolved_amount_mmk, warning_flags FROM miniapp_receipts WHERE checkout_id = ? AND COALESCE(is_active, 1) = 1",
+                    (cid,),
+                )
+                agg_rows = [{"resolved_amount_mmk": r[0], "warnings": json.loads(r[1] or "[]")} for r in await cur_all.fetchall()]
+                summary = _build_verification_summary(agg_rows, quoted_mmk)
+                await db.execute(
+                    "UPDATE miniapp_checkouts SET verification_summary_json = ?, updated_at = ? WHERE checkout_id = ?",
+                    (json.dumps(summary), now_mmt_iso(), cid),
+                )
+                await db.commit()
+            except Exception:
+                await db.rollback()
+                raise
+    except Exception as exc_bg:
+        print(f"[BG RECEIPT SCAN ERR] {cid}#{receipt_id}: {exc_bg}")
+
+
+async def _finalize_and_dispatch_checkout_review(cid: str, stock_warnings: list[str]) -> None:
+    """Awaits any pending OCR scan tasks for cid, rebuilds summary, and sends the admin review card."""
+    try:
+        # Wait for in-flight receipt OCR scans belonging to this checkout
+        pending = [
+            t for k, t in list(_pending_ocr_tasks.items())
+            if k.startswith(f"chk:{cid}:") and not t.done()
+        ]
+        if pending:
+            await asyncio.wait_for(asyncio.gather(*pending, return_exceptions=True), timeout=25.0)
+
+        async with open_db() as db:
+            fresh_row = await (
+                await db.execute(
+                    """
+                    SELECT checkout_id, tg_user_id, tg_username, tg_full_name, status, quoted_total_mmk,
+                           paid_to, kpay_name_snapshot, kpay_phone_snapshot, items_json, verification_summary_json,
+                           created_at, expires_at, updated_at, review_note,
+                           COALESCE(wallet_used_mmk, 0), COALESCE(a_coins_used, 0),
+                           COALESCE(bf_hold_expires_at, ''), COALESCE(bf_hold_account_ids_json, '[]'),
+                           COALESCE(creator_code, '')
+                    FROM miniapp_checkouts WHERE checkout_id = ?
+                    """,
+                    (cid,),
+                )
+            ).fetchone()
+            if not fresh_row:
+                return
+            rec_rows = await (
+                await db.execute(
+                    """
+                    SELECT id, tg_file_id, resolved_txn_id, resolved_amount_mmk, verify_status, warning_flags,
+                           COALESCE(local_staging_path, ''), COALESCE(qr_raw, '')
+                    FROM miniapp_receipts WHERE checkout_id = ? AND COALESCE(is_active, 1) = 1
+                    ORDER BY id ASC
+                    """,
+                    (cid,),
+                )
+            ).fetchall()
+            rec_dicts = [
+                {
+                    "id": r[0],
+                    "tg_file_id": r[1],
+                    "resolved_txn_id": r[2],
+                    "resolved_amount_mmk": r[3],
+                    "verify_status": r[4],
+                    "warnings": json.loads(r[5] or "[]"),
+                    "local_staging_path": r[6] or "",
+                    "qr_raw": r[7] or "",
+                }
+                for r in rec_rows
+            ]
+            summary = _build_verification_summary(rec_dicts, int(fresh_row[5] or 0))
+            for sw in stock_warnings:
+                if sw not in summary["warnings"]:
+                    summary["warnings"].append(sw)
+            await db.execute(
+                "UPDATE miniapp_checkouts SET verification_summary_json = ?, updated_at = ? WHERE checkout_id = ?",
+                (json.dumps(summary), now_mmt_iso(), cid),
+            )
+            await db.commit()
+
+            ops_serialized = await _serialize_checkout(db, fresh_row[:19], include_receipts=True, include_internal_telemetry=True)
+            ops_serialized["verification_summary"] = summary
+            ops_ctx = {
+                **ops_serialized,
+                "tg_user_id": int(fresh_row[1]),
+                "tg_username": fresh_row[2] or "",
+                "tg_full_name": fresh_row[3] or "",
+                "kpay_name_snapshot": fresh_row[7] or "",
+                "creator_code": str(fresh_row[19] or "").strip().upper(),
+            }
+            ops_msg_id, ops_chat_id, uploaded_fids = await _send_ops_approval_card(ops_ctx, rec_dicts)
+            if uploaded_fids:
+                for rid_u, fid_u in uploaded_fids.items():
+                    if fid_u:
+                        await db.execute(
+                            "UPDATE miniapp_receipts SET tg_file_id = ?, local_staging_path = '' WHERE id = ?",
+                            (fid_u, int(rid_u)),
+                        )
+                for rd in rec_dicts:
+                    if rd.get("id") in uploaded_fids and rd.get("local_staging_path"):
+                        remove_staged_file(str(rd["local_staging_path"]))
+            if ops_msg_id and ops_chat_id:
+                await db.execute(
+                    "UPDATE miniapp_checkouts SET ops_message_id = ?, ops_chat_id = ? WHERE checkout_id = ?",
+                    (ops_msg_id, ops_chat_id, cid),
+                )
+            if uploaded_fids or (ops_msg_id and ops_chat_id):
+                await db.commit()
+    except Exception as exc_disp:
+        print(f"[BG CHECKOUT SUBMIT DISPATCH ERR] {cid}: {exc_disp}")
+
+
 async def _process_checkout_receipt_bytes(
     checkout_id: str,
     raw_bytes: bytes,
@@ -2662,7 +2924,7 @@ async def _process_checkout_receipt_bytes(
     now_dt = datetime.datetime.now(MMT_TZ)
     now_iso = now_dt.isoformat()
 
-    # Validate checkout ownership, status, expiry & slip limit BEFORE heavy image decode / RapidOCR
+    # Validate checkout ownership, status, expiry & slip limit BEFORE image processing
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("PRAGMA busy_timeout = 5000")
         await db.execute("BEGIN IMMEDIATE")
@@ -2690,26 +2952,10 @@ async def _process_checkout_receipt_bytes(
 
     paid_to_expected = str(c_row[4] or "FRIEND").upper()
     quoted_expected = int(c_row[2] or 0) or None
-    async with _OCR_SEMAPHORE:
-        clean_jpeg = await asyncio.to_thread(_validate_and_clean_receipt_image, raw_bytes)
+    # Fast synchronous path: validate JPEG + compute SHA-256 + block exact duplicate screenshots
+    clean_jpeg = await asyncio.to_thread(_validate_and_clean_receipt_image, raw_bytes)
+    sha_hex = hashlib.sha256(clean_jpeg).hexdigest()
 
-    scan_res = await verify_kpay_receipt_cross_check_async(
-        clean_jpeg,
-        reference_dt=now_dt,
-        raw_metadata_bytes=raw_bytes,
-        expected_amount_mmk=quoted_expected if cnt == 0 else None,
-    )
-
-    if not _is_confident_kpay_receipt(scan_res):
-        raise HTTPException(
-            status_code=422,
-            detail="This photo doesn't look like a KBZPay receipt. Please upload a clearer KBZPay receipt screenshot or saved image.",
-        )
-
-    sha_hex = scan_res["image_sha256"]
-    resolved_txn = scan_res["resolved_txn_id"]
-
-    # Block reuploading the exact rejected image screenshot on a REUPLOAD_REQUESTED checkout
     async with open_db() as db_rej:
         rej_same = await (
             await db_rej.execute(
@@ -2731,25 +2977,12 @@ async def _process_checkout_receipt_bytes(
     if is_dup_hash:
         raise HTTPException(status_code=409, detail="This payment receipt screenshot has already been used.")
 
-    if resolved_txn:
-        is_dup_txn, _, _ = await check_duplicate_txn_id(resolved_txn)
-        if is_dup_txn:
-            raise HTTPException(status_code=409, detail="This KBZPay payment receipt has already been submitted.")
-
-    warnings = list(scan_res.get("warnings") or [])
-    det_collector = (scan_res.get("detected_collector") or "").upper()
-    if det_collector in ("ME", "FRIEND") and det_collector != paid_to_expected:
-        if "WRONG_KPAY_ACCOUNT" not in warnings:
-            warnings.append("WRONG_KPAY_ACCOUNT")
-
-    # Stage receipt locally on disk (ZERO Telegram/KPay group posts until Confirm & Submit!)
     staged_path = await asyncio.to_thread(save_staged_receipt_jpeg, cid, sha_hex, clean_jpeg)
-    tg_file_id = ""
+    new_receipt_id = 0
 
     async with open_db() as db:
         await db.execute("BEGIN IMMEDIATE")
         try:
-            # Re-verify checkout status & expiry in Tx 2 to eliminate race against cancel/expiry/submit during OCR
             chk_tx2 = await (
                 await db.execute(
                     "SELECT status, expires_at FROM miniapp_checkouts WHERE checkout_id = ? AND tg_user_id = ?",
@@ -2766,7 +2999,6 @@ async def _process_checkout_receipt_bytes(
                 await db.rollback()
                 raise HTTPException(status_code=410, detail="Checkout expired — please start a new checkout")
 
-            # Atomic inside-transaction duplicate check to prevent concurrent double upload race
             dup_in_ma = await (
                 await db.execute(
                     """
@@ -2793,41 +3025,6 @@ async def _process_checkout_receipt_bytes(
                 await db.rollback()
                 raise HTTPException(status_code=409, detail="This payment receipt screenshot has already been used.")
 
-            if resolved_txn:
-                dup_txn_ord = await (
-                    await db.execute(
-                        "SELECT 1 FROM orders WHERE kpay_txn_id = ? OR COALESCE(kpay_txn_ids_json, '[]') LIKE ? LIMIT 1",
-                        (resolved_txn, f'%"{resolved_txn}"%'),
-                    )
-                ).fetchone()
-                if dup_txn_ord:
-                    await db.rollback()
-                    raise HTTPException(status_code=409, detail="This KBZPay payment receipt has already been submitted.")
-                dup_txn_ma = await (
-                    await db.execute(
-                        """
-                        SELECT 1 FROM miniapp_receipts r
-                        LEFT JOIN miniapp_checkouts c ON c.checkout_id = r.checkout_id
-                        WHERE r.resolved_txn_id = ? AND COALESCE(r.is_active, 1) = 1
-                          AND COALESCE(c.status, '') NOT IN ('REJECTED', 'EXPIRED', 'CANCELLED')
-                        LIMIT 1
-                        """,
-                        (resolved_txn,),
-                    )
-                ).fetchone()
-                if dup_txn_ma:
-                    await db.rollback()
-                    raise HTTPException(status_code=409, detail="This KBZPay payment receipt has already been submitted.")
-                dup_txn_wt = await (
-                    await db.execute(
-                        "SELECT 1 FROM wallet_topups WHERE resolved_txn_id = ? AND COALESCE(is_receipt_active, 1) = 1 AND status NOT IN ('REJECTED', 'EXPIRED', 'CANCELLED') LIMIT 1",
-                        (resolved_txn,),
-                    )
-                ).fetchone()
-                if dup_txn_wt:
-                    await db.rollback()
-                    raise HTTPException(status_code=409, detail="This KBZPay payment receipt has already been submitted.")
-
             cur_cnt2 = await db.execute(
                 "SELECT COUNT(*) FROM miniapp_receipts WHERE checkout_id = ? AND COALESCE(is_active, 1) = 1",
                 (cid,),
@@ -2836,24 +3033,16 @@ async def _process_checkout_receipt_bytes(
                 await db.rollback()
                 raise HTTPException(status_code=400, detail=f"Maximum {_MAX_RECEIPTS_PER_CHECKOUT} receipts per checkout")
 
-            sender_key_val = extract_kpay_sender_key(scan_res.get("raw_text") or "", scan_res.get("qr_raw") or "")
-            await db.execute(
+            cur_ins = await db.execute(
                 """
                 INSERT INTO miniapp_receipts (
                     checkout_id, tg_user_id, image_sha256, tg_file_id, local_staging_path,
-                    qr_raw, qr_txn_id, qr_amount_mmk,
-                    ocr_txn_id, ocr_amount_mmk, ocr_raw,
-                    resolved_txn_id, resolved_amount_mmk, verify_status, warning_flags, is_active, sender_key, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+                    verify_status, warning_flags, is_active, sender_key, created_at
+                ) VALUES (?, ?, ?, '', ?, 'PENDING_SCAN', '[]', 1, '', ?)
                 """,
-                (
-                    cid, uid, sha_hex, tg_file_id, staged_path,
-                    scan_res["qr_raw"], scan_res["qr_txn_id"], scan_res["qr_amount_mmk"],
-                    scan_res["ocr_txn_id"], scan_res["ocr_amount_mmk"], (scan_res["raw_text"] or "")[:2000],
-                    resolved_txn, scan_res["resolved_amount_mmk"], scan_res["verify_status"],
-                    json.dumps(warnings), sender_key_val, now_iso,
-                ),
+                (cid, uid, sha_hex, staged_path, now_iso),
             )
+            new_receipt_id = int(cur_ins.lastrowid or 0)
             cur_all = await db.execute(
                 "SELECT resolved_amount_mmk, warning_flags FROM miniapp_receipts WHERE checkout_id = ? AND COALESCE(is_active, 1) = 1",
                 (cid,),
@@ -2882,7 +3071,17 @@ async def _process_checkout_receipt_bytes(
             """,
             (cid,),
         )
-        return await _serialize_checkout(db, await cur_updated.fetchone(), include_receipts=True)
+        resp_payload = await _serialize_checkout(db, await cur_updated.fetchone(), include_receipts=True)
+
+    # Kick off heavy OCR/QR/sender/txn scan in background so buyer gets instant upload response
+    _track_bg_task(
+        f"chk:{cid}:{new_receipt_id}",
+        _scan_checkout_receipt_bg(
+            cid, new_receipt_id, clean_jpeg, raw_bytes,
+            paid_to_expected, quoted_expected if cnt == 0 else None, now_dt,
+        ),
+    )
+    return resp_payload
 
 
 async def _deactivate_checkout_receipt(checkout_id: str, receipt_id: int, uid: int) -> dict[str, Any]:
@@ -3083,47 +3282,24 @@ async def submit_checkout_for_review(
             await db.rollback()
             raise
 
-        cur_fresh = await db.execute(
-            """
-            SELECT checkout_id, tg_user_id, tg_username, tg_full_name, status, quoted_total_mmk,
-                   paid_to, kpay_name_snapshot, kpay_phone_snapshot, items_json, verification_summary_json,
-                   created_at, expires_at, updated_at, review_note,
-                   COALESCE(wallet_used_mmk, 0), COALESCE(a_coins_used, 0),
-                   COALESCE(bf_hold_expires_at, ''), COALESCE(bf_hold_account_ids_json, '[]'),
-                   COALESCE(creator_code, '')
-            FROM miniapp_checkouts WHERE checkout_id = ?
-            """,
-            (cid,),
-        )
-        fresh_row = await cur_fresh.fetchone()
-        ops_serialized = await _serialize_checkout(db, fresh_row[:19], include_receipts=True, include_internal_telemetry=True)
-        ops_ctx = {
-            **ops_serialized,
-            "tg_user_id": int(fresh_row[1]),
-            "tg_username": fresh_row[2] or "",
-            "tg_full_name": fresh_row[3] or "",
-            "kpay_name_snapshot": fresh_row[7] or "",
-            "creator_code": str(fresh_row[19] or "").strip().upper(),
-        }
-        ops_msg_id, ops_chat_id, uploaded_fids = await _send_ops_approval_card(ops_ctx, rec_dicts)
-        if uploaded_fids:
-            for rid_u, fid_u in uploaded_fids.items():
-                if fid_u:
-                    await db.execute(
-                        "UPDATE miniapp_receipts SET tg_file_id = ?, local_staging_path = '' WHERE id = ?",
-                        (fid_u, int(rid_u)),
-                    )
-            for rd in rec_dicts:
-                if rd.get("id") in uploaded_fids and rd.get("local_staging_path"):
-                    remove_staged_file(str(rd["local_staging_path"]))
-        if ops_msg_id and ops_chat_id:
+        fresh_row = await (
             await db.execute(
-                "UPDATE miniapp_checkouts SET ops_message_id = ?, ops_chat_id = ? WHERE checkout_id = ?",
-                (ops_msg_id, ops_chat_id, cid),
+                """
+                SELECT checkout_id, tg_user_id, tg_username, tg_full_name, status, quoted_total_mmk,
+                       paid_to, kpay_name_snapshot, kpay_phone_snapshot, items_json, verification_summary_json,
+                       created_at, expires_at, updated_at, review_note,
+                       COALESCE(wallet_used_mmk, 0), COALESCE(a_coins_used, 0),
+                       COALESCE(bf_hold_expires_at, ''), COALESCE(bf_hold_account_ids_json, '[]')
+                FROM miniapp_checkouts WHERE checkout_id = ?
+                """,
+                (cid,),
             )
-        if uploaded_fids or (ops_msg_id and ops_chat_id):
-            await db.commit()
-        return await _serialize_checkout(db, fresh_row[:19], include_receipts=True, include_internal_telemetry=False)
+        ).fetchone()
+        resp_ser = await _serialize_checkout(db, fresh_row, include_receipts=True, include_internal_telemetry=False)
+
+    # Dispatch OCR finalization & Telegram approval card in background so submit feels instant
+    _track_bg_task(f"sub:{cid}", _finalize_and_dispatch_checkout_review(cid, stock_warnings))
+    return resp_ser
 
 
 @router.post("/checkouts/{checkout_id}/cancel")
@@ -5206,6 +5382,107 @@ async def upload_wallet_topup_receipt_chunked(
     return await _process_topup_receipt_bytes(topup_id, raw_bytes, user)
 
 
+async def _scan_topup_receipt_bg(
+    tid: str,
+    clean_jpeg: bytes,
+    raw_bytes: bytes,
+    paid_to_expected: str,
+    expected_amt: int,
+    now_dt: datetime.datetime,
+) -> None:
+    """Runs OCR + QR + duplicate-txn check asynchronously for Wallet Top-Up slips."""
+    try:
+        scan_res = await verify_kpay_receipt_cross_check_async(
+            clean_jpeg,
+            reference_dt=now_dt,
+            raw_metadata_bytes=raw_bytes,
+            expected_amount_mmk=expected_amt,
+        )
+        warnings = list(scan_res.get("warnings") or [])
+        if not _is_confident_kpay_receipt(scan_res) and "NOT_A_KPAY_RECEIPT" not in warnings:
+            warnings.append("NOT_A_KPAY_RECEIPT")
+        resolved_txn = scan_res.get("resolved_txn_id")
+        if resolved_txn:
+            is_dup_txn, txn_ref, _ = await check_duplicate_txn_id(resolved_txn)
+            if is_dup_txn and str(txn_ref or "").upper() != tid and "DUPLICATE_TXN_ID" not in warnings:
+                warnings.append("DUPLICATE_TXN_ID")
+        det_collector = (scan_res.get("detected_collector") or "").upper()
+        if det_collector in ("ME", "FRIEND") and det_collector != paid_to_expected:
+            if "WRONG_KPAY_ACCOUNT" not in warnings:
+                warnings.append("WRONG_KPAY_ACCOUNT")
+        wt_sender_key = extract_kpay_sender_key(scan_res.get("raw_text") or "", scan_res.get("qr_raw") or "")
+        ver_payload = {
+            "verify_status": scan_res["verify_status"],
+            "resolved_amount_mmk": scan_res["resolved_amount_mmk"],
+            "resolved_txn_id": resolved_txn,
+            "warnings": warnings,
+        }
+        async with open_db() as db:
+            await db.execute("BEGIN IMMEDIATE")
+            await db.execute(
+                """
+                UPDATE wallet_topups
+                SET resolved_txn_id = ?, qr_raw = ?, verification_json = ?, sender_key = ?, updated_at = ?
+                WHERE topup_id = ?
+                """,
+                (resolved_txn or "", scan_res["qr_raw"] or "", json.dumps(ver_payload), wt_sender_key, now_mmt_iso(), tid),
+            )
+            await db.commit()
+    except Exception as exc_tbg:
+        print(f"[BG TOPUP SCAN ERR] {tid}: {exc_tbg}")
+
+
+async def _finalize_and_dispatch_topup_review(tid: str) -> None:
+    try:
+        t_task = _pending_ocr_tasks.get(f"top:{tid}")
+        if t_task and not t_task.done():
+            await asyncio.wait_for(asyncio.gather(t_task, return_exceptions=True), timeout=25.0)
+        async with open_db() as db:
+            row = await (
+                await db.execute(
+                    """
+                    SELECT tg_user_id, tg_username, tg_full_name, amount_mmk, paid_to,
+                           kpay_name_snapshot, status, receipt_file_id, receipt_sha256,
+                           qr_raw, verification_json, expires_at, COALESCE(local_staging_path, '')
+                    FROM wallet_topups WHERE topup_id = ?
+                    """,
+                    (tid,),
+                )
+            ).fetchone()
+            if not row:
+                return
+            ops_ctx = {
+                "topup_id": tid,
+                "tg_user_id": int(row[0] or 0),
+                "tg_username": row[1] or "",
+                "tg_full_name": row[2] or "",
+                "amount_mmk": int(row[3] or 0),
+                "paid_to": row[4] or "FRIEND",
+                "kpay_name": row[5] or "",
+                "receipt_file_id": row[7] if row[7] and row[7] not in ("uploaded", "staged") else "",
+                "local_staging_path": row[12] or "",
+                "qr_raw": row[9] or "",
+            }
+            scan_res = json.loads(row[10] or "{}")
+            mid, cid_ops, uploaded_fid = await _send_topup_ops_card(ops_ctx, scan_res)
+            if uploaded_fid:
+                await db.execute(
+                    "UPDATE wallet_topups SET receipt_file_id = ?, local_staging_path = '' WHERE topup_id = ?",
+                    (uploaded_fid, tid),
+                )
+                if row[12]:
+                    remove_staged_file(str(row[12]))
+            if mid and cid_ops:
+                await db.execute(
+                    "UPDATE wallet_topups SET ops_message_id = ?, ops_chat_id = ? WHERE topup_id = ?",
+                    (mid, cid_ops, tid),
+                )
+            if uploaded_fid or (mid and cid_ops):
+                await db.commit()
+    except Exception as exc_td:
+        print(f"[BG TOPUP SUBMIT DISPATCH ERR] {tid}: {exc_td}")
+
+
 async def _process_topup_receipt_bytes(
     topup_id: str,
     raw_bytes: bytes,
@@ -5237,48 +5514,15 @@ async def _process_topup_receipt_bytes(
 
     expected_amt = int(row[2] or 0)
     paid_to_expected = str(row[3] or "FRIEND").upper()
-    async with _OCR_SEMAPHORE:
-        clean_jpeg = await asyncio.to_thread(_validate_and_clean_receipt_image, raw_bytes)
-
-    scan_res = await verify_kpay_receipt_cross_check_async(
-        clean_jpeg,
-        reference_dt=now_dt,
-        raw_metadata_bytes=raw_bytes,
-        expected_amount_mmk=expected_amt,
-    )
-
-    if not _is_confident_kpay_receipt(scan_res):
-        raise HTTPException(
-            status_code=422,
-            detail="This photo doesn't look like a KBZPay receipt. Please upload a clearer KBZPay receipt screenshot or saved image.",
-        )
-
-    sha_hex = scan_res["image_sha256"]
-    resolved_txn = scan_res["resolved_txn_id"]
+    # Fast synchronous path: clean JPEG + SHA-256 exact duplicate check
+    clean_jpeg = await asyncio.to_thread(_validate_and_clean_receipt_image, raw_bytes)
+    sha_hex = hashlib.sha256(clean_jpeg).hexdigest()
     is_dup_hash, hash_ref = await check_duplicate_receipt_hash(sha_hex)
     if is_dup_hash and str(hash_ref or "").upper() != tid:
         raise HTTPException(status_code=409, detail="This payment receipt screenshot has already been used.")
-    if resolved_txn:
-        is_dup_txn, txn_ref, _ = await check_duplicate_txn_id(resolved_txn)
-        if is_dup_txn and str(txn_ref or "").upper() != tid:
-            raise HTTPException(status_code=409, detail="This KBZPay payment receipt has already been submitted.")
 
-    warnings = list(scan_res.get("warnings") or [])
-    det_collector = (scan_res.get("detected_collector") or "").upper()
-    if det_collector in ("ME", "FRIEND") and det_collector != paid_to_expected:
-        if "WRONG_KPAY_ACCOUNT" not in warnings:
-            warnings.append("WRONG_KPAY_ACCOUNT")
-
-    # Stage top-up slip locally (ZERO KPay group posts until Confirm & Submit!)
     staged_topup_path = await asyncio.to_thread(save_staged_receipt_jpeg, tid, sha_hex, clean_jpeg)
-    tg_file_id = ""
-
-    ver_payload = {
-        "verify_status": scan_res["verify_status"],
-        "resolved_amount_mmk": scan_res["resolved_amount_mmk"],
-        "resolved_txn_id": resolved_txn,
-        "warnings": warnings,
-    }
+    ver_payload = {"verify_status": "PENDING_SCAN", "resolved_amount_mmk": None, "resolved_txn_id": None, "warnings": []}
 
     async with open_db() as db:
         await db.execute("BEGIN IMMEDIATE")
@@ -5309,53 +5553,14 @@ async def _process_topup_receipt_bytes(
                 await db.rollback()
                 raise HTTPException(status_code=409, detail="This payment receipt screenshot has already been used.")
 
-            if resolved_txn:
-                dup_t_ord = await (
-                    await db.execute(
-                        "SELECT 1 FROM orders WHERE kpay_txn_id = ? OR COALESCE(kpay_txn_ids_json, '[]') LIKE ? LIMIT 1",
-                        (resolved_txn, f'%"{resolved_txn}"%'),
-                    )
-                ).fetchone()
-                if dup_t_ord:
-                    await db.rollback()
-                    raise HTTPException(status_code=409, detail="This KBZPay payment receipt has already been submitted.")
-                dup_t_ma = await (
-                    await db.execute(
-                        """
-                        SELECT 1 FROM miniapp_receipts r
-                        LEFT JOIN miniapp_checkouts c ON c.checkout_id = r.checkout_id
-                        WHERE r.resolved_txn_id = ? AND COALESCE(r.is_active, 1) = 1
-                          AND COALESCE(c.status, '') NOT IN ('REJECTED', 'EXPIRED', 'CANCELLED')
-                        LIMIT 1
-                        """,
-                        (resolved_txn,),
-                    )
-                ).fetchone()
-                if dup_t_ma:
-                    await db.rollback()
-                    raise HTTPException(status_code=409, detail="This KBZPay payment receipt has already been submitted.")
-                dup_t_wt = await (
-                    await db.execute(
-                        "SELECT 1 FROM wallet_topups WHERE resolved_txn_id = ? AND topup_id != ? AND COALESCE(is_receipt_active, 1) = 1 AND status NOT IN ('REJECTED', 'EXPIRED', 'CANCELLED') LIMIT 1",
-                        (resolved_txn, tid),
-                    )
-                ).fetchone()
-                if dup_t_wt:
-                    await db.rollback()
-                    raise HTTPException(status_code=409, detail="This KBZPay payment receipt has already been submitted.")
-
-            wt_sender_key = extract_kpay_sender_key(scan_res.get("raw_text") or "", scan_res.get("qr_raw") or "")
             upd = await db.execute(
                 """
                 UPDATE wallet_topups
-                SET receipt_file_id = ?, local_staging_path = ?, receipt_sha256 = ?, resolved_txn_id = ?,
-                    qr_raw = ?, verification_json = ?, is_receipt_active = 1, sender_key = ?, updated_at = ?
+                SET receipt_file_id = 'staged', local_staging_path = ?, receipt_sha256 = ?, resolved_txn_id = '',
+                    qr_raw = '', verification_json = ?, is_receipt_active = 1, sender_key = '', updated_at = ?
                 WHERE topup_id = ? AND tg_user_id = ? AND status = 'AWAITING_PAYMENT'
                 """,
-                (
-                    tg_file_id or "staged", staged_topup_path, sha_hex, resolved_txn or "",
-                    scan_res["qr_raw"] or "", json.dumps(ver_payload), wt_sender_key, now_iso, tid, uid,
-                ),
+                (staged_topup_path, sha_hex, json.dumps(ver_payload), now_iso, tid, uid),
             )
             if upd.rowcount != 1:
                 await db.rollback()
@@ -5385,7 +5590,13 @@ async def _process_topup_receipt_bytes(
                 (tid,),
             )
         ).fetchone()
-        return _serialize_topup_public(fresh, qr_cfg)
+        resp_top = _serialize_topup_public(fresh, qr_cfg)
+
+    _track_bg_task(
+        f"top:{tid}",
+        _scan_topup_receipt_bg(tid, clean_jpeg, raw_bytes, paid_to_expected, expected_amt, now_dt),
+    )
+    return resp_top
 
 
 @router.post("/wallet/topups/{topup_id}/submit")
@@ -5444,35 +5655,6 @@ async def submit_wallet_topup(
             await db.rollback()
             raise
 
-        ops_ctx = {
-            "topup_id": tid,
-            "tg_user_id": uid,
-            "tg_username": row[1] or "",
-            "tg_full_name": row[2] or "",
-            "amount_mmk": int(row[3] or 0),
-            "paid_to": row[4] or "FRIEND",
-            "kpay_name": row[5] or "",
-            "receipt_file_id": row[7] if row[7] and row[7] not in ("uploaded", "staged") else "",
-            "local_staging_path": row[12] or "",
-            "qr_raw": row[9] or "",
-        }
-        scan_res = json.loads(row[10] or "{}")
-        mid, cid_ops, uploaded_fid = await _send_topup_ops_card(ops_ctx, scan_res)
-        if uploaded_fid:
-            await db.execute(
-                "UPDATE wallet_topups SET receipt_file_id = ?, local_staging_path = '' WHERE topup_id = ?",
-                (uploaded_fid, tid),
-            )
-            if row[12]:
-                remove_staged_file(str(row[12]))
-        if mid and cid_ops:
-            await db.execute(
-                "UPDATE wallet_topups SET ops_message_id = ?, ops_chat_id = ? WHERE topup_id = ?",
-                (mid, cid_ops, tid),
-            )
-        if uploaded_fid or (mid and cid_ops):
-            await db.commit()
-
         qr_cfg = dict(
             await (
                 await db.execute("SELECT key, value FROM bot_config WHERE key IN ('friend_kpay_qr_file_id', 'my_kpay_qr_file_id')")
@@ -5488,7 +5670,10 @@ async def submit_wallet_topup(
                 (tid,),
             )
         ).fetchone()
-        return _serialize_topup_public(fresh, qr_cfg)
+        resp_sub = _serialize_topup_public(fresh, qr_cfg)
+
+    _track_bg_task(f"tsub:{tid}", _finalize_and_dispatch_topup_review(tid))
+    return resp_sub
 
 
 @router.post("/wallet/topups/{topup_id}/cancel")
@@ -5681,11 +5866,27 @@ async def update_miniapp_profile(
                 linked_tg = int(user.get("linked_tg_id") or 0)
                 if is_telegram_uid(linked_tg) and linked_tg != uid:
                     await db.execute("INSERT OR REPLACE INTO user_settings (user_id, lang) VALUES (?, ?)", (linked_tg, norm_l))
+        new_heard_to_notify = ""
+        if body.heard_about is not None:
+            clean_h = re.sub(r"[\x00-\x1f<>]", "", body.heard_about).strip()[:80]
+            if clean_h:
+                ex_h = await (await db.execute("SELECT COALESCE(heard_about, '') FROM customers WHERE tg_user_id = ?", (uid,))).fetchone()
+                if not ex_h or not str(ex_h[0] or "").strip():
+                    await db.execute("UPDATE customers SET heard_about = ? WHERE tg_user_id = ?", (clean_h, uid))
+                    linked_tg = int(user.get("linked_tg_id") or 0)
+                    if is_telegram_uid(linked_tg) and linked_tg != uid:
+                        await db.execute(
+                            "UPDATE customers SET heard_about = ? WHERE tg_user_id = ? AND COALESCE(heard_about, '') = ''",
+                            (clean_h, linked_tg),
+                        )
+                    new_heard_to_notify = clean_h
         await db.commit()
+        if new_heard_to_notify:
+            asyncio.create_task(notify_heard_about(uid, user["full_name"], new_heard_to_notify))
         _leaderboard_cache.clear()
         r = await (
             await db.execute(
-                "SELECT COALESCE(custom_display_name, ''), COALESCE(hide_from_leaderboard, 0) FROM customers WHERE tg_user_id = ?",
+                "SELECT COALESCE(custom_display_name, ''), COALESCE(hide_from_leaderboard, 0), COALESCE(heard_about, '') FROM customers WHERE tg_user_id = ?",
                 (uid,),
             )
         ).fetchone()
@@ -5694,6 +5895,7 @@ async def update_miniapp_profile(
         "ok": True,
         "custom_display_name": str(r[0] or "") if r else "",
         "hide_from_leaderboard": bool(int(r[1] or 0)) if r else False,
+        "heard_about": str(r[2] or "") if r else "",
         "saved_lang": str(l_r[0] or "") if l_r else "",
     }
 
@@ -6746,4 +6948,349 @@ async def redeem_referral_code(
         "reward_enabled": rew_enabled,
         "reward_mmk": rew_mmk,
     }
+
+
+# ==========================================
+# IN-APP ADMIN PANEL (ADMIN-ONLY)
+# ==========================================
+class AdminActionRequest(BaseModel):
+    action: str = Field(..., min_length=2, max_length=32)
+    note: str = Field(default="", max_length=200)
+    force_confirm: bool = False
+    giftcard_code: str = Field(default="", max_length=240)
+
+
+class AdminControlsRequest(BaseModel):
+    maintenance: bool | None = None
+    kpay_enabled: bool | None = None
+    active_kpay_collector: str | None = None
+    plus_in_stock: bool | None = None
+    gp_in_stock: bool | None = None
+    gc_in_stock: bool | None = None
+    stock_qty_plus: int | None = None
+    stock_qty_gp: int | None = None
+    stock_qty_gc: int | None = None
+    bshop_sync_plus_stock: bool | None = None
+    first_app_bonus_enabled: bool | None = None
+    first_app_bonus_pct: int | None = None
+    referral_enabled: bool | None = None
+    review_cashback_enabled: bool | None = None
+    review_reward_mmk: int | None = None
+    tier1_rate: float | None = None
+    tier2_rate: float | None = None
+    tier3_rate: float | None = None
+    gp_sell_rate: float | None = None
+    gc_10_sell: int | None = None
+
+
+def _require_admin_user(user: dict[str, Any]) -> int:
+    uid = int(user["id"])
+    if not is_admin(uid, uid):
+        raise HTTPException(status_code=403, detail="Admin access required")
+    return uid
+
+
+def _serialize_admin_controls(cfg: dict[str, str]) -> dict[str, Any]:
+    def _int_val(k: str, d: int) -> int:
+        try:
+            return int(float(cfg.get(k, str(d)) or d))
+        except ValueError:
+            return d
+
+    def _flt_val(k: str, d: float) -> float:
+        try:
+            return float(cfg.get(k, str(d)) or d)
+        except ValueError:
+            return d
+
+    return {
+        "maintenance": cfg.get("toggle_maintenance", "0") == "1",
+        "kpay_enabled": cfg.get("toggle_kpay_enabled", "1") == "1",
+        "active_kpay_collector": (cfg.get("default_payment_collector") or "FRIEND").strip().upper(),
+        "friend_kpay_name": cfg.get("friend_kpay_name", "Sitt Nyein Aung"),
+        "friend_kpay_phone": cfg.get("friend_kpay_phone", ""),
+        "my_kpay_name": cfg.get("my_kpay_name", "Mg Wai Yan Phyo"),
+        "my_kpay_phone": cfg.get("my_kpay_phone", ""),
+        "plus_in_stock": cfg.get("toggle_plus_in_stock", "1") == "1",
+        "gp_in_stock": cfg.get("toggle_gp_in_stock", "1") == "1",
+        "gc_in_stock": cfg.get("toggle_gc_available", "1") == "1",
+        "stock_qty_plus": _int_val("stock_qty_plus", -1),
+        "stock_qty_gp": _int_val("stock_qty_gp", -1),
+        "stock_qty_gc": _int_val("stock_qty_gc", -1),
+        "bshop_sync_plus_stock": cfg.get("bshop_sync_plus_stock", "1") == "1",
+        "first_app_bonus_enabled": cfg.get("toggle_app_first_bonus", "1") == "1",
+        "first_app_bonus_pct": _int_val("app_first_bonus_pct", 5),
+        "referral_enabled": cfg.get("toggle_referral_reward", "1") == "1",
+        "referral_pct": _flt_val("referral_reward_pct", 3.0),
+        "review_cashback_enabled": cfg.get("toggle_review_cashback", "1") == "1",
+        "review_reward_mmk": _int_val("review_reward_coins", 200),
+        "tier1_rate": _flt_val("tier1_rate", 64.0),
+        "tier2_rate": _flt_val("tier2_rate", 64.0),
+        "tier3_rate": _flt_val("tier3_rate", 64.0),
+        "gp_sell_rate": _flt_val("gp_sell_rate", 56.0),
+        "gc_10_sell": _int_val("gc_10_sell", 66000),
+    }
+
+
+@router.get("/admin/overview")
+async def admin_panel_overview(
+    user: dict[str, Any] = Depends(get_current_tg_user),
+) -> dict[str, Any]:
+    _require_admin_user(user)
+    today_prefix = now_mmt().strftime("%Y-%m-%d")
+
+    async with open_db() as db:
+        cfg = dict(await (await db.execute("SELECT key, value FROM bot_config")).fetchall())
+
+        t_row = await (
+            await db.execute(
+                """
+                SELECT COUNT(*),
+                       COALESCE(SUM(sale_price), 0),
+                       COALESCE(SUM(sale_price - cost_price), 0),
+                       COALESCE(SUM(CASE WHEN COALESCE(method, 'PLUS') NOT IN ('GIFTCARD', 'BLOXFRUIT', 'BF_GAMEPASS') THEN robux_amount ELSE 0 END), 0)
+                FROM orders
+                WHERE status = 'COMPLETED' AND substr(COALESCE(end_time, start_time), 1, 10) = ?
+                """,
+                (today_prefix,),
+            )
+        ).fetchone()
+        today_stats = {
+            "orders_count": int(t_row[0] or 0) if t_row else 0,
+            "sales_mmk": int(t_row[1] or 0) if t_row else 0,
+            "profit_mmk": int(t_row[2] or 0) if t_row else 0,
+            "robux_sold": int(t_row[3] or 0) if t_row else 0,
+        }
+
+        chk_rows = await (
+            await db.execute(
+                """
+                SELECT checkout_id, tg_user_id, tg_username, tg_full_name, status,
+                       quoted_total_mmk, COALESCE(wallet_used_mmk, 0), paid_to,
+                       items_json, verification_summary_json, created_at
+                FROM miniapp_checkouts
+                WHERE status = 'PENDING_REVIEW'
+                ORDER BY created_at DESC LIMIT 30
+                """
+            )
+        ).fetchall()
+        pending_checkouts = []
+        for r in chk_rows:
+            try:
+                it_list = json.loads(r[8] or "[]")
+            except Exception:
+                it_list = []
+            try:
+                ver_obj = json.loads(r[9] or "{}")
+            except Exception:
+                ver_obj = {}
+            pending_checkouts.append({
+                "checkout_id": r[0],
+                "tg_user_id": int(r[1] or 0),
+                "buyer": r[2] or r[3] or str(r[1]),
+                "status": r[4],
+                "quoted_total_mmk": int(r[5] or 0),
+                "wallet_used_mmk": int(r[6] or 0),
+                "paid_to": r[7] or "FRIEND",
+                "items": it_list,
+                "warnings": list(ver_obj.get("warnings") or []),
+                "detected_total_mmk": int(ver_obj.get("detected_total_mmk") or 0),
+                "created_at": r[10] or "",
+            })
+
+        top_rows = await (
+            await db.execute(
+                """
+                SELECT topup_id, tg_user_id, tg_username, tg_full_name, amount_mmk,
+                       paid_to, verification_json, created_at
+                FROM wallet_topups
+                WHERE status = 'PENDING_REVIEW'
+                ORDER BY created_at DESC LIMIT 30
+                """
+            )
+        ).fetchall()
+        pending_topups = []
+        for r in top_rows:
+            try:
+                vo = json.loads(r[6] or "{}")
+            except Exception:
+                vo = {}
+            pending_topups.append({
+                "topup_id": r[0],
+                "tg_user_id": int(r[1] or 0),
+                "buyer": r[2] or r[3] or str(r[1]),
+                "amount_mmk": int(r[4] or 0),
+                "paid_to": r[5] or "FRIEND",
+                "warnings": list(vo.get("warnings") or []),
+                "detected_mmk": int(vo.get("resolved_amount_mmk") or 0),
+                "created_at": r[7] or "",
+            })
+
+        ord_rows = await (
+            await db.execute(
+                """
+                SELECT ref_id, customer, roblox_user, robux_amount, sale_price,
+                       status, method, source, start_time, COALESCE(supplier_status, ''),
+                       COALESCE(item_label, ''), COALESCE(bonus_robux, 0)
+                FROM orders
+                WHERE status IN ('PENDING', 'PARTIAL', 'ON_HOLD')
+                ORDER BY start_time DESC LIMIT 40
+                """
+            )
+        ).fetchall()
+        pending_orders = [
+            {
+                "ref_id": r[0],
+                "customer": r[1] or "",
+                "roblox_user": r[2] or "",
+                "robux_amount": int(r[3] or 0),
+                "sale_price": int(r[4] or 0),
+                "status": r[5],
+                "method": r[6] or "PLUS",
+                "source": r[7] or "TELEGRAM",
+                "start_time": r[8] or "",
+                "supplier_status": r[9] or "",
+                "item_label": r[10] or "",
+                "bonus_robux": int(r[11] or 0),
+            }
+            for r in ord_rows
+        ]
+
+    bshop_snap = await _get_live_bshop_plus_stock(force=True)
+    return {
+        "today": today_stats,
+        "counts": {
+            "pending_checkouts": len(pending_checkouts),
+            "pending_topups": len(pending_topups),
+            "pending_orders": sum(1 for o in pending_orders if o["status"] in ("PENDING", "PARTIAL")),
+            "on_hold_orders": sum(1 for o in pending_orders if o["status"] == "ON_HOLD"),
+        },
+        "bshop": {
+            "configured": bool(bshop_snap.get("configured")),
+            "balance_mmk": bshop_snap.get("balance_mmk"),
+            "plus_online": bshop_snap.get("online"),
+            "plus_available_robux": bshop_snap.get("available_robux"),
+            "plus_status": bshop_snap.get("status") or "unknown",
+        },
+        "controls": _serialize_admin_controls(cfg),
+        "pending_checkouts": pending_checkouts,
+        "pending_topups": pending_topups,
+        "pending_orders": pending_orders,
+    }
+
+
+@router.post("/admin/orders/{ref_id}/action")
+async def admin_order_action(
+    ref_id: str,
+    body: AdminActionRequest,
+    request: Request,
+    user: dict[str, Any] = Depends(get_current_tg_user),
+) -> dict[str, Any]:
+    verify_csrf_origin(request, allow_missing=True)
+    uid = _require_admin_user(user)
+    clean_ref = ref_id.strip().upper()
+    if not clean_ref.startswith("#"):
+        clean_ref = f"#{clean_ref}"
+    actor_name = user.get("username") or user.get("full_name") or str(uid)
+    act = body.action.strip().lower()
+    bot = get_telegram_bot()
+    if act == "done":
+        ok, msg, _ = await complete_order_by_ref(bot, clean_ref, triggered_by=actor_name)
+        return {"ok": bool(ok), "message": msg}
+    if act == "bshop_send":
+        ok, msg = await submit_order_to_bshop(bot, clean_ref)
+        return {"ok": bool(ok), "message": msg}
+    if act == "hold":
+        ok, msg = await pause_order_timer_by_ref(ref_id=clean_ref, actor_id=uid)
+        return {"ok": bool(ok), "message": msg}
+    if act == "resume":
+        ok, msg = await resume_held_order_by_ref(clean_ref, actor_id=uid)
+        return {"ok": bool(ok), "message": msg}
+    if act == "giftdone":
+        if not body.giftcard_code.strip():
+            raise HTTPException(status_code=400, detail="Gift card PIN code is required")
+        ok, msg, _ = await complete_giftcard_order_by_ref(bot, clean_ref, body.giftcard_code.strip(), triggered_by=actor_name)
+        return {"ok": bool(ok), "message": msg}
+    raise HTTPException(status_code=400, detail="Unsupported order action")
+
+
+@router.post("/admin/controls")
+async def admin_update_controls(
+    body: AdminControlsRequest,
+    request: Request,
+    user: dict[str, Any] = Depends(get_current_tg_user),
+) -> dict[str, Any]:
+    global _store_meta_cache, _bshop_stock_cache
+    verify_csrf_origin(request, allow_missing=True)
+    _require_admin_user(user)
+    updates: list[tuple[str, str]] = []
+    if body.maintenance is not None:
+        updates.append(("toggle_maintenance", "1" if body.maintenance else "0"))
+    if body.kpay_enabled is not None:
+        updates.append(("toggle_kpay_enabled", "1" if body.kpay_enabled else "0"))
+    if body.active_kpay_collector is not None:
+        col = body.active_kpay_collector.strip().upper()
+        if col not in ("FRIEND", "ME"):
+            raise HTTPException(status_code=400, detail="Invalid collector (use FRIEND or ME)")
+        updates.append(("default_payment_collector", col))
+    if body.plus_in_stock is not None:
+        updates.append(("toggle_plus_in_stock", "1" if body.plus_in_stock else "0"))
+    if body.gp_in_stock is not None:
+        updates.append(("toggle_gp_in_stock", "1" if body.gp_in_stock else "0"))
+    if body.gc_in_stock is not None:
+        updates.append(("toggle_gc_available", "1" if body.gc_in_stock else "0"))
+    if body.stock_qty_plus is not None:
+        q = max(-1, min(10_000_000, int(body.stock_qty_plus)))
+        updates.append(("stock_qty_plus", str(q)))
+        if q == 0:
+            updates.append(("toggle_plus_in_stock", "0"))
+        elif q > 0:
+            updates.append(("toggle_plus_in_stock", "1"))
+    if body.stock_qty_gp is not None:
+        q = max(-1, min(10_000_000, int(body.stock_qty_gp)))
+        updates.append(("stock_qty_gp", str(q)))
+        if q == 0:
+            updates.append(("toggle_gp_in_stock", "0"))
+        elif q > 0:
+            updates.append(("toggle_gp_in_stock", "1"))
+    if body.stock_qty_gc is not None:
+        q = max(-1, min(100_000, int(body.stock_qty_gc)))
+        updates.append(("stock_qty_gc", str(q)))
+        if q == 0:
+            updates.append(("toggle_gc_available", "0"))
+        elif q > 0:
+            updates.append(("toggle_gc_available", "1"))
+    if body.bshop_sync_plus_stock is not None:
+        updates.append(("bshop_sync_plus_stock", "1" if body.bshop_sync_plus_stock else "0"))
+        _bshop_stock_cache = None
+    if body.first_app_bonus_enabled is not None:
+        updates.append(("toggle_app_first_bonus", "1" if body.first_app_bonus_enabled else "0"))
+    if body.first_app_bonus_pct is not None:
+        updates.append(("app_first_bonus_pct", str(max(0, min(50, int(body.first_app_bonus_pct))))))
+    if body.referral_enabled is not None:
+        updates.append(("toggle_referral_reward", "1" if body.referral_enabled else "0"))
+    if body.review_cashback_enabled is not None:
+        updates.append(("toggle_review_cashback", "1" if body.review_cashback_enabled else "0"))
+    if body.review_reward_mmk is not None:
+        updates.append(("review_reward_coins", str(max(0, min(10_000, int(body.review_reward_mmk))))))
+    if body.tier1_rate is not None and 1 <= body.tier1_rate <= 500:
+        updates.append(("tier1_rate", f"{body.tier1_rate:g}"))
+    if body.tier2_rate is not None and 1 <= body.tier2_rate <= 500:
+        updates.append(("tier2_rate", f"{body.tier2_rate:g}"))
+    if body.tier3_rate is not None and 1 <= body.tier3_rate <= 500:
+        updates.append(("tier3_rate", f"{body.tier3_rate:g}"))
+    if body.gp_sell_rate is not None and 1 <= body.gp_sell_rate <= 500:
+        updates.append(("gp_sell_rate", f"{body.gp_sell_rate:g}"))
+    if body.gc_10_sell is not None and 1000 <= body.gc_10_sell <= 500_000:
+        updates.append(("gc_10_sell", str(int(body.gc_10_sell))))
+
+    async with open_db() as db:
+        await db.execute("BEGIN IMMEDIATE")
+        for k, v in updates:
+            await db.execute("INSERT OR REPLACE INTO bot_config (key, value) VALUES (?, ?)", (k, v))
+        await db.commit()
+        cfg = dict(await (await db.execute("SELECT key, value FROM bot_config")).fetchall())
+
+    _store_meta_cache = None
+    return {"ok": True, "controls": _serialize_admin_controls(cfg)}
 

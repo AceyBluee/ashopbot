@@ -443,17 +443,18 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     open_row = [[InlineKeyboardButton("🛒 Open AShop Store", web_app=WebAppInfo(url=miniapp_url))]] if has_webapp else []
 
     if not chosen_lang:
-        # First-time user: ask EN / MM first
+        # First-time user: ask EN / MM first (recommend English clearly)
         welcome_bi = (
             f"👋 <b>Welcome to {html.escape(shop_name)}!</b>\n"
             f"<b>{html.escape(shop_name)} မှ ကြိုဆိုပါတယ်!</b>\n\n"
             "Buy Robux, official Gift Cards &amp; Blox Fruits 24/7 inside our app — zero passwords required.\n"
             "အက်ပ်ထဲတွင် Robux၊ Gift Card နှင့် Blox Fruits များကို Password မလိုဘဲ ၂၄ နာရီ ဝယ်ယူနိုင်ပါသည်။\n\n"
-            "Choose your language / ဘာသာစကား ရွေးချယ်ပါ:"
+            "Choose your language / ဘာသာစကား ရွေးချယ်ပါ:\n"
+            "<i>💡 English is recommended — some Burmese translations can be confusing.</i>"
         )
         kb_rows = [
             [
-                InlineKeyboardButton("🇬🇧 English", callback_data="onboard_lang:en"),
+                InlineKeyboardButton("🇬🇧 English (Recommended)", callback_data="onboard_lang:en"),
                 InlineKeyboardButton("🇲🇲 မြန်မာ", callback_data="onboard_lang:mm"),
             ],
         ] + open_row

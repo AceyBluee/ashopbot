@@ -283,10 +283,15 @@ class TestMiniAppV3SecurityAndFeatures(unittest.IsolatedAsyncioTestCase):
         )
         cid = chk["checkout_id"]
 
-        # Blank photo must return 422
-        with self.assertRaises(miniapp_api.HTTPException) as ctx_blank:
-            await miniapp_api.upload_checkout_receipt(cid, file=_FakeUploadFile(_make_blank_jpeg(), "blank.jpg"), user=self.user_a)
-        self.assertEqual(ctx_blank.exception.status_code, 422)
+        # Blank photo now uploads fast (synchronous SHA check only) and flags NOT_A_KPAY_RECEIPT in background for admins
+        blank_up = await miniapp_api.upload_checkout_receipt(cid, file=_FakeUploadFile(_make_blank_jpeg(), "blank.jpg"), user=self.user_a)
+        self.assertEqual(len(blank_up["receipts"]), 1)
+        await miniapp_api.await_pending_receipt_scans(cid)
+        async with aiosqlite.connect(self._db_path) as db:
+            b_rec = await (await db.execute("SELECT id, warning_flags FROM miniapp_receipts WHERE checkout_id = ?", (cid,))).fetchone()
+            self.assertIn("NOT_A_KPAY_RECEIPT", b_rec[1])
+            await db.execute("UPDATE miniapp_receipts SET is_active = 0 WHERE id = ?", (b_rec[0],))
+            await db.commit()
 
         # Real receipt upload succeeds & strips ALL OCR/QR internals from customer JSON
         with open(SAMPLE_RECEIPT, "rb") as fh:
@@ -297,7 +302,7 @@ class TestMiniAppV3SecurityAndFeatures(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(set(rec0.keys()), {"id", "created_at"})
         self.assertEqual(set(up_res["verification_summary"].keys()), {"receipt_count"})
 
-        # Reusing exact same slip in Wallet Top-Up must fail 409 (cross-table reuse protection!)
+        # Reusing exact same slip in Wallet Top-Up must fail 409 immediately (cross-table SHA reuse protection!)
         top = await miniapp_api.create_wallet_topup(
             miniapp_api.CreateWalletTopupRequest(amount_mmk=62000, client_request_id="top-reuse-1"),
             user=self.user_b,
@@ -308,6 +313,7 @@ class TestMiniAppV3SecurityAndFeatures(unittest.IsolatedAsyncioTestCase):
 
         # Admin submits & approves with overpayment change (+4000 Ks capped against 62,000 detected - 58,000 quoted)
         await miniapp_api.submit_checkout_for_review(cid, user=self.user_a)
+        await miniapp_api.await_pending_receipt_scans(cid)
         # Excess requested above actual excess is capped strictly at detected - quoted!
         app_res = await orders_crm.approve_miniapp_checkout(
             None, cid, actor_id=1, actor_name="Boss", force_confirm=True, overpayment_change_mmk=999999,
@@ -367,7 +373,8 @@ class TestMiniAppV3SecurityAndFeatures(unittest.IsolatedAsyncioTestCase):
         err_cnt = sum(1 for r in res if isinstance(r, miniapp_api.HTTPException) and r.status_code == 409)
         self.assertEqual(ok_cnt, 1)
         self.assertEqual(err_cnt, 2)
-        self.assertEqual(await self._get_wallet_balance(self.user_a["id"]), 300)
+        # Must credit ONLY ONCE with default 200 Ks review cashback
+        self.assertEqual(await self._get_wallet_balance(self.user_a["id"]), 200)
 
     async def test_08_plus_limit_multi_account_leaderboard_and_signed_download(self):
         now_dt = datetime.datetime.now(config_db.MMT_TZ)

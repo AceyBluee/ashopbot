@@ -88,4 +88,21 @@
 - **Public Website (`ashopmyanmar.com`):**
   - Removed the `How it works` secondary button in the Hero section and replaced it with **Open in Telegram** (`https://t.me/ashopautobot?start=website`). Built & prerendered (23 URLs), Playwright desktop/mobile screenshots verified, deployed to `/home/ashop/ashop-website`.
 - **Verification:** `py_compile` clean; **59/59** backend tests passed (incl. new `tests/test_referral_and_first_bonus.py`); verified on a temporary online copy of the live prod SQLite DB (`/tmp/ashop_ref_verify.db`, deleted after): 0-order blocked (`0 Ks`), 1-order referrer earned `384 MMK` **strictly once** on friend's `12,800 MMK` order (`1` ledger row), same `roblox_username` & matching KPay sender blocked.
+
+## 5. Wave 4 Shipped to Production & Pushed to GitHub (2026-12-30)
+- **Fast Receipt Upload & Background OCR:** Receipt uploads (checkouts + Wallet top-ups) validate JPEG + check exact duplicate SHA-256 synchronously (`409` immediately) and return `200` right away while full OCR/QR/sender/txn checks run in the background; `submit` returns immediately and dispatches the admin review card once scans complete. `approve_miniapp_checkout` / `approve_wallet_topup` await pending scans before checking warnings or overpayment caps.
+- **No More Christmas Icons/Red Pill on App Bonuses:** `orders_crm.py` uses `🎁 First App +5% Bonus` (not `🎄`); `receipt_gen.py` renders pastel sky-blue `FIRST APP +5%` pill matching `ORDER COMPLETED` (not holiday red).
+- **Completed Mini App Orders → App Orders Group:** `complete_order_by_ref` (partial + full) and `complete_giftcard_order_by_ref` now send completed banners/logs for `source='MINIAPP'` orders to `app_orders_group_id` (`-5383235255`).
+- **Live Stock Sync & Review Cashback `200 Ks`:**
+  - `bot_config`: `toggle_review_cashback='1'`, `review_reward_coins='200'`, `bshop_sync_plus_stock='1'`.
+  - Plus stock syncs live from BShop (`get_balance()`, 60s TTL cache). Gift Card stock stays admin-managed via `/setstock gc <N>` (or In-App Admin Panel) because BShop's API does not expose Gift Card inventory.
+- **In-App Admin Panel (`AdminPanelSheet.tsx`):** Admin-only button on Profile opening Approvals (Checkouts + Top-Ups), Pending/Hold Orders (Done, BShop Send, Gift Card PIN, Hold/Resume), and Controls (Today KPIs, BShop status, Maintenance, KPay On/Off & Swap, Finite Stock + BShop Sync, Promo Toggles, Rates).
+- **Mini App UX Polish:**
+  - `AuthSheet.tsx`: Telegram placed first (`Recommended`), visible loading state (`Loading Telegram login...`) + 5.5s graceful bot-link fallback, subtle reminder under Google/Email.
+  - `PreCheckoutCheckModal.tsx`: Automatically fetches AShop 30-day & 24h Plus history (`checkPlusLimit`) covering Telegram + App orders and factors it into the remaining daily/monthly limit verdict!
+  - `OnboardingSheet.tsx` & Bot `/start`: English marked `Recommended` (`EN ★`) with Burmese note; polished Burmese pill padding; optional `"Where did you hear about AShop?"` survey in Step 2 synced once across App & Bot (`customers.heard_about`).
+  - `ProfileTab.tsx` & `ReferralSheet.tsx`: Moved **Referral Program** and both **Buy Guides** out of Settings into a dedicated **Rewards & Guides** section right between Account and Tools; added subtle **Connect Telegram** card for unlinked web users.
+  - Floating `+5%` top banner now has a crisp **`Buy Now`** pill button.
+  - `WalletSheet.tsx`: Added `500,000 Ks` preset for a symmetrical 3×2 grid.
+- **Verification & GitHub:** **63/63** backend tests passed; `npx tsc --noEmit` 0 errors; Playwright mobile screenshots verified; all 3 repos pushed to `origin main`.
 - **Open Optional Follow-Ups:** Rotate Resend API key & Google Client Secret when convenient.
