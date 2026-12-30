@@ -79,6 +79,7 @@ BF_LIMITED_ITEMS: tuple[dict[str, Any], ...] = (
     {
         "id": "chromatic_box_1",
         "name": "Chromatic Gacha Box (x1 Roll)",
+        "description": "1x Chromatic Gacha Roll",
         "robux": 199,
         "sell_price_mmk": 6000,
         "buy_price_mmk": 5174,
@@ -91,6 +92,7 @@ BF_LIMITED_ITEMS: tuple[dict[str, Any], ...] = (
     {
         "id": "chromatic_box_3",
         "name": "Chromatic Gacha Box (x3 Rolls)",
+        "description": "3x Chromatic Gacha Rolls",
         "robux": 575,
         "sell_price_mmk": 17250,
         "buy_price_mmk": 14950,
@@ -103,6 +105,7 @@ BF_LIMITED_ITEMS: tuple[dict[str, Any], ...] = (
     {
         "id": "chromatic_box_10",
         "name": "Chromatic Gacha Box (x10 Rolls)",
+        "description": "10x Chromatic Gacha Rolls",
         "robux": 1699,
         "sell_price_mmk": 51000,
         "buy_price_mmk": 44174,
@@ -115,6 +118,7 @@ BF_LIMITED_ITEMS: tuple[dict[str, Any], ...] = (
     {
         "id": "elemental_bundle",
         "name": "Elemental Bundle",
+        "description": "Perm Flame, Ice, Dark, Light + 4,500 Frags",
         "robux": 2999,
         "sell_price_mmk": 90000,
         "buy_price_mmk": 77974,
@@ -127,6 +131,7 @@ BF_LIMITED_ITEMS: tuple[dict[str, Any], ...] = (
     {
         "id": "toxic_bundle",
         "name": "Toxic Bundle",
+        "description": "Perm Venom, Gas + 4,500 Frags",
         "robux": 4999,
         "sell_price_mmk": 150000,
         "buy_price_mmk": 129974,
@@ -139,6 +144,7 @@ BF_LIMITED_ITEMS: tuple[dict[str, Any], ...] = (
     {
         "id": "ultimate_bundle",
         "name": "2026 Ultimate Bundle",
+        "description": "Perm Dragon (East/West), Venom, Magnet + 10,000 Frags",
         "robux": 9999,
         "sell_price_mmk": 300000,
         "buy_price_mmk": 259974,
@@ -406,6 +412,7 @@ def _serialize_item(item: dict[str, Any], rate_mmk: int) -> dict[str, Any]:
         "id": item["id"],
         "name": item["name"],
         "display_name": format_bf_gp_display_name(item),
+        "description": str(item.get("description") or ""),
         "robux": int(item["robux"]),
         "price_mmk": sell_mmk,
         "category": item["category"],

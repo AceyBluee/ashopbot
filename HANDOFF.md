@@ -1,7 +1,7 @@
-# HANDOFF.md — Live Snapshot (2026-12-29)
+# HANDOFF.md — Live Snapshot (2026-12-30)
 
 ## Live Environments
-| Component | Production (**v4 + v5 + Wave 1 + Wave 2 LIVE**) | Staging |
+| Component | Production (**v4 + v5 + Waves 1–5 LIVE**) | Staging |
 |---|---|---|
 | Bot service | `ashop-bot` (`@ashopautobot`, `:8000`) — **ACTIVE** | `ashop-bot-staging` (`@ashoptestbot`, `:8002`) — **STOPPED & DISABLED** (by request to save RAM) |
 | Path / DB | `/home/ashop/ashopbot` · `ashop_orders.db` | `/home/ashop/ashopbot-staging` · `staging_orders.db` |
@@ -21,6 +21,32 @@
 | **App Support (NEW)** | `support_group_id` | `-5409360368` | Buyer chats from Mini App (`/setsupportgp`) |
 | **Actions Needed (NEW)** | `action_group_id` | `-5537701992` | Failures, BShop errors, stale orders, `notify_ops_error` (`/setactiongroup`) |
 | **Data Backup (NEW)** | `backup_group_id` | `-5431019858` | Automated 6h SQLite backups (`/setbackupgroup`) |
+
+## 0. Wave 5 Shipped to Production (2026-12-30)
+- **3-State Stock Switch (`in_stock` / `preorder` / `out_of_stock`):**
+  - Per-method `bot_config` keys: `stock_mode_plus`, `stock_mode_gp`, `stock_mode_gc`, `stock_mode_bf_gp` (syncs legacy `toggle_*` keys automatically for bot parity).
+  - Defaults to blocking (`out_of_stock`) when empty; admin can flip `preorder` ON per product in 1 tap. Pre-order checkouts bypass finite stock exhaustion and tag approved orders with `[PRE-ORDER]` in `item_label`/`promo_tag` + Telegram review header.
+  - Enforces live BShop Plus stock on `POST /api/miniapp/checkouts` when `bshop_sync_plus_stock = 1` and `stock_mode_plus = in_stock` (verified live BShop Plus stock reading `62,548 R$`; BShop has no Gift Card stock endpoint).
+- **All Out-of-Stock UI Bugs Fixed:**
+  - Fixed `50-0 R$` range bug, faded `Add to Cart` button, hardcoded `1–5 MIN` eyebrow on OOS products, dimmed/unclickable Home cards, and missing stock badges on Blox Fruits menu (`Accounts` + `Gamepasses & Perms`).
+  - OOS cards now show clear red `Out of Stock` badge, remain tappable, and show `Out of Stock — Ask Support` opening live chat (`SUPPORT-{uid}`).
+- **Blox Fruits Gamepass / Perm Intro + Limited Bundles + Fixed Pricing Bug:**
+  - **CRITICAL MONEY FIX:** `POST /api/miniapp/checkouts` now calls `calc_bf_item_prices()` instead of `robux * bf_gp_rate_mmk` for `BF_GAMEPASS` / `limited` items so bundles bill exact fixed prices (`300,000 Ks` Ultimate, `150,000 Ks` Toxic, `90,000 Ks` Elemental, `6,000 / 17,250 / 51,000 Ks` Chromatic Gacha Boxes).
+  - Added Intro Landing Screen (in-game gifting notice, 2-col Stock + Delivery ETA box, expandable `"How in-game gifting works"`, Featured Limited Bundles with banner art + countdown pill) + 3rd `Limited` segment tab in picker.
+  - Added toggleable/editable **Delivery ETAs** (`show_delivery_etas`, `eta_plus/group/giftcard` default `5–15 min`, `eta_bf_gp` `15 min–2 h`, `eta_preorder` `1–6 h`) + `bf_limited_enabled` / `bf_limited_ends_at`.
+- **"Trouble paying? Contact support" in Payment Areas:**
+  - Added inside both `CheckoutModal.tsx` (`CHK-...`) and `WalletSheet.tsx` (`TOP-...`), backed by extended `_load_order_access()` supporting `TOP-` and `SUPPORT` refs with ownership enforcement.
+- **Upgraded 8-Section In-App Admin Panel (`AdminPanelSheet.tsx`):**
+  1. Approvals & Receipts — now with **in-app Receipt Photo Lightbox** (`GET /api/miniapp/admin/receipts/{id}/image` & `/topups/{id}/image`, admin-only, zero `BOT_TOKEN` leakage).
+  2. Order Fulfillment Queue (with `[PRE-ORDER]` tag).
+  3. Live Support Chat shortcut (`AdminInboxSheet` + unread badge).
+  4. Ops Metrics (`GET /api/miniapp/admin/metrics`: Today + 7-day sales/profit/orders/new users, daily breakdown, top `heard_about` sources).
+  5. Catalog, Stock, Pre-Order & ETAs (3-state switches, BShop sync toggle, manual finite stock, ETAs, Limited countdown, sell rates).
+  6. Group Requirements (`roblox_group_ids`, `group_wait_note`).
+  7. Customer Lookup (`GET /api/miniapp/admin/customers?q=...` searching TG ID, username, name, or `miniapp_saved_roblox`).
+  8. Store, KPay & Promos + 1-tap **Send DB Backup Now** (`POST /api/miniapp/admin/backup`).
+- **Verification:** `py_compile` clean across all modules; `tests.test_wave5_features` **5/5 PASS** (note: 2 pre-existing stale assertions in `test_staging_upgrade_v4.py` reflect pre-Wave-4 defaults for `toggle_review_cashback` and sync upload); Mini App `npx tsc --noEmit` 0 errors + clean Vite build + `390x844` Playwright visual checks (caught & fixed doubled countdown pill on bundle banners).
+- **Pending Note:** `ashopweb` local commits (`c99c4f6`, `56e7c5e`) remain unpushed because `origin/main` has friend's PR #2 (`f0e31ba`).
 
 ## 1. Wave 1 Shipped to Production (2026-12-29)
 - **Staging bot stopped & disabled:** `sudo systemctl disable --now ashop-bot-staging` (freed ~115 MiB RAM). Re-enable anytime with `sudo systemctl enable --now ashop-bot-staging`.

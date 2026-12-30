@@ -11076,6 +11076,13 @@ async def approve_miniapp_checkout(
                             bonus_r = raw_bonus
                             promo_tag_val = "APP_FIRST_5PCT"
                 item_lbl = str(it.get("item_label") or it.get("title_en") or "").strip() if method == "BF_GAMEPASS" else ""
+                if it.get("is_preorder"):
+                    if not promo_tag_val:
+                        promo_tag_val = "PREORDER"
+                    if item_lbl and not item_lbl.startswith("[PRE-ORDER]"):
+                        item_lbl = f"[PRE-ORDER] {item_lbl}"
+                    elif not item_lbl:
+                        item_lbl = f"[PRE-ORDER] {method}"
                 sale_p = int(it.get("sale_price") or 0)
                 cost_p = int(it.get("cost_price") or 0)
                 if method == "PLUS" and int(it.get("bonus_robux") or 0) > 0 and bonus_r == 0 and raw_amt > 0:

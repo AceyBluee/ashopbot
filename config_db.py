@@ -1393,6 +1393,19 @@ async def init_db(application: Application = None):
             ('bf_markup_mmk', '0'),
             ('bf_gp_rate_mmk', '35'),
             ('bf_gp_buy_rate', '0'),
+            ('stock_mode_plus', 'in_stock'),
+            ('stock_mode_gp', 'in_stock'),
+            ('stock_mode_gc', 'in_stock'),
+            ('stock_mode_bf_gp', 'in_stock'),
+            ('show_delivery_etas', '1'),
+            ('eta_plus', '5–15 min'),
+            ('eta_group', '5–15 min'),
+            ('eta_giftcard', '5–15 min'),
+            ('eta_bf_gp', '15 min–2 h'),
+            ('eta_preorder', '1–6 h'),
+            ('bf_limited_enabled', '1'),
+            ('bf_limited_ends_at', ''),
+            ('group_wait_note', 'Stay in our Roblox group for 15 days before payout.'),
         ]
         for k, v in default_configs:
             await db.execute("INSERT OR IGNORE INTO bot_config (key, value) VALUES (?, ?)", (k, v))

@@ -35,6 +35,7 @@ from bf_gamepasses import (
     BF_GP_TOTAL_COUNT,
     build_bf_gp_catalog,
     calc_bf_gp_mmk,
+    calc_bf_item_prices,
     format_bf_gp_order_label,
     get_bf_gp_item,
 )
@@ -60,12 +61,14 @@ from config_db import (
     WEB_UID_BASE,
     add_user_notification,
     calculate_robux_price,
+    create_online_db_backup,
     credit_wallet_mmk,
     debit_wallet_mmk,
     ensure_customer_referral_code,
     ensure_customer_row,
     get_action_chat_id,
     get_app_order_chat_id,
+    get_backup_chat_id,
     get_bf_gp_rate_mmk,
     get_config,
     get_customer_completed_order_count,
@@ -94,6 +97,7 @@ from config_db import (
     open_db,
     parse_giftcard_codes,
     parse_mmt,
+    prune_old_backups,
     refund_checkout_wallet_if_any,
     register_store_meta_invalidator,
     remove_staged_file,
@@ -815,28 +819,32 @@ async def _send_ops_approval_card(
 
         item_lines = []
         has_plus = False
+        has_preorder = False
         for idx, it in enumerate(items, 1):
             m = str(it.get("method") or "PLUS").upper()
+            pre_badge = "<b>[PRE-ORDER]</b> " if it.get("is_preorder") else ""
+            if it.get("is_preorder"):
+                has_preorder = True
             if m == "PLUS":
                 has_plus = True
             if m == "GIFTCARD":
                 qty = int(it.get("amount") or 1)
-                item_lines.append(f"  {idx}. 🎁 <b>{qty}x $10 Gift Card</b> — <code>{int(it['sale_price']):,} Ks</code>")
+                item_lines.append(f"  {idx}. {pre_badge}🎁 <b>{qty}x $10 Gift Card</b> — <code>{int(it['sale_price']):,} Ks</code>")
             elif m == "BLOXFRUIT":
                 wt = str(it.get("warranty_tier") or "none")
                 wt_lbl = _WARRANTY_LABELS.get(wt, wt)
                 bf_t = str(it.get("bf_title") or it.get("title_en") or f"BF-{it.get('bf_account_id') or '?'}")
                 item_lines.append(
-                    f"  {idx}. 🍎 <b>{html.escape(bf_t)}</b> ({html.escape(wt_lbl)}) — <code>{int(it['sale_price']):,} Ks</code>"
+                    f"  {idx}. {pre_badge}🍎 <b>{html.escape(bf_t)}</b> ({html.escape(wt_lbl)}) — <code>{int(it['sale_price']):,} Ks</code>"
                 )
             elif m == "BF_GAMEPASS":
                 gp_t = str(it.get("item_label") or it.get("title_en") or "BF Gamepass/Perm")
                 item_lines.append(
-                    f"  {idx}. 🎮 <b>{html.escape(gp_t)}</b> · <code>{html.escape(str(it.get('roblox_username') or ''))}</code> — <code>{int(it['sale_price']):,} Ks</code>"
+                    f"  {idx}. {pre_badge}🎮 <b>{html.escape(gp_t)}</b> · <code>{html.escape(str(it.get('roblox_username') or ''))}</code> — <code>{int(it['sale_price']):,} Ks</code>"
                 )
             else:
                 item_lines.append(
-                    f"  {idx}. <b>{html.escape(m)}</b> · <code>{html.escape(it.get('roblox_username') or '')}</code> "
+                    f"  {idx}. {pre_badge}<b>{html.escape(m)}</b> · <code>{html.escape(it.get('roblox_username') or '')}</code> "
                     f"({int(it['amount']):,} R$) — <code>{int(it['sale_price']):,} Ks</code>"
                 )
 
@@ -864,7 +872,7 @@ async def _send_ops_approval_card(
         bf_hold_exp = str(checkout_row.get("bf_hold_expires_at") or "").strip()
         hold_line = f"\n• <b>BF Hold Expires:</b> <code>{html.escape(bf_hold_exp[:19].replace('T', ' '))}</code>" if bf_hold_exp else ""
 
-        header_title = "🛒 <b>NEW MINI APP ORDER REVIEW</b>"
+        header_title = "⏳ <b>NEW MINI APP PRE-ORDER REVIEW</b>" if has_preorder else "🛒 <b>NEW MINI APP ORDER REVIEW</b>"
         card_text = (
             f"{header_title}\n"
             f"• <b>Checkout:</b> <code>{html.escape(checkout_id)}</code>\n"
@@ -1095,6 +1103,57 @@ async def _get_available_stock_map(db: aiosqlite.Connection, cfg: dict[str, str]
         else:
             out[m] = max(0, base_q - reserved[m])
     return out
+
+
+_VALID_STOCK_MODES = ("in_stock", "preorder", "out_of_stock")
+_STOCK_MODE_KEYS = {
+    "PLUS": ("stock_mode_plus", "toggle_plus_in_stock"),
+    "GROUP": ("stock_mode_gp", "toggle_gp_in_stock"),
+    "GIFTCARD": ("stock_mode_gc", "toggle_gc_available"),
+    "BF_GAMEPASS": ("stock_mode_bf_gp", ""),
+}
+
+
+def _get_configured_stock_mode(cfg: dict[str, str], method: str) -> str:
+    m_up = str(method or "PLUS").upper()
+    mode_key, legacy_key = _STOCK_MODE_KEYS.get(m_up, ("", ""))
+    raw_mode = str(cfg.get(mode_key) or "").strip().lower() if mode_key else ""
+    if raw_mode in _VALID_STOCK_MODES:
+        return raw_mode
+    if legacy_key and cfg.get(legacy_key, "1") != "1":
+        return "out_of_stock"
+    return "in_stock"
+
+
+def _resolve_stock_state(cfg: dict[str, str], method: str, avail_stock: int | None = None) -> str:
+    """Returns effective stock state: 'in_stock' | 'preorder' | 'out_of_stock'."""
+    mode = _get_configured_stock_mode(cfg, method)
+    if mode == "preorder":
+        return "preorder"
+    if mode == "out_of_stock":
+        return "out_of_stock"
+    if avail_stock is not None and avail_stock <= 0:
+        return "out_of_stock"
+    return "in_stock"
+
+
+def _resolve_eta_text(cfg: dict[str, str], method: str, stock_state: str) -> str:
+    if cfg.get("show_delivery_etas", "1") != "1":
+        return ""
+    if stock_state == "out_of_stock":
+        return ""
+    if stock_state == "preorder":
+        return str(cfg.get("eta_preorder", "1–6 h") or "").strip()
+    m_up = str(method or "PLUS").upper()
+    if m_up == "PLUS":
+        return str(cfg.get("eta_plus", "5–15 min") or "").strip()
+    if m_up == "GROUP":
+        return str(cfg.get("eta_group", "5–15 min") or "").strip()
+    if m_up == "GIFTCARD":
+        return str(cfg.get("eta_giftcard", "5–15 min") or "").strip()
+    if m_up == "BF_GAMEPASS":
+        return str(cfg.get("eta_bf_gp", "15 min–2 h") or "").strip()
+    return ""
 
 
 async def _load_active_catalog(db: aiosqlite.Connection, cfg: dict[str, str]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -1532,8 +1591,12 @@ async def miniapp_bootstrap(user: dict[str, Any] | None = Depends(get_optional_t
             avail = stock_map.get(pc["method"])
             pc["available_stock"] = avail
             pc["stock_count"] = avail
-            if avail is not None and avail <= 0:
-                pc["in_stock"] = False
+            st_state = _resolve_stock_state(cfg, pc["method"], avail)
+            pc["stock_state"] = st_state
+            pc["in_stock"] = st_state == "in_stock"
+            pc["is_preorder"] = st_state == "preorder"
+            pc["can_purchase"] = st_state in ("in_stock", "preorder")
+            pc["eta_text"] = _resolve_eta_text(cfg, pc["method"], st_state)
             products_out.append(pc)
         products = products_out
 
@@ -1723,6 +1786,9 @@ async def miniapp_bootstrap(user: dict[str, Any] | None = Depends(get_optional_t
     except ValueError:
         review_reward_mmk = 300 if rev_cb_enabled else 0
 
+    bf_gp_state = _resolve_stock_state(cfg, "BF_GAMEPASS", None)
+    bf_lim_enabled = cfg.get("bf_limited_enabled", "1") == "1"
+    show_etas = cfg.get("show_delivery_etas", "1") == "1"
     store_payload = {
         "shop_name": cfg.get("shop_name", "AShop"),
         "support_handle": support_handle,
@@ -1741,10 +1807,22 @@ async def miniapp_bootstrap(user: dict[str, Any] | None = Depends(get_optional_t
         "bshop_sync_plus_stock": cfg.get("bshop_sync_plus_stock", "1") == "1",
         "bshop_plus_available_robux": bshop_plus_avail,
         "bshop_plus_status": str(bshop_stock_snap.get("status") or ""),
+        "show_delivery_etas": show_etas,
+        "eta_plus": str(cfg.get("eta_plus", "5–15 min") or "5–15 min"),
+        "eta_group": str(cfg.get("eta_group", "5–15 min") or "5–15 min"),
+        "eta_giftcard": str(cfg.get("eta_giftcard", "5–15 min") or "5–15 min"),
+        "eta_bf_gp": str(cfg.get("eta_bf_gp", "15 min–2 h") or "15 min–2 h"),
+        "eta_preorder": str(cfg.get("eta_preorder", "1–6 h") or "1–6 h"),
         "bf_enabled": bf_enabled,
         "bf_available_count": bf_available_count,
         "bf_gp_rate_mmk": await get_bf_gp_rate_mmk(),
-        "bf_gp_count": BF_GP_TOTAL_COUNT,
+        "bf_gp_count": BF_GP_TOTAL_COUNT if bf_lim_enabled else (BF_GP_TOTAL_COUNT - 6),
+        "bf_gp_stock_state": bf_gp_state,
+        "bf_gp_eta_text": _resolve_eta_text(cfg, "BF_GAMEPASS", bf_gp_state),
+        "bf_limited_enabled": bf_lim_enabled,
+        "bf_limited_ends_at": str(cfg.get("bf_limited_ends_at", "") or "").strip(),
+        "roblox_group_ids": str(cfg.get("roblox_group_ids", "") or "").strip(),
+        "group_wait_note": str(cfg.get("group_wait_note", "Stay in our Roblox group for 15 days before payout.") or "").strip(),
         "google_client_id": os.getenv("GOOGLE_CLIENT_ID", GOOGLE_CLIENT_ID),
         "web_auth_enabled": True,
     }
@@ -1910,6 +1988,21 @@ async def create_miniapp_checkout(
     if len(bf_items_raw) > _BF_MAX_ACCOUNTS_PER_CHECKOUT:
         raise HTTPException(status_code=400, detail=f"Maximum {_BF_MAX_ACCOUNTS_PER_CHECKOUT} Blox Fruits accounts per checkout.")
 
+    bshop_plus_avail_chk: int | None = None
+    if cfg.get("bshop_sync_plus_stock", "1") == "1" and any(
+        not _is_bf_account_item(it) and not _is_bf_gp_item(it) and prod_map[it.product_id]["method"] == "PLUS"
+        for it in payload.items
+    ):
+        try:
+            b_snap = await _get_live_bshop_plus_stock()
+            if b_snap.get("available_robux") is not None:
+                bshop_plus_avail_chk = int(b_snap["available_robux"])
+        except Exception:
+            bshop_plus_avail_chk = None
+
+    bf_gp_stock_state = _resolve_stock_state(cfg, "BF_GAMEPASS", None)
+    bf_lim_enabled_chk = cfg.get("bf_limited_enabled", "1") == "1"
+
     for raw_item in payload.items:
         if _is_bf_account_item(raw_item):
             if not is_bshop_configured(require_secret=False):
@@ -1924,13 +2017,19 @@ async def create_miniapp_checkout(
             gp_id = (raw_item.gp_item_id or "").strip()
             if not gp_id and raw_item.product_id.strip().lower().startswith("bfgp-"):
                 gp_id = raw_item.product_id.strip()[5:]
-            if not get_bf_gp_item(gp_id):
+            gp_item = get_bf_gp_item(gp_id)
+            if not gp_item:
                 raise HTTPException(status_code=400, detail=f"Unknown Blox Fruits gamepass or perm fruit: {gp_id or raw_item.product_id}")
+            if gp_item.get("category") == "limited" and not bf_lim_enabled_chk:
+                raise HTTPException(status_code=409, detail="Limited items are currently closed")
+            if bf_gp_stock_state == "out_of_stock":
+                raise HTTPException(status_code=409, detail="Blox Fruits Gifting is currently out of stock")
             continue
         prod = prod_map.get(raw_item.product_id)
         if not prod:
             raise HTTPException(status_code=400, detail=f"Unknown product: {raw_item.product_id}")
-        if not prod["in_stock"]:
+        p_state = _resolve_stock_state(cfg, prod["method"], None)
+        if p_state == "out_of_stock":
             raise HTTPException(status_code=409, detail=f"{prod['title_en']} is currently out of stock")
 
     robux_item_count = sum(
@@ -2033,10 +2132,8 @@ async def create_miniapp_checkout(
             avatar_url = rblx["avatar_url"] or ""
             saved_to_record.append((roblox_user, roblox_uid, avatar_url))
 
-            unit_price = calc_bf_gp_mmk(gp_item["robux"], bf_gp_rate_mmk)
-            sale_price = unit_price * qty
+            sale_price, cost_price = calc_bf_item_prices(gp_item, qty, bf_gp_rate_mmk, bf_gp_buy_rate)
             gp_robux_total = int(gp_item["robux"]) * qty
-            cost_price = gp_robux_total * bf_gp_buy_rate
             label = format_bf_gp_order_label(gp_item, qty)
             total_mmk += sale_price
             validated_items.append({
@@ -2044,6 +2141,7 @@ async def create_miniapp_checkout(
                 "title_en": label,
                 "item_label": label,
                 "method": "BF_GAMEPASS",
+                "is_preorder": bf_gp_stock_state == "preorder",
                 "gp_item_id": gp_item["id"],
                 "gp_category": gp_item["category"],
                 "gp_icon": gp_item["icon"],
@@ -2114,10 +2212,12 @@ async def create_miniapp_checkout(
                             bonus_seen_roblox_keys.add(r_key_id)
                         _, buy_r_b = await get_method_rates("PLUS", amt)
                         cost_price = int(round((amt + bonus_r) * buy_r_b))
+        item_stock_mode = _get_configured_stock_mode(cfg, method)
         validated_items.append({
             "product_id": prod["product_id"],
             "title_en": prod["title_en"],
             "method": method,
+            "is_preorder": item_stock_mode == "preorder",
             "roblox_username": roblox_user,
             "roblox_user_id": roblox_uid,
             "avatar_url": avatar_url,
@@ -2203,9 +2303,15 @@ async def create_miniapp_checkout(
             exp_bf_holds = await _expire_user_checkouts(db, uid=uid)
 
             # Enforce soft stock reservation inside BEGIN IMMEDIATE so concurrent buyers cannot oversell last stock
+            # Methods explicitly set to 'preorder' bypass stock exhaustion checks.
             avail_map = await _get_available_stock_map(db, cfg)
+            if bshop_plus_avail_chk is not None:
+                local_plus_av = avail_map.get("PLUS")
+                avail_map["PLUS"] = int(bshop_plus_avail_chk) if local_plus_av is None else min(int(local_plus_av), int(bshop_plus_avail_chk))
             for m_key, req_q in requested_qty_by_method.items():
                 if req_q <= 0:
+                    continue
+                if _get_configured_stock_mode(cfg, m_key) == "preorder":
                     continue
                 avail_q = avail_map.get(m_key)
                 if avail_q is not None and req_q > avail_q:
@@ -3694,7 +3800,14 @@ def _evaluate_order_permissions(
     if now.tzinfo is None:
         now = now.replace(tzinfo=MMT_TZ)
 
-    if kind == "CHECKOUT":
+    if kind in ("CHECKOUT", "TOPUP", "SUPPORT"):
+        if kind in ("TOPUP", "SUPPORT"):
+            return {
+                "is_archived": False,
+                "can_review": False,
+                "can_chat": True,
+                "can_send_dm_receipt": False,
+            }
         is_active = st in ACTIVE_ORDER_STATUSES
         ts = _parse_order_dt(created_at)
         age_days = (now - ts).total_seconds() / 86400.0 if ts else 9999.0
@@ -3767,6 +3880,57 @@ async def _load_order_access(
     """
     norm = _normalize_ref_id(raw_id)
     admin_ok = bool(is_admin(uid, uid))
+
+    if norm.startswith("TOP-"):
+        t_row = await (
+            await db.execute(
+                """
+                SELECT topup_id, tg_user_id, tg_username, tg_full_name, status, amount_mmk, created_at
+                FROM wallet_topups WHERE UPPER(topup_id) = ? LIMIT 1
+                """,
+                (norm,),
+            )
+        ).fetchone()
+        if not t_row:
+            raise HTTPException(status_code=404, detail="Top-up not found")
+        owner_uid = int(t_row[1] or 0)
+        is_owner = owner_uid == uid
+        if not is_owner and not admin_ok:
+            raise HTTPException(status_code=404, detail="Top-up not found")
+        return "TOPUP", {
+            "ref_id": t_row[0],
+            "checkout_id": t_row[0],
+            "owner_uid": owner_uid,
+            "owner_username": t_row[2] or "",
+            "owner_full_name": t_row[3] or "",
+            "status": t_row[4] or "PENDING_REVIEW",
+            "total_mmk": int(t_row[5] or 0),
+            "created_at": t_row[6] or "",
+        }, is_owner
+
+    if norm == "SUPPORT" or norm.startswith("SUPPORT-"):
+        if norm == "SUPPORT":
+            owner_uid = uid
+            canon = f"SUPPORT-{uid}"
+        else:
+            try:
+                owner_uid = int(norm.split("-", 1)[1])
+            except ValueError:
+                raise HTTPException(status_code=404, detail="Support thread not found")
+            canon = f"SUPPORT-{owner_uid}"
+        is_owner = owner_uid == uid
+        if not is_owner and not admin_ok:
+            raise HTTPException(status_code=404, detail="Support thread not found")
+        return "SUPPORT", {
+            "ref_id": canon,
+            "checkout_id": canon,
+            "owner_uid": owner_uid,
+            "owner_username": uname if is_owner else "",
+            "owner_full_name": "" if not is_owner else uname,
+            "status": "OPEN",
+            "total_mmk": 0,
+            "created_at": now_mmt_iso(),
+        }, is_owner
 
     if norm.startswith("CHK-"):
         cur = await db.execute(
@@ -6608,8 +6772,22 @@ async def list_bf_gamepasses(
     rl_key = _rl_subject_key(user, request)
     if not rate_limiter.check(rl_key, "bf_gamepasses", limit=60, window_sec=60):
         raise HTTPException(status_code=429, detail="Too many requests")
+    async with open_db() as db:
+        cfg = dict(await (await db.execute("SELECT key, value FROM bot_config")).fetchall())
     rate = await get_bf_gp_rate_mmk()
-    return build_bf_gp_catalog(rate)
+    cat = build_bf_gp_catalog(rate)
+    lim_enabled = cfg.get("bf_limited_enabled", "1") == "1"
+    lim_ends_at = str(cfg.get("bf_limited_ends_at", "") or "").strip()
+    bf_state = _resolve_stock_state(cfg, "BF_GAMEPASS", None)
+    if not lim_enabled:
+        cat["limited_items"] = []
+        cat["counts"]["limited"] = 0
+        cat["counts"]["total"] = cat["counts"]["gamepasses"] + cat["counts"]["perm_fruits"]
+    cat["stock_state"] = bf_state
+    cat["eta_text"] = _resolve_eta_text(cfg, "BF_GAMEPASS", bf_state)
+    cat["limited_enabled"] = lim_enabled
+    cat["limited_ends_at"] = lim_ends_at
+    return cat
 
 
 @router.get("/blox-fruits/accounts/{account_id}")
@@ -6967,10 +7145,25 @@ class AdminControlsRequest(BaseModel):
     plus_in_stock: bool | None = None
     gp_in_stock: bool | None = None
     gc_in_stock: bool | None = None
+    stock_mode_plus: str | None = None
+    stock_mode_gp: str | None = None
+    stock_mode_gc: str | None = None
+    stock_mode_bf_gp: str | None = None
     stock_qty_plus: int | None = None
     stock_qty_gp: int | None = None
     stock_qty_gc: int | None = None
     bshop_sync_plus_stock: bool | None = None
+    show_delivery_etas: bool | None = None
+    eta_plus: str | None = None
+    eta_group: str | None = None
+    eta_giftcard: str | None = None
+    eta_bf_gp: str | None = None
+    eta_preorder: str | None = None
+    bf_gp_rate_mmk: int | None = None
+    bf_limited_enabled: bool | None = None
+    bf_limited_ends_at: str | None = None
+    roblox_group_ids: str | None = None
+    group_wait_note: str | None = None
     first_app_bonus_enabled: bool | None = None
     first_app_bonus_pct: int | None = None
     referral_enabled: bool | None = None
@@ -7014,10 +7207,25 @@ def _serialize_admin_controls(cfg: dict[str, str]) -> dict[str, Any]:
         "plus_in_stock": cfg.get("toggle_plus_in_stock", "1") == "1",
         "gp_in_stock": cfg.get("toggle_gp_in_stock", "1") == "1",
         "gc_in_stock": cfg.get("toggle_gc_available", "1") == "1",
+        "stock_mode_plus": _get_configured_stock_mode(cfg, "PLUS"),
+        "stock_mode_gp": _get_configured_stock_mode(cfg, "GROUP"),
+        "stock_mode_gc": _get_configured_stock_mode(cfg, "GIFTCARD"),
+        "stock_mode_bf_gp": _get_configured_stock_mode(cfg, "BF_GAMEPASS"),
         "stock_qty_plus": _int_val("stock_qty_plus", -1),
         "stock_qty_gp": _int_val("stock_qty_gp", -1),
         "stock_qty_gc": _int_val("stock_qty_gc", -1),
         "bshop_sync_plus_stock": cfg.get("bshop_sync_plus_stock", "1") == "1",
+        "show_delivery_etas": cfg.get("show_delivery_etas", "1") == "1",
+        "eta_plus": str(cfg.get("eta_plus", "5–15 min") or "5–15 min"),
+        "eta_group": str(cfg.get("eta_group", "5–15 min") or "5–15 min"),
+        "eta_giftcard": str(cfg.get("eta_giftcard", "5–15 min") or "5–15 min"),
+        "eta_bf_gp": str(cfg.get("eta_bf_gp", "15 min–2 h") or "15 min–2 h"),
+        "eta_preorder": str(cfg.get("eta_preorder", "1–6 h") or "1–6 h"),
+        "bf_gp_rate_mmk": _int_val("bf_gp_rate_mmk", 35),
+        "bf_limited_enabled": cfg.get("bf_limited_enabled", "1") == "1",
+        "bf_limited_ends_at": str(cfg.get("bf_limited_ends_at", "") or "").strip(),
+        "roblox_group_ids": str(cfg.get("roblox_group_ids", "") or "").strip(),
+        "group_wait_note": str(cfg.get("group_wait_note", "Stay in our Roblox group for 15 days before payout.") or "").strip(),
         "first_app_bonus_enabled": cfg.get("toggle_app_first_bonus", "1") == "1",
         "first_app_bonus_pct": _int_val("app_first_bonus_pct", 5),
         "referral_enabled": cfg.get("toggle_referral_reward", "1") == "1",
@@ -7084,6 +7292,12 @@ async def admin_panel_overview(
                 ver_obj = json.loads(r[9] or "{}")
             except Exception:
                 ver_obj = {}
+            rc_rows = await (
+                await db.execute(
+                    "SELECT id FROM miniapp_receipts WHERE checkout_id = ? AND is_active = 1 ORDER BY id ASC",
+                    (r[0],),
+                )
+            ).fetchall()
             pending_checkouts.append({
                 "checkout_id": r[0],
                 "tg_user_id": int(r[1] or 0),
@@ -7093,6 +7307,8 @@ async def admin_panel_overview(
                 "wallet_used_mmk": int(r[6] or 0),
                 "paid_to": r[7] or "FRIEND",
                 "items": it_list,
+                "is_preorder": any(bool(it.get("is_preorder")) for it in it_list),
+                "receipt_ids": [int(rr[0]) for rr in rc_rows],
                 "warnings": list(ver_obj.get("warnings") or []),
                 "detected_total_mmk": int(ver_obj.get("detected_total_mmk") or 0),
                 "created_at": r[10] or "",
@@ -7102,7 +7318,8 @@ async def admin_panel_overview(
             await db.execute(
                 """
                 SELECT topup_id, tg_user_id, tg_username, tg_full_name, amount_mmk,
-                       paid_to, verification_json, created_at
+                       paid_to, verification_json, created_at,
+                       COALESCE(receipt_file_id, ''), COALESCE(local_staging_path, '')
                 FROM wallet_topups
                 WHERE status = 'PENDING_REVIEW'
                 ORDER BY created_at DESC LIMIT 30
@@ -7115,12 +7332,14 @@ async def admin_panel_overview(
                 vo = json.loads(r[6] or "{}")
             except Exception:
                 vo = {}
+            has_rc = bool((r[8] and r[8] != "staged") or r[9])
             pending_topups.append({
                 "topup_id": r[0],
                 "tg_user_id": int(r[1] or 0),
                 "buyer": r[2] or r[3] or str(r[1]),
                 "amount_mmk": int(r[4] or 0),
                 "paid_to": r[5] or "FRIEND",
+                "has_receipt": has_rc,
                 "warnings": list(vo.get("warnings") or []),
                 "detected_mmk": int(vo.get("resolved_amount_mmk") or 0),
                 "created_at": r[7] or "",
@@ -7131,7 +7350,7 @@ async def admin_panel_overview(
                 """
                 SELECT ref_id, customer, roblox_user, robux_amount, sale_price,
                        status, method, source, start_time, COALESCE(supplier_status, ''),
-                       COALESCE(item_label, ''), COALESCE(bonus_robux, 0)
+                       COALESCE(item_label, ''), COALESCE(bonus_robux, 0), COALESCE(promo_tag, '')
                 FROM orders
                 WHERE status IN ('PENDING', 'PARTIAL', 'ON_HOLD')
                 ORDER BY start_time DESC LIMIT 40
@@ -7152,9 +7371,17 @@ async def admin_panel_overview(
                 "supplier_status": r[9] or "",
                 "item_label": r[10] or "",
                 "bonus_robux": int(r[11] or 0),
+                "is_preorder": ("PREORDER" in str(r[12] or "").upper()) or ("[PRE-ORDER]" in str(r[10] or "").upper()),
             }
             for r in ord_rows
         ]
+
+        unr_chat_row = await (
+            await db.execute(
+                "SELECT COUNT(DISTINCT UPPER(ref_id)) FROM support_messages WHERE sender_role = 'buyer' AND COALESCE(read_by_admin, 0) = 0"
+            )
+        ).fetchone()
+        unread_chats_count = int(unr_chat_row[0] or 0) if unr_chat_row else 0
 
     bshop_snap = await _get_live_bshop_plus_stock(force=True)
     return {
@@ -7164,6 +7391,7 @@ async def admin_panel_overview(
             "pending_topups": len(pending_topups),
             "pending_orders": sum(1 for o in pending_orders if o["status"] in ("PENDING", "PARTIAL")),
             "on_hold_orders": sum(1 for o in pending_orders if o["status"] == "ON_HOLD"),
+            "unread_chats": unread_chats_count,
         },
         "bshop": {
             "configured": bool(bshop_snap.get("configured")),
@@ -7235,10 +7463,27 @@ async def admin_update_controls(
         updates.append(("default_payment_collector", col))
     if body.plus_in_stock is not None:
         updates.append(("toggle_plus_in_stock", "1" if body.plus_in_stock else "0"))
+        updates.append(("stock_mode_plus", "in_stock" if body.plus_in_stock else "out_of_stock"))
     if body.gp_in_stock is not None:
         updates.append(("toggle_gp_in_stock", "1" if body.gp_in_stock else "0"))
+        updates.append(("stock_mode_gp", "in_stock" if body.gp_in_stock else "out_of_stock"))
     if body.gc_in_stock is not None:
         updates.append(("toggle_gc_available", "1" if body.gc_in_stock else "0"))
+        updates.append(("stock_mode_gc", "in_stock" if body.gc_in_stock else "out_of_stock"))
+    for fld, m_key in (
+        (body.stock_mode_plus, "PLUS"),
+        (body.stock_mode_gp, "GROUP"),
+        (body.stock_mode_gc, "GIFTCARD"),
+        (body.stock_mode_bf_gp, "BF_GAMEPASS"),
+    ):
+        if fld is not None:
+            norm_m = fld.strip().lower()
+            if norm_m not in _VALID_STOCK_MODES:
+                raise HTTPException(status_code=400, detail=f"Invalid stock mode: {fld}")
+            mode_k, leg_k = _STOCK_MODE_KEYS[m_key]
+            updates.append((mode_k, norm_m))
+            if leg_k:
+                updates.append((leg_k, "0" if norm_m == "out_of_stock" else "1"))
     if body.stock_qty_plus is not None:
         q = max(-1, min(10_000_000, int(body.stock_qty_plus)))
         updates.append(("stock_qty_plus", str(q)))
@@ -7263,6 +7508,30 @@ async def admin_update_controls(
     if body.bshop_sync_plus_stock is not None:
         updates.append(("bshop_sync_plus_stock", "1" if body.bshop_sync_plus_stock else "0"))
         _bshop_stock_cache = None
+    if body.show_delivery_etas is not None:
+        updates.append(("show_delivery_etas", "1" if body.show_delivery_etas else "0"))
+    for k_eta, v_eta in (
+        ("eta_plus", body.eta_plus),
+        ("eta_group", body.eta_group),
+        ("eta_giftcard", body.eta_giftcard),
+        ("eta_bf_gp", body.eta_bf_gp),
+        ("eta_preorder", body.eta_preorder),
+    ):
+        if v_eta is not None:
+            updates.append((k_eta, v_eta.strip()[:40]))
+    if body.bf_gp_rate_mmk is not None and 1 <= body.bf_gp_rate_mmk <= 500:
+        updates.append(("bf_gp_rate_mmk", str(int(body.bf_gp_rate_mmk))))
+    if body.bf_limited_enabled is not None:
+        updates.append(("bf_limited_enabled", "1" if body.bf_limited_enabled else "0"))
+    if body.bf_limited_ends_at is not None:
+        updates.append(("bf_limited_ends_at", body.bf_limited_ends_at.strip()[:40]))
+    if body.roblox_group_ids is not None:
+        clean_gids = ",".join(
+            g.strip() for g in body.roblox_group_ids.split(",") if g.strip().isdigit()
+        )
+        updates.append(("roblox_group_ids", clean_gids[:200]))
+    if body.group_wait_note is not None:
+        updates.append(("group_wait_note", body.group_wait_note.strip()[:200]))
     if body.first_app_bonus_enabled is not None:
         updates.append(("toggle_app_first_bonus", "1" if body.first_app_bonus_enabled else "0"))
     if body.first_app_bonus_pct is not None:
@@ -7293,4 +7562,287 @@ async def admin_update_controls(
 
     _store_meta_cache = None
     return {"ok": True, "controls": _serialize_admin_controls(cfg)}
+
+
+async def _load_receipt_image_bytes(local_path: str, tg_file_id: str) -> bytes | None:
+    lp = (local_path or "").strip()
+    if lp and os.path.isfile(lp):
+        try:
+            with open(lp, "rb") as f:
+                data = f.read(10 * 1024 * 1024 + 1)
+            if len(data) <= 10 * 1024 * 1024 and data:
+                return data
+        except Exception:
+            pass
+    fid = (tg_file_id or "").strip()
+    if fid and fid != "staged":
+        data = await _fetch_tg_file_bytes(fid)
+        if data and len(data) <= 10 * 1024 * 1024:
+            return data
+    return None
+
+
+@router.get("/admin/receipts/{receipt_id}/image")
+async def admin_get_checkout_receipt_image(
+    receipt_id: int,
+    user: dict[str, Any] = Depends(get_current_tg_user),
+) -> Response:
+    _require_admin_user(user)
+    async with open_db() as db:
+        row = await (
+            await db.execute(
+                "SELECT COALESCE(local_staging_path, ''), COALESCE(tg_file_id, '') FROM miniapp_receipts WHERE id = ? LIMIT 1",
+                (int(receipt_id),),
+            )
+        ).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Receipt not found")
+    img_bytes = await _load_receipt_image_bytes(row[0], row[1])
+    if not img_bytes:
+        raise HTTPException(status_code=404, detail="Receipt image unavailable")
+    return Response(
+        content=img_bytes,
+        media_type="image/jpeg",
+        headers={"Cache-Control": "private, max-age=300"},
+    )
+
+
+@router.get("/admin/topups/{topup_id}/image")
+async def admin_get_topup_receipt_image(
+    topup_id: str,
+    user: dict[str, Any] = Depends(get_current_tg_user),
+) -> Response:
+    _require_admin_user(user)
+    async with open_db() as db:
+        row = await (
+            await db.execute(
+                "SELECT COALESCE(local_staging_path, ''), COALESCE(receipt_file_id, '') FROM wallet_topups WHERE UPPER(topup_id) = ? LIMIT 1",
+                (topup_id.strip().upper(),),
+            )
+        ).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Top-up not found")
+    img_bytes = await _load_receipt_image_bytes(row[0], row[1])
+    if not img_bytes:
+        raise HTTPException(status_code=404, detail="Top-up receipt image unavailable")
+    return Response(
+        content=img_bytes,
+        media_type="image/jpeg",
+        headers={"Cache-Control": "private, max-age=300"},
+    )
+
+
+@router.get("/admin/metrics")
+async def admin_ops_metrics(
+    user: dict[str, Any] = Depends(get_current_tg_user),
+) -> dict[str, Any]:
+    _require_admin_user(user)
+    now_dt = now_mmt()
+    day_keys = [(now_dt - datetime.timedelta(days=i)).strftime("%Y-%m-%d") for i in range(6, -1, -1)]
+    today_key = day_keys[-1]
+    start_7d = day_keys[0]
+
+    async with open_db() as db:
+        daily_rows = await (
+            await db.execute(
+                """
+                SELECT substr(COALESCE(end_time, start_time), 1, 10) AS d,
+                       COUNT(*),
+                       COALESCE(SUM(sale_price), 0),
+                       COALESCE(SUM(sale_price - cost_price), 0),
+                       COALESCE(SUM(CASE WHEN COALESCE(method, 'PLUS') NOT IN ('GIFTCARD', 'BLOXFRUIT', 'BF_GAMEPASS') THEN robux_amount ELSE 0 END), 0)
+                FROM orders
+                WHERE status = 'COMPLETED'
+                  AND substr(COALESCE(end_time, start_time), 1, 10) >= ?
+                GROUP BY d
+                """,
+                (start_7d,),
+            )
+        ).fetchall()
+        daily_map = {
+            str(r[0]): {
+                "date": str(r[0]),
+                "orders_count": int(r[1] or 0),
+                "sales_mmk": int(r[2] or 0),
+                "profit_mmk": int(r[3] or 0),
+                "robux_sold": int(r[4] or 0),
+            }
+            for r in daily_rows
+        }
+        daily_breakdown = [
+            daily_map.get(dk, {"date": dk, "orders_count": 0, "sales_mmk": 0, "profit_mmk": 0, "robux_sold": 0})
+            for dk in day_keys
+        ]
+        today_m = daily_breakdown[-1]
+        new_today_r = await (
+            await db.execute(
+                "SELECT COUNT(*) FROM customers WHERE substr(COALESCE(first_order_at, ''), 1, 10) = ?",
+                (today_key,),
+            )
+        ).fetchone()
+        new_7d_r = await (
+            await db.execute(
+                "SELECT COUNT(*) FROM customers WHERE substr(COALESCE(first_order_at, ''), 1, 10) >= ?",
+                (start_7d,),
+            )
+        ).fetchone()
+        ha_rows = await (
+            await db.execute(
+                """
+                SELECT TRIM(heard_about) AS src, COUNT(*) AS cnt
+                FROM customers
+                WHERE COALESCE(TRIM(heard_about), '') != ''
+                GROUP BY src
+                ORDER BY cnt DESC
+                LIMIT 6
+                """
+            )
+        ).fetchall()
+        chk_c = int((await (await db.execute("SELECT COUNT(*) FROM miniapp_checkouts WHERE status = 'PENDING_REVIEW'")).fetchone())[0] or 0)
+        top_c = int((await (await db.execute("SELECT COUNT(*) FROM wallet_topups WHERE status = 'PENDING_REVIEW'")).fetchone())[0] or 0)
+        ord_c = int((await (await db.execute("SELECT COUNT(*) FROM orders WHERE status IN ('PENDING', 'PARTIAL')")).fetchone())[0] or 0)
+        unr_c = int((await (await db.execute("SELECT COUNT(DISTINCT UPPER(ref_id)) FROM support_messages WHERE sender_role = 'buyer' AND COALESCE(read_by_admin, 0) = 0")).fetchone())[0] or 0)
+
+    return {
+        "today": {**today_m, "new_users": int(new_today_r[0] or 0) if new_today_r else 0},
+        "last_7d": {
+            "orders_count": sum(d["orders_count"] for d in daily_breakdown),
+            "sales_mmk": sum(d["sales_mmk"] for d in daily_breakdown),
+            "profit_mmk": sum(d["profit_mmk"] for d in daily_breakdown),
+            "robux_sold": sum(d["robux_sold"] for d in daily_breakdown),
+            "new_users": int(new_7d_r[0] or 0) if new_7d_r else 0,
+        },
+        "daily_breakdown": daily_breakdown,
+        "pending_counts": {
+            "approvals_checkouts": chk_c,
+            "approvals_topups": top_c,
+            "pending_orders": ord_c,
+            "unread_chats": unr_c,
+        },
+        "heard_about_top": [{"source": str(r[0]), "count": int(r[1] or 0)} for r in ha_rows],
+    }
+
+
+@router.get("/admin/customers")
+async def admin_search_customers(
+    q: str = Query(default="", max_length=80),
+    user: dict[str, Any] = Depends(get_current_tg_user),
+) -> dict[str, Any]:
+    _require_admin_user(user)
+    clean_q = q.strip().lstrip("@")
+    async with open_db() as db:
+        if not clean_q:
+            rows = await (
+                await db.execute(
+                    """
+                    SELECT tg_user_id, COALESCE(full_name, ''), COALESCE(username, ''),
+                           COALESCE(wallet_balance_mmk, 0), COALESCE(total_orders, 0),
+                           COALESCE(total_spent_mmk, 0), COALESCE(referral_code, ''),
+                           COALESCE(heard_about, ''), COALESCE(first_order_at, '')
+                    FROM customers
+                    ORDER BY total_spent_mmk DESC, tg_user_id DESC
+                    LIMIT 20
+                    """
+                )
+            ).fetchall()
+        else:
+            like = f"%{clean_q}%"
+            uid_exact = int(clean_q) if clean_q.isdigit() else -1
+            rows = await (
+                await db.execute(
+                    """
+                    SELECT DISTINCT c.tg_user_id, COALESCE(c.full_name, ''), COALESCE(c.username, ''),
+                           COALESCE(c.wallet_balance_mmk, 0), COALESCE(c.total_orders, 0),
+                           COALESCE(c.total_spent_mmk, 0), COALESCE(c.referral_code, ''),
+                           COALESCE(c.heard_about, ''), COALESCE(c.first_order_at, '')
+                    FROM customers c
+                    LEFT JOIN miniapp_saved_roblox s ON s.tg_user_id = c.tg_user_id
+                    WHERE c.tg_user_id = ?
+                       OR LOWER(COALESCE(c.username, '')) LIKE LOWER(?)
+                       OR LOWER(COALESCE(c.full_name, '')) LIKE LOWER(?)
+                       OR LOWER(COALESCE(c.custom_display_name, '')) LIKE LOWER(?)
+                       OR LOWER(COALESCE(s.roblox_username, '')) LIKE LOWER(?)
+                    ORDER BY c.total_spent_mmk DESC
+                    LIMIT 20
+                    """,
+                    (uid_exact, like, like, like, like),
+                )
+            ).fetchall()
+
+        results = []
+        for r in rows:
+            cuid = int(r[0])
+            ref_cnt_r = await (
+                await db.execute("SELECT COUNT(*) FROM customers WHERE referred_by = ?", (cuid,))
+            ).fetchone()
+            ord_rows = await (
+                await db.execute(
+                    """
+                    SELECT ref_id, status, method, sale_price, robux_amount, COALESCE(start_time, '')
+                    FROM orders
+                    WHERE customer_chat_id = ?
+                    ORDER BY start_time DESC LIMIT 5
+                    """,
+                    (cuid,),
+                )
+            ).fetchall()
+            results.append({
+                "tg_user_id": cuid,
+                "full_name": r[1] or "",
+                "tg_username": r[2] or "",
+                "wallet_balance_mmk": int(r[3] or 0),
+                "total_orders": int(r[4] or 0),
+                "total_spent_mmk": int(r[5] or 0),
+                "referral_code": r[6] or "",
+                "referral_count": int(ref_cnt_r[0] or 0) if ref_cnt_r else 0,
+                "heard_about": r[7] or "",
+                "member_since": r[8] or "",
+                "recent_orders": [
+                    {
+                        "ref_id": o[0],
+                        "status": o[1],
+                        "method": o[2] or "PLUS",
+                        "sale_price": int(o[3] or 0),
+                        "robux_amount": int(o[4] or 0),
+                        "start_time": o[5] or "",
+                    }
+                    for o in ord_rows
+                ],
+            })
+    return {"customers": results}
+
+
+@router.post("/admin/backup")
+async def admin_trigger_backup(
+    request: Request,
+    user: dict[str, Any] = Depends(get_current_tg_user),
+) -> dict[str, Any]:
+    verify_csrf_origin(request, allow_missing=True)
+    _require_admin_user(user)
+    bot = get_telegram_bot()
+    if bot is None:
+        raise HTTPException(status_code=503, detail="Telegram bot is not ready")
+    target_gid = await get_backup_chat_id() or ADMIN_USER_ID
+    if not target_gid:
+        raise HTTPException(status_code=400, detail="No backup group configured")
+    backup_path, size_bytes = await create_online_db_backup()
+    try:
+        keep_n = max(1, int(await get_config("auto_backup_keep_count", "14") or 14))
+        prune_old_backups(os.path.dirname(backup_path), keep_count=keep_n)
+        ts_lbl = now_mmt().strftime("%Y-%m-%d %H:%M:%S MMT")
+        with open(backup_path, "rb") as f:
+            await bot.send_document(
+                chat_id=target_gid,
+                document=f,
+                filename=os.path.basename(backup_path),
+                caption=(
+                    f"🗄️ <b>AShop Database Backup (Manual App Trigger)</b>\n"
+                    f"🕒 Time: <code>{ts_lbl}</code>\n"
+                    f"📦 Size: <code>{size_bytes / 1024:.1f} KB</code>"
+                ),
+                parse_mode="HTML",
+            )
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Backup send failed: {exc}")
+    return {"ok": True, "group_id": int(target_gid), "size_kb": round(size_bytes / 1024, 1)}
 
