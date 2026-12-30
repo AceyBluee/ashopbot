@@ -79,6 +79,7 @@ from config_db import (
     add_user_notification,
     adjust_method_stock_qty,
     normalize_stock_units,
+    resolve_stock_bucket,
     notify_store_meta_changed,
     remove_staged_file,
     BOT_LINK,
@@ -2720,21 +2721,21 @@ async def close_partial_order_with_refund(
                 if not clean_ref.startswith("#"):
                     clean_ref = f"#{clean_ref}"
                 cur = await db.execute(
-                    "SELECT ref_id, customer, roblox_user, robux_amount, sale_price, cost_price, start_time, duration_seconds, status, COALESCE(method, 'PLUS'), customer_chat_id, customer_bconn_id, COALESCE(delivered_robux, 0), first_done_time, COALESCE(paused_seconds, 0), paused_at "
+                    "SELECT ref_id, customer, roblox_user, robux_amount, sale_price, cost_price, start_time, duration_seconds, status, COALESCE(method, 'PLUS'), customer_chat_id, customer_bconn_id, COALESCE(delivered_robux, 0), first_done_time, COALESCE(paused_seconds, 0), paused_at, COALESCE(item_label, '') "
                     "FROM orders WHERE UPPER(ref_id) = UPPER(?) OR UPPER(ref_id) = UPPER(?)",
                     (clean_ref, ref_id.strip())
                 )
                 order = await cur.fetchone()
             elif target_chat_id:
                 cur = await db.execute(
-                    "SELECT ref_id, customer, roblox_user, robux_amount, sale_price, cost_price, start_time, duration_seconds, status, COALESCE(method, 'PLUS'), customer_chat_id, customer_bconn_id, COALESCE(delivered_robux, 0), first_done_time, COALESCE(paused_seconds, 0), paused_at "
+                    "SELECT ref_id, customer, roblox_user, robux_amount, sale_price, cost_price, start_time, duration_seconds, status, COALESCE(method, 'PLUS'), customer_chat_id, customer_bconn_id, COALESCE(delivered_robux, 0), first_done_time, COALESCE(paused_seconds, 0), paused_at, COALESCE(item_label, '') "
                     "FROM orders WHERE customer_chat_id = ? AND status IN ('PARTIAL', 'PENDING') ORDER BY start_time DESC LIMIT 1",
                     (target_chat_id,)
                 )
                 order = await cur.fetchone()
             else:
                 cur = await db.execute(
-                    "SELECT ref_id, customer, roblox_user, robux_amount, sale_price, cost_price, start_time, duration_seconds, status, COALESCE(method, 'PLUS'), customer_chat_id, customer_bconn_id, COALESCE(delivered_robux, 0), first_done_time, COALESCE(paused_seconds, 0), paused_at "
+                    "SELECT ref_id, customer, roblox_user, robux_amount, sale_price, cost_price, start_time, duration_seconds, status, COALESCE(method, 'PLUS'), customer_chat_id, customer_bconn_id, COALESCE(delivered_robux, 0), first_done_time, COALESCE(paused_seconds, 0), paused_at, COALESCE(item_label, '') "
                     "FROM orders WHERE status = 'PARTIAL' ORDER BY start_time DESC LIMIT 1"
                 )
                 order = await cur.fetchone()
@@ -2746,7 +2747,7 @@ async def close_partial_order_with_refund(
             (
                 o_ref, o_cust, o_rblx, orig_rbx, orig_sale, orig_cost,
                 st_time, dur_sec, o_status, o_method, db_chat_id, db_bconn_id,
-                deliv_rbx, first_done_iso, p_secs, p_at
+                deliv_rbx, first_done_iso, p_secs, p_at, o_item_lbl
             ) = order
 
             if o_status == "COMPLETED":
@@ -2785,9 +2786,10 @@ async def close_partial_order_with_refund(
                 await db.rollback()
                 return False, f"❌ Order <code>{html.escape(o_ref)}</code> status already changed."
             # Auto-restock undelivered remainder when finite stock is configured
-            restock_units = normalize_stock_units(o_method, rem_rbx)
+            o_bucket = resolve_stock_bucket(o_method, item_label=o_item_lbl, robux_amount=int(orig_rbx or 0))
+            restock_units = normalize_stock_units(o_bucket, rem_rbx)
             if restock_units > 0:
-                await adjust_method_stock_qty(db, o_method, +restock_units)
+                await adjust_method_stock_qty(db, o_bucket, +restock_units)
             if db_chat_id and int(db_chat_id) > 0:
                 await add_user_notification(
                     int(db_chat_id), "ORDER_PARTIAL", o_ref,
@@ -7871,7 +7873,7 @@ async def delete_order_by_ref(ref_arg: str, actor_id: int = 0, source_tag: str =
                 """
                 SELECT ref_id, status, COALESCE(method, 'PLUS'), robux_amount, sale_price, cost_price,
                        COALESCE(paid_to, 'ME'), COALESCE(own_stock, 0), COALESCE(customer_chat_id, 0),
-                       COALESCE(delivered_robux, 0)
+                       COALESCE(delivered_robux, 0), COALESCE(item_label, '')
                 FROM orders
                 WHERE UPPER(ref_id) = UPPER(?) OR UPPER(ref_id) = UPPER(?)
                 LIMIT 1
@@ -7881,19 +7883,20 @@ async def delete_order_by_ref(ref_arg: str, actor_id: int = 0, source_tag: str =
             if not row:
                 await db.rollback()
                 return False, f"❌ Order <code>{html.escape(norm_ref)}</code> not found."
-            o_ref, o_stat, o_meth, o_rbx, o_sale, o_cost, o_paid, o_own, o_cid, o_deliv = row
+            o_ref, o_stat, o_meth, o_rbx, o_sale, o_cost, o_paid, o_own, o_cid, o_deliv, o_item_lbl = row
             cur = await db.execute("DELETE FROM orders WHERE ref_id = ?", (o_ref,))
             if cur.rowcount != 1:
                 await db.rollback()
                 return False, f"❌ Could not delete <code>{html.escape(o_ref)}</code>."
             # Auto-restock finite inventory when deleting an unfulfilled order
             if str(o_stat or "").upper() in ("PENDING", "PARTIAL", "ON_HOLD"):
+                o_bucket = resolve_stock_bucket(o_meth, item_label=o_item_lbl, robux_amount=int(o_rbx or 0))
                 if str(o_meth or "").upper() == "GIFTCARD":
-                    restock_u = normalize_stock_units("GIFTCARD", int(o_rbx or 0))
+                    restock_u = normalize_stock_units(o_bucket, int(o_rbx or 0))
                 else:
                     restock_u = max(0, int(o_rbx or 0) - int(o_deliv or 0))
                 if restock_u > 0:
-                    await adjust_method_stock_qty(db, o_meth, +restock_u)
+                    await adjust_method_stock_qty(db, o_bucket, +restock_u)
             # Reverse running partner balance delta if ledger tracking is enabled
             if await is_feature_enabled("toggle_partner_ledger", default="1"):
                 if o_paid == "FRIEND":
@@ -8580,7 +8583,7 @@ async def build_command_directory_text() -> str:
         "• <code>/enhance</code> (or <code>.enhance</code>) — Reply to a blurry photo to upscale &amp; sharpen + unlock QR\n"
         "• <code>/setvouchpost</code> | <code>/setvouchcount 400</code> — Link review thread &amp; set count\n"
         "• <code>/setkpayphone &lt;friend|me&gt; &lt;phone&gt;</code> | <code>/setkpayqr &lt;friend|me&gt;</code> — Mini App KPay phone &amp; QR\n"
-        "• <code>/setstock &lt;plus|gp|gc&gt; &lt;on|off|unlimited|NUMBER&gt;</code> | <code>/setbfmarkup &lt;mmk&gt;</code> | <code>/setminiapp &lt;url|off&gt;</code>\n"
+        "• <code>/setstock &lt;plus|gp|gc500|gc1000&gt; &lt;on|off|preorder|unlimited|NUMBER&gt;</code> | <code>/setbfmarkup &lt;mmk&gt;</code> | <code>/setminiapp &lt;url|off&gt;</code>\n"
         "• <code>/autobackup [on|off|hours N|keep N|now]</code> — Automated WAL-safe DB backups\n"
         "• <code>/setrate 59 58 57 [cost]</code> | <code>/setplus 49</code> | <code>/setgp 46 36</code> | <code>/setgc 58000 50000</code>\n"
         "• <code>/post</code> | <code>/buttons</code> | <code>/emoji</code> | <code>/export</code> | <code>/backup</code>"
@@ -9287,6 +9290,7 @@ async def render_admin_settings(target, is_edit=False):
     t_maint = "🟢" if await get_config('toggle_maintenance', '0') == '1' else "🔴"
     t_tiered = "🟢" if await get_config('toggle_plus_tiered', '1') == '1' else "🔴"
     t_gc = "🟢" if await get_config('toggle_gc_available', '1') == '1' else "🔴"
+    t_gc500 = "🟢" if await get_config('toggle_gc_500_available', '1') == '1' else "🔴"
     t_ledger = "🟢" if await get_config('toggle_partner_ledger', '1') == '1' else "🔴"
     t_own_stock = "🟢" if await get_config('toggle_own_stock', '0') == '1' else "🔴"
     t_noti = "🟢" if await get_config('toggle_noti_alerts', '1') == '1' else "🔴"
@@ -9312,6 +9316,8 @@ async def render_admin_settings(target, is_edit=False):
     gp_buy = await get_config('gp_buy_rate', '36')
     gc_sell = await get_config('gc_10_sell', '58000')
     gc_buy = await get_config('gc_10_buy', '50000')
+    gc500_sell = await get_config('gc_500_sell', '35000')
+    gc500_buy = await get_config('gc_500_buy', '29500')
     bf_gp_rate = await get_bf_gp_rate_mmk()
 
     msg = (
@@ -9320,7 +9326,7 @@ async def render_admin_settings(target, is_edit=False):
         f"• <b>Groups:</b> Ord <code>{ord_gid or '—'}</code> | AppOrd <code>{app_ord_gid or '—'}</code> | KPay {t_kpay_gp} <code>{kpay_gid or '—'}</code>\n"
         f"  Noti {t_noti} <code>{noti_gid or '—'}</code> | Sup <code>{sup_gid or '—'}</code> | Act <code>{act_gid or '—'}</code> | Bkp <code>{bkp_gid or '—'}</code>\n"
         f"• <b>Plus (100/200/500+):</b> {t1}/{t2}/{t3} Ks (Cost {plus_buy})\n"
-        f"• <b>Group:</b> {gp_sell}/{gp_buy} Ks | <b>GC:</b> {int(float(gc_sell)):,}/{int(float(gc_buy)):,} Ks ({t_gc})\n"
+        f"• <b>Group:</b> {gp_sell}/{gp_buy} Ks | <b>GC 1k:</b> {int(float(gc_sell)):,}/{int(float(gc_buy)):,} Ks ({t_gc}) | <b>GC 500:</b> {int(float(gc500_sell)):,}/{int(float(gc500_buy)):,} Ks ({t_gc500})\n"
         f"• <b>BF Gamepass/Perm:</b> {bf_gp_rate} Ks/R$ (<code>/setbfgprate</code>)"
     )
 
@@ -9506,7 +9512,7 @@ async def render_help_menu(target, category: str = "main", is_edit: bool = False
             "• <code>/setgp 46 36</code> — Group sell/buy rates\n"
             "• <code>/setbfgprate &lt;mmk&gt;</code> — Gamepass/Perm rate\n"
             "• <code>/setbfmarkup &lt;mmk&gt;</code> — BF Account markup\n"
-            "• <code>/setstock &lt;plus|gp|gc&gt; &lt;qty|inf|off&gt;</code>\n"
+            "• <code>/setstock &lt;plus|gp|gc500|gc1000&gt; &lt;qty|inf|preorder|off&gt;</code>\n"
             "• <code>/bshop</code> | <code>/bshopsend #REF</code> | <code>/bshoplimit &lt;mmk&gt;</code>"
         )
         markup = InlineKeyboardMarkup([back_row])
@@ -11001,24 +11007,33 @@ async def cmd_setstock(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user.id, update.effective_chat.id):
         return
     args = context.args or []
-    if len(args) < 2 or args[0].lower() not in ("plus", "gp", "group", "gc", "giftcard"):
+    valid_items = ("plus", "gp", "group", "gc", "gc1000", "giftcard", "1000gc", "gc500", "giftcard500", "500gc")
+    if len(args) < 2 or args[0].lower() not in valid_items:
         await update.message.reply_text(
-            "⚠️ <b>Usage:</b> <code>/setstock &lt;plus|gp|gc&gt; &lt;on|off|unlimited|NUMBER&gt;</code>\n"
-            "<i>Example:</i> <code>/setstock gc 5</code> (reserves last 5 cards in Mini App carts)",
+            "⚠️ <b>Usage:</b> <code>/setstock &lt;plus|gp|gc500|gc1000&gt; &lt;on|off|preorder|unlimited|NUMBER&gt;</code>\n"
+            "<i>Examples:</i> <code>/setstock gc500 5</code> · <code>/setstock gc1000 9</code> (<code>gc</code> also updates 1,000 R$ cards)",
             parse_mode="HTML",
         )
         return
     item = args[0].lower()
     raw_val = args[1].lower().replace(",", "")
     if item == "plus":
-        key, qty_key, label = "toggle_plus_in_stock", "stock_qty_plus", "Plus Transfer"
+        key, qty_key, mode_key, label = "toggle_plus_in_stock", "stock_qty_plus", "stock_mode_plus", "Plus Transfer"
     elif item in ("gp", "group"):
-        key, qty_key, label = "toggle_gp_in_stock", "stock_qty_gp", "Group Payout"
+        key, qty_key, mode_key, label = "toggle_gp_in_stock", "stock_qty_gp", "stock_mode_gp", "Group Payout"
+    elif item in ("gc500", "giftcard500", "500gc"):
+        key, qty_key, mode_key, label = "toggle_gc_500_available", "stock_qty_gc_500", "stock_mode_gc_500", "500 R$ Gift Card"
     else:
-        key, qty_key, label = "toggle_gc_available", "stock_qty_gc", "$10 Gift Card"
+        key, qty_key, mode_key, label = "toggle_gc_available", "stock_qty_gc", "stock_mode_gc", "1,000 R$ Gift Card"
 
+    if raw_val == "preorder":
+        await set_config(key, "1")
+        await set_config(mode_key, "preorder")
+        await update.message.reply_text(f"✅ <b>{label}</b> set to <b>PRE-ORDER 🟡</b>.", parse_mode="HTML")
+        return
     if raw_val in ("on", "1", "unlimited", "inf"):
         await set_config(key, "1")
+        await set_config(mode_key, "in_stock")
         if raw_val in ("unlimited", "inf"):
             await set_config(qty_key, "-1")
             await update.message.reply_text(f"✅ <b>{label}</b> set to <b>IN STOCK (Unlimited) 🟢</b>.", parse_mode="HTML")
@@ -11028,16 +11043,18 @@ async def cmd_setstock(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if raw_val in ("off", "0"):
         await set_config(key, "0")
         await set_config(qty_key, "0")
+        await set_config(mode_key, "out_of_stock")
         await update.message.reply_text(f"✅ <b>{label}</b> stock is now <b>OUT OF STOCK 🔴</b>.", parse_mode="HTML")
         return
     if raw_val.isdigit():
         q = int(raw_val)
         await set_config(qty_key, str(q))
         await set_config(key, "1" if q > 0 else "0")
+        await set_config(mode_key, "in_stock" if q > 0 else "out_of_stock")
         status_lbl = f"IN STOCK ({q:,} units) 🟢" if q > 0 else "OUT OF STOCK 🔴"
         await update.message.reply_text(f"✅ <b>{label}</b> set to <b>{status_lbl}</b>.", parse_mode="HTML")
         return
-    await update.message.reply_text("⚠️ Value must be <code>on</code>, <code>off</code>, <code>unlimited</code>, or a number.", parse_mode="HTML")
+    await update.message.reply_text("⚠️ Value must be <code>on</code>, <code>off</code>, <code>preorder</code>, <code>unlimited</code>, or a number.", parse_mode="HTML")
 
 
 async def cmd_setminiapp(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -11072,6 +11089,19 @@ async def cmd_setminiapp(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(f"✅ Mini App URL set to <code>{html.escape(arg)}</code> and enabled.", parse_mode="HTML")
 
 
+_fallback_http_client: httpx.AsyncClient | None = None
+
+
+def _get_fallback_http_client() -> httpx.AsyncClient:
+    global _fallback_http_client
+    if _fallback_http_client is None or _fallback_http_client.is_closed:
+        _fallback_http_client = httpx.AsyncClient(
+            timeout=12.0,
+            limits=httpx.Limits(max_connections=8, max_keepalive_connections=4),
+        )
+    return _fallback_http_client
+
+
 class _HttpBotFallback:
     """Minimal Bot API HTTP shim used when an order is auto-approved outside the polling Bot instance."""
 
@@ -11081,10 +11111,10 @@ class _HttpBotFallback:
     async def _post(self, method: str, payload: dict) -> dict | None:
         if not BOT_TOKEN:
             return None
-        async with httpx.AsyncClient(timeout=12.0) as client:
-            resp = await client.post(f"{self._base}/{method}", json=payload)
-            if resp.status_code == 200:
-                return resp.json()
+        client = _get_fallback_http_client()
+        resp = await client.post(f"{self._base}/{method}", json=payload)
+        if resp.status_code == 200:
+            return resp.json()
         return None
 
     async def send_message(self, chat_id, text, parse_mode="HTML", reply_markup=None, **kwargs):
@@ -11254,11 +11284,24 @@ async def approve_miniapp_checkout(
             # Deduct finite configured stock quantities atomically on approval
             for it in items:
                 m_it = str(it.get("method") or "PLUS").upper()
-                units = normalize_stock_units(m_it, int(it.get("amount") or 0))
+                stock_bucket = resolve_stock_bucket(
+                    m_it,
+                    product_id=str(it.get("product_id") or ""),
+                    gc_robux_per_card=int(it.get("gc_robux_per_card") or 0),
+                    item_label=str(it.get("item_label") or it.get("title_en") or ""),
+                )
+                units = normalize_stock_units(stock_bucket, int(it.get("amount") or 0))
                 if units > 0:
-                    st_res = await adjust_method_stock_qty(db, m_it, -units)
+                    st_res = await adjust_method_stock_qty(db, stock_bucket, -units)
                     if st_res and st_res[0] > 0 and st_res[1] == 0:
-                        depleted_methods.append(m_it)
+                        dep_lbl = (
+                            "500 R$ Gift Card"
+                            if stock_bucket == "GIFTCARD_500"
+                            else "1,000 R$ Gift Card"
+                            if stock_bucket == "GIFTCARD"
+                            else stock_bucket
+                        )
+                        depleted_methods.append(dep_lbl)
 
             for idx, it in enumerate(items):
                 method = str(it.get("method") or "PLUS").upper()
@@ -12547,15 +12590,22 @@ async def refund_failed_bf_checkout_to_wallet(bot, checkout_id: str, actor_id: i
 
 
 async def render_stock_summary() -> str:
-    """Computes live Base / Reserved / Available inventory summary for PLUS, GROUP, and GIFTCARD."""
+    """Computes live Base / Reserved / Available inventory summary for PLUS, GROUP, 500 R$ GC, and 1,000 R$ GC."""
     now_dt = now_mmt()
     now_iso = now_dt.isoformat()
     reupload_cutoff_iso = (now_dt - datetime.timedelta(hours=24)).isoformat()
     async with open_db() as db:
         cfg = dict(await (await db.execute(
-            "SELECT key, value FROM bot_config WHERE key IN ('stock_qty_plus', 'stock_qty_gp', 'stock_qty_gc', 'toggle_plus_in_stock', 'toggle_gp_in_stock', 'toggle_gc_available')"
+            """
+            SELECT key, value FROM bot_config
+            WHERE key IN (
+                'stock_qty_plus', 'stock_qty_gp', 'stock_qty_gc', 'stock_qty_gc_500',
+                'toggle_plus_in_stock', 'toggle_gp_in_stock', 'toggle_gc_available', 'toggle_gc_500_available',
+                'stock_mode_plus', 'stock_mode_gp', 'stock_mode_gc', 'stock_mode_gc_500'
+            )
+            """
         )).fetchall())
-        reserved = {"PLUS": 0, "GROUP": 0, "GIFTCARD": 0}
+        reserved = {"PLUS": 0, "GROUP": 0, "GIFTCARD_500": 0, "GIFTCARD": 0}
         rows = await (await db.execute(
             """
             SELECT items_json FROM miniapp_checkouts
@@ -12568,35 +12618,45 @@ async def render_stock_summary() -> str:
         for (items_raw,) in rows:
             try:
                 for it in json.loads(items_raw or "[]"):
-                    m = str(it.get("method") or "").upper()
-                    if m in reserved:
-                        reserved[m] += normalize_stock_units(m, int(it.get("amount") or 0))
+                    bucket = resolve_stock_bucket(
+                        str(it.get("method") or ""),
+                        product_id=str(it.get("product_id") or ""),
+                        gc_robux_per_card=int(it.get("gc_robux_per_card") or 0),
+                        item_label=str(it.get("item_label") or it.get("title_en") or ""),
+                    )
+                    if bucket in reserved:
+                        reserved[bucket] += normalize_stock_units(bucket, int(it.get("amount") or 0))
             except Exception:
                 pass
 
     lines = ["📦 <b>Live Inventory Stock</b>\n"]
     specs = [
-        ("PLUS", "Plus Transfer", "stock_qty_plus", "toggle_plus_in_stock", "R$"),
-        ("GROUP", "Group Payout", "stock_qty_gp", "toggle_gp_in_stock", "R$"),
-        ("GIFTCARD", "$10 Gift Card", "stock_qty_gc", "toggle_gc_available", "cards"),
+        ("PLUS", "Plus Transfer", "stock_qty_plus", "toggle_plus_in_stock", "stock_mode_plus", "R$"),
+        ("GROUP", "Group Payout", "stock_qty_gp", "toggle_gp_in_stock", "stock_mode_gp", "R$"),
+        ("GIFTCARD_500", "500 R$ Gift Card", "stock_qty_gc_500", "toggle_gc_500_available", "stock_mode_gc_500", "cards"),
+        ("GIFTCARD", "1,000 R$ Gift Card", "stock_qty_gc", "toggle_gc_available", "stock_mode_gc", "cards"),
     ]
-    for m_key, label, qk, tk, unit in specs:
+    for m_key, label, qk, tk, mk, unit in specs:
         try:
             base_q = int(str(cfg.get(qk, "-1") or "-1").strip())
         except ValueError:
             base_q = -1
         on_flag = cfg.get(tk, "1") == "1"
+        mode_val = str(cfg.get(mk, "") or "").strip().lower()
         res_q = reserved[m_key]
-        if base_q < 0:
-            st_lbl = "🟢 Unlimited" if on_flag else "🔴 OFF"
+        if mode_val == "preorder":
+            base_lbl = "Unlimited" if base_q < 0 else f"Base <code>{base_q:,}</code>"
+            lines.append(f"• 🟡 <b>{label}:</b> PRE-ORDER ({base_lbl} | Reserved: {res_q:,} {unit})")
+        elif base_q < 0:
+            st_lbl = "🟢 Unlimited" if on_flag and mode_val != "out_of_stock" else "🔴 OFF"
             lines.append(f"• <b>{label}:</b> {st_lbl} (Reserved: {res_q:,} {unit})")
         else:
             avail_q = max(0, base_q - res_q)
-            st_lbl = "🟢" if (on_flag and avail_q > 0) else "🔴"
+            st_lbl = "🟢" if (on_flag and mode_val != "out_of_stock" and avail_q > 0) else "🔴"
             lines.append(
                 f"• {st_lbl} <b>{label}:</b> Base <code>{base_q:,}</code> | Reserved <code>{res_q:,}</code> | Avail <b>{avail_q:,}</b> {unit}"
             )
-    lines.append("\n<i>Update: <code>/setstock &lt;plus|gp|gc&gt; &lt;qty|on|off|unlimited&gt;</code></i>")
+    lines.append("\n<i>Update: <code>/setstock &lt;plus|gp|gc500|gc1000&gt; &lt;qty|on|off|preorder|unlimited&gt;</code></i>")
     return "\n".join(lines)
 
 

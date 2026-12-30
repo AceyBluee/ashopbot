@@ -20,6 +20,7 @@ from typing import Any
 
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 import httpx
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -90,6 +91,7 @@ app.add_middleware(
     allow_headers=["Accept", "Content-Type", "Authorization"],
     max_age=600,
 )
+app.add_middleware(GZipMiddleware, minimum_size=1024)
 
 from miniapp_api import router as miniapp_router
 from web_auth import router as web_auth_router
@@ -104,6 +106,8 @@ def _get_ro_connection() -> sqlite3.Connection:
     conn = sqlite3.connect(uri, uri=True, timeout=5.0, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout = 5000")
+    conn.execute("PRAGMA temp_store = MEMORY")
+    conn.execute("PRAGMA cache_size = -2000")
     return conn
 
 
@@ -117,8 +121,13 @@ def _cache_get(key: str) -> tuple[bool, Any]:
 
 
 def _cache_set(key: str, value: Any) -> Any:
+    now = time.monotonic()
     with _cache_lock:
-        _ttl_cache[key] = (time.monotonic(), value)
+        if len(_ttl_cache) > 64:
+            expired_keys = [k for k, (ts, _) in _ttl_cache.items() if (now - ts) >= CACHE_TTL_SEC]
+            for k in expired_keys:
+                _ttl_cache.pop(k, None)
+        _ttl_cache[key] = (now, value)
     return value
 
 
@@ -458,7 +467,25 @@ def get_stats() -> dict[str, Any]:
             "tier3": _safe_float(cfg.get("tier3_rate"), 57.0),
             "group": _safe_float(cfg.get("gp_sell_rate"), 46.0),
             "giftcard_10_mmk": int(round(_safe_float(cfg.get("gc_10_sell"), 58000))),
-            "giftcard_available": cfg.get("toggle_gc_available", "1") == "1",
+            "giftcard_500_mmk": int(round(_safe_float(cfg.get("gc_500_sell"), 35000))),
+            "giftcard_1000_available": (
+                cfg.get("toggle_gc_available", "1") == "1"
+                and str(cfg.get("stock_mode_gc", "in_stock") or "in_stock").strip().lower() != "out_of_stock"
+            ),
+            "giftcard_500_available": (
+                cfg.get("toggle_gc_500_available", "1") == "1"
+                and str(cfg.get("stock_mode_gc_500", "in_stock") or "in_stock").strip().lower() != "out_of_stock"
+            ),
+            "giftcard_available": (
+                (
+                    cfg.get("toggle_gc_available", "1") == "1"
+                    and str(cfg.get("stock_mode_gc", "in_stock") or "in_stock").strip().lower() != "out_of_stock"
+                )
+                or (
+                    cfg.get("toggle_gc_500_available", "1") == "1"
+                    and str(cfg.get("stock_mode_gc_500", "in_stock") or "in_stock").strip().lower() != "out_of_stock"
+                )
+            ),
         },
     }
     return _cache_set("stats", payload)

@@ -151,10 +151,12 @@ class TestSecurityAndTiming(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(int(bal_str), 75000)
 
     def test_06_multi_giftcard_label_and_code_parsing(self):
-        self.assertEqual(config_db.format_giftcard_item_label(1000), "$10 Roblox Digital Gift Card - 1,000 Robux")
-        self.assertEqual(config_db.format_giftcard_item_label(2000), "2x $10 Roblox Digital Gift Card - 2,000 Robux")
-        self.assertEqual(config_db.format_giftcard_item_label(2), "2x $10 Roblox Digital Gift Card - 2,000 Robux")
-        self.assertEqual(config_db.format_giftcard_item_label(2000, short=True), "2x $10 Gift Card (2,000 R$)")
+        self.assertEqual(config_db.format_giftcard_item_label(1000), "1,000 Robux Gift Card [Global]")
+        self.assertEqual(config_db.format_giftcard_item_label(2000), "2x 1,000 Robux Gift Card [Global]")
+        self.assertEqual(config_db.format_giftcard_item_label(2), "2x 1,000 Robux Gift Card [Global]")
+        self.assertEqual(config_db.format_giftcard_item_label(2000, short=True), "2x 1,000 R$ Gift Card [Global]")
+        self.assertEqual(config_db.format_giftcard_item_label(500), "500 Robux Gift Card [Global]")
+        self.assertEqual(config_db.format_giftcard_item_label(1500), "3x 500 Robux Gift Card [Global]")
         self.assertNotIn("$20", config_db.format_giftcard_item_label(2000))
         codes = config_db.parse_giftcard_codes("RBX1-AAAA-BBBB\n\nRBX2-CCCC-DDDD")
         self.assertEqual(codes, ["RBX1-AAAA-BBBB", "RBX2-CCCC-DDDD"])

@@ -94,6 +94,7 @@ from config_db import (
     mask_giftcard_code,
     mask_giftcard_codes_list,
     normalize_stock_units,
+    resolve_stock_bucket,
     notify_heard_about,
     notify_new_user_signup,
     notify_ops_error,
@@ -1113,14 +1114,15 @@ async def _get_available_stock_map(db: aiosqlite.Connection, cfg: dict[str, str]
         "PLUS": _cfg_qty("stock_qty_plus"),
         "GROUP": _cfg_qty("stock_qty_gp"),
         "GIFTCARD": _cfg_qty("stock_qty_gc"),
+        "GIFTCARD_500": _cfg_qty("stock_qty_gc_500"),
     }
     if all(v < 0 for v in base_map.values()):
-        return {"PLUS": None, "GROUP": None, "GIFTCARD": None}
+        return {"PLUS": None, "GROUP": None, "GIFTCARD": None, "GIFTCARD_500": None}
 
     now_dt = now_mmt()
     now_iso = now_dt.isoformat()
     reupload_cutoff_iso = (now_dt - datetime.timedelta(hours=24)).isoformat()
-    reserved = {"PLUS": 0, "GROUP": 0, "GIFTCARD": 0}
+    reserved = {"PLUS": 0, "GROUP": 0, "GIFTCARD": 0, "GIFTCARD_500": 0}
     cur = await db.execute(
         """
         SELECT checkout_id, items_json FROM miniapp_checkouts
@@ -1137,9 +1139,14 @@ async def _get_available_stock_map(db: aiosqlite.Connection, cfg: dict[str, str]
             items = json.loads(items_raw or "[]")
             if isinstance(items, list):
                 for it in items:
-                    m = str(it.get("method") or "").upper()
-                    if m in reserved:
-                        reserved[m] += normalize_stock_units(m, int(it.get("amount") or 0))
+                    bucket = resolve_stock_bucket(
+                        str(it.get("method") or ""),
+                        product_id=str(it.get("product_id") or ""),
+                        gc_robux_per_card=int(it.get("gc_robux_per_card") or 0),
+                        item_label=str(it.get("item_label") or it.get("title_en") or ""),
+                    )
+                    if bucket in reserved:
+                        reserved[bucket] += normalize_stock_units(bucket, int(it.get("amount") or 0))
         except Exception:
             pass
 
@@ -1157,6 +1164,7 @@ _STOCK_MODE_KEYS = {
     "PLUS": ("stock_mode_plus", "toggle_plus_in_stock"),
     "GROUP": ("stock_mode_gp", "toggle_gp_in_stock"),
     "GIFTCARD": ("stock_mode_gc", "toggle_gc_available"),
+    "GIFTCARD_500": ("stock_mode_gc_500", "toggle_gc_500_available"),
     "BF_GAMEPASS": ("stock_mode_bf_gp", ""),
 }
 
@@ -1196,7 +1204,7 @@ def _resolve_eta_text(cfg: dict[str, str], method: str, stock_state: str) -> str
         return str(cfg.get("eta_plus", "5–15 min") or "").strip()
     if m_up == "GROUP":
         return str(cfg.get("eta_group", "5–15 min") or "").strip()
-    if m_up == "GIFTCARD":
+    if m_up in ("GIFTCARD", "GIFTCARD_500"):
         return str(cfg.get("eta_giftcard", "5–15 min") or "").strip()
     if m_up == "BF_GAMEPASS":
         return str(cfg.get("eta_bf_gp", "15 min–2 h") or "").strip()
@@ -1215,6 +1223,7 @@ async def _load_active_catalog(db: aiosqlite.Connection, cfg: dict[str, str]) ->
     plus_in_stock = cfg.get("toggle_plus_in_stock", "1") == "1"
     gp_in_stock = cfg.get("toggle_gp_in_stock", "1") == "1"
     gc_in_stock = cfg.get("toggle_gc_available", "1") == "1"
+    gc_500_in_stock = cfg.get("toggle_gc_500_available", "1") == "1"
 
     cur = await db.execute(
         """
@@ -1242,8 +1251,8 @@ async def _load_active_catalog(db: aiosqlite.Connection, cfg: dict[str, str]) ->
             unit_label = "Ks/R$"
             min_amt, max_amt = 50, 20000
         else:
-            stock_flag = stock_flag and gc_in_stock
             is_gc_500 = (pid == "robux-giftcard-500")
+            stock_flag = stock_flag and (gc_500_in_stock if is_gc_500 else gc_in_stock)
             card_price = gc_500_sell if is_gc_500 else gc_sell
             card_rbx = 500 if is_gc_500 else 1000
             display_rate = float(card_price)
@@ -1626,38 +1635,46 @@ async def miniapp_bootstrap(user: dict[str, Any] | None = Depends(get_optional_t
             prov_tg = "Telegram Mini App" if user.get("auth_type") == "telegram_miniapp" else str(user.get("auth_provider") or "App")
             asyncio.create_task(notify_new_user_signup(uid, user["full_name"], prov_tg, ident_tg))
 
-        # Inject live soft-reserved available_stock per method (+ optional BShop Plus sync)
+        # Inject live soft-reserved available_stock per method (+ optional BShop Plus / AShop Group sync concurrently)
         stock_map = await _get_available_stock_map(db, cfg)
-        bshop_stock_snap = (
-            await _get_live_bshop_plus_stock()
-            if cfg.get("bshop_sync_plus_stock", "1") == "1"
-            else {"configured": is_bshop_configured(require_secret=False), "available_robux": None, "status": "disabled"}
+        sync_bshop = cfg.get("bshop_sync_plus_stock", "1") == "1"
+        sync_ashop_gp = cfg.get("ashop_sync_gp_stock", "1") == "1"
+
+        async def _bshop_stock_task() -> dict[str, Any]:
+            if sync_bshop:
+                return await _get_live_bshop_plus_stock()
+            return {"configured": is_bshop_configured(require_secret=False), "available_robux": None, "status": "disabled"}
+
+        async def _ashop_gp_stock_task() -> dict[str, Any]:
+            if sync_ashop_gp:
+                return await _get_live_ashop_gp_stock()
+            return {"configured": bool(get_ashop_roblox_cookie()), "available_robux": None, "status": "disabled"}
+
+        bshop_stock_snap, ashop_gp_snap = await asyncio.gather(
+            _bshop_stock_task(),
+            _ashop_gp_stock_task(),
         )
         bshop_plus_avail = bshop_stock_snap.get("available_robux")
-        if cfg.get("bshop_sync_plus_stock", "1") == "1" and bshop_plus_avail is not None:
+        if sync_bshop and bshop_plus_avail is not None:
             local_plus = stock_map.get("PLUS")
             stock_map["PLUS"] = int(bshop_plus_avail) if local_plus is None else min(int(local_plus), int(bshop_plus_avail))
-        ashop_gp_snap = (
-            await _get_live_ashop_gp_stock()
-            if cfg.get("ashop_sync_gp_stock", "1") == "1"
-            else {"configured": bool(get_ashop_roblox_cookie()), "available_robux": None, "status": "disabled"}
-        )
         ashop_gp_avail = ashop_gp_snap.get("available_robux")
-        if cfg.get("ashop_sync_gp_stock", "1") == "1" and ashop_gp_avail is not None:
+        if sync_ashop_gp and ashop_gp_avail is not None:
             local_gp = stock_map.get("GROUP")
             stock_map["GROUP"] = int(ashop_gp_avail) if local_gp is None else min(int(local_gp), int(ashop_gp_avail))
         products_out = []
         for p in products:
             pc = dict(p)
-            avail = stock_map.get(pc["method"])
+            stock_bucket = resolve_stock_bucket(pc["method"], product_id=pc["product_id"])
+            avail = stock_map.get(stock_bucket)
             pc["available_stock"] = avail
             pc["stock_count"] = avail
-            st_state = _resolve_stock_state(cfg, pc["method"], avail)
+            st_state = _resolve_stock_state(cfg, stock_bucket, avail)
             pc["stock_state"] = st_state
             pc["in_stock"] = st_state == "in_stock"
             pc["is_preorder"] = st_state == "preorder"
             pc["can_purchase"] = st_state in ("in_stock", "preorder")
-            pc["eta_text"] = _resolve_eta_text(cfg, pc["method"], st_state)
+            pc["eta_text"] = _resolve_eta_text(cfg, stock_bucket, st_state)
             products_out.append(pc)
         products = products_out
 
@@ -2102,7 +2119,8 @@ async def create_miniapp_checkout(
         prod = prod_map.get(raw_item.product_id)
         if not prod:
             raise HTTPException(status_code=400, detail=f"Unknown product: {raw_item.product_id}")
-        p_state = _resolve_stock_state(cfg, prod["method"], None)
+        p_bucket = resolve_stock_bucket(prod["method"], product_id=prod["product_id"])
+        p_state = _resolve_stock_state(cfg, p_bucket, None)
         if p_state == "out_of_stock":
             raise HTTPException(status_code=409, detail=f"{prod['title_en']} is currently out of stock")
 
@@ -2126,7 +2144,7 @@ async def create_miniapp_checkout(
 
     validated_items: list[dict[str, Any]] = []
     bf_account_ids: list[int] = []
-    requested_qty_by_method: dict[str, int] = {"PLUS": 0, "GROUP": 0, "GIFTCARD": 0}
+    requested_qty_by_method: dict[str, int] = {"PLUS": 0, "GROUP": 0, "GIFTCARD": 0, "GIFTCARD_500": 0}
     total_mmk = 0
     saved_to_record: list[tuple[str, int | None, str]] = []
     try:
@@ -2277,8 +2295,9 @@ async def create_miniapp_checkout(
             _, buy_r = await get_method_rates(method, amt)
             cost_price = int(round(amt * buy_r))
 
-        if method in requested_qty_by_method:
-            requested_qty_by_method[method] += amt
+        item_stock_bucket = resolve_stock_bucket(method, product_id=prod["product_id"])
+        if item_stock_bucket in requested_qty_by_method:
+            requested_qty_by_method[item_stock_bucket] += amt
         total_mmk += sale_price
         bonus_r = 0
         promo_tag_it = ""
@@ -2297,7 +2316,7 @@ async def create_miniapp_checkout(
                             bonus_seen_roblox_keys.add(r_key_id)
                         _, buy_r_b = await get_method_rates("PLUS", amt)
                         cost_price = int(round((amt + bonus_r) * buy_r_b))
-        item_stock_mode = _get_configured_stock_mode(cfg, method)
+        item_stock_mode = _get_configured_stock_mode(cfg, item_stock_bucket)
         item_dict: dict[str, Any] = {
             "product_id": prod["product_id"],
             "title_en": prod["title_en"],
@@ -2410,7 +2429,13 @@ async def create_miniapp_checkout(
                     await db.rollback()
                     if created_hold_ids:
                         asyncio.create_task(_release_bf_holds_best_effort(created_hold_ids))
-                    label = "Gift Card" if m_key == "GIFTCARD" else m_key.title()
+                    label = (
+                        "500 R$ Gift Card"
+                        if m_key == "GIFTCARD_500"
+                        else "1,000 R$ Gift Card"
+                        if m_key == "GIFTCARD"
+                        else m_key.title()
+                    )
                     raise HTTPException(
                         status_code=409,
                         detail=f"Insufficient {label} stock available right now ({avail_q:,} left). Please adjust quantity or try again shortly.",
@@ -3424,11 +3449,19 @@ async def submit_checkout_for_review(
                 chk_items = []
             for it in chk_items:
                 m = str(it.get("method") or "").upper()
-                if m == "PLUS" and cfg_now.get("toggle_plus_in_stock", "1") != "1":
+                bucket = resolve_stock_bucket(
+                    m,
+                    product_id=str(it.get("product_id") or ""),
+                    gc_robux_per_card=int(it.get("gc_robux_per_card") or 0),
+                    item_label=str(it.get("item_label") or it.get("title_en") or ""),
+                )
+                if m == "PLUS" and not it.get("is_preorder") and _get_configured_stock_mode(cfg_now, "PLUS") == "out_of_stock":
                     stock_warnings.append("STOCK_OUT_PLUS")
-                elif m == "GROUP" and cfg_now.get("toggle_gp_in_stock", "1") != "1":
+                elif m == "GROUP" and not it.get("is_preorder") and _get_configured_stock_mode(cfg_now, "GROUP") == "out_of_stock":
                     stock_warnings.append("STOCK_OUT_GROUP")
-                elif m == "GIFTCARD" and cfg_now.get("toggle_gc_available", "1") != "1":
+                elif bucket == "GIFTCARD_500" and not it.get("is_preorder") and _get_configured_stock_mode(cfg_now, "GIFTCARD_500") == "out_of_stock":
+                    stock_warnings.append("STOCK_OUT_GIFTCARD_500")
+                elif bucket == "GIFTCARD" and not it.get("is_preorder") and _get_configured_stock_mode(cfg_now, "GIFTCARD") == "out_of_stock":
                     stock_warnings.append("STOCK_OUT_GIFTCARD")
 
             cur_rec = await db.execute(
@@ -7534,13 +7567,16 @@ class AdminControlsRequest(BaseModel):
     plus_in_stock: bool | None = None
     gp_in_stock: bool | None = None
     gc_in_stock: bool | None = None
+    gc_500_in_stock: bool | None = None
     stock_mode_plus: str | None = None
     stock_mode_gp: str | None = None
     stock_mode_gc: str | None = None
+    stock_mode_gc_500: str | None = None
     stock_mode_bf_gp: str | None = None
     stock_qty_plus: int | None = None
     stock_qty_gp: int | None = None
     stock_qty_gc: int | None = None
+    stock_qty_gc_500: int | None = None
     bshop_sync_plus_stock: bool | None = None
     ashop_sync_gp_stock: bool | None = None
     show_delivery_etas: bool | None = None
@@ -7603,13 +7639,16 @@ def _serialize_admin_controls(cfg: dict[str, str]) -> dict[str, Any]:
         "plus_in_stock": cfg.get("toggle_plus_in_stock", "1") == "1",
         "gp_in_stock": cfg.get("toggle_gp_in_stock", "1") == "1",
         "gc_in_stock": cfg.get("toggle_gc_available", "1") == "1",
+        "gc_500_in_stock": cfg.get("toggle_gc_500_available", "1") == "1",
         "stock_mode_plus": _get_configured_stock_mode(cfg, "PLUS"),
         "stock_mode_gp": _get_configured_stock_mode(cfg, "GROUP"),
         "stock_mode_gc": _get_configured_stock_mode(cfg, "GIFTCARD"),
+        "stock_mode_gc_500": _get_configured_stock_mode(cfg, "GIFTCARD_500"),
         "stock_mode_bf_gp": _get_configured_stock_mode(cfg, "BF_GAMEPASS"),
         "stock_qty_plus": _int_val("stock_qty_plus", -1),
         "stock_qty_gp": _int_val("stock_qty_gp", -1),
         "stock_qty_gc": _int_val("stock_qty_gc", -1),
+        "stock_qty_gc_500": _int_val("stock_qty_gc_500", -1),
         "bshop_sync_plus_stock": cfg.get("bshop_sync_plus_stock", "1") == "1",
         "ashop_sync_gp_stock": cfg.get("ashop_sync_gp_stock", "1") == "1",
         "show_delivery_etas": cfg.get("show_delivery_etas", "1") == "1",
@@ -7686,6 +7725,18 @@ async def admin_panel_overview(
                 """
             )
         ).fetchall()
+        rc_map: dict[str, list[int]] = {}
+        chk_ids = [str(r[0]) for r in chk_rows]
+        if chk_ids:
+            ph = ",".join("?" for _ in chk_ids)
+            rc_all = await (
+                await db.execute(
+                    f"SELECT checkout_id, id FROM miniapp_receipts WHERE checkout_id IN ({ph}) AND is_active = 1 ORDER BY id ASC",
+                    tuple(chk_ids),
+                )
+            ).fetchall()
+            for r_cid, r_id in rc_all:
+                rc_map.setdefault(str(r_cid), []).append(int(r_id))
         pending_checkouts = []
         for r in chk_rows:
             try:
@@ -7696,12 +7747,6 @@ async def admin_panel_overview(
                 ver_obj = json.loads(r[9] or "{}")
             except Exception:
                 ver_obj = {}
-            rc_rows = await (
-                await db.execute(
-                    "SELECT id FROM miniapp_receipts WHERE checkout_id = ? AND is_active = 1 ORDER BY id ASC",
-                    (r[0],),
-                )
-            ).fetchall()
             pending_checkouts.append({
                 "checkout_id": r[0],
                 "tg_user_id": int(r[1] or 0),
@@ -7712,7 +7757,7 @@ async def admin_panel_overview(
                 "paid_to": r[7] or "FRIEND",
                 "items": it_list,
                 "is_preorder": any(bool(it.get("is_preorder")) for it in it_list),
-                "receipt_ids": [int(rr[0]) for rr in rc_rows],
+                "receipt_ids": rc_map.get(str(r[0]), []),
                 "warnings": list(ver_obj.get("warnings") or []),
                 "detected_total_mmk": int(ver_obj.get("detected_total_mmk") or 0),
                 "created_at": r[10] or "",
@@ -7787,8 +7832,10 @@ async def admin_panel_overview(
         ).fetchone()
         unread_chats_count = int(unr_chat_row[0] or 0) if unr_chat_row else 0
 
-    bshop_snap = await _get_live_bshop_plus_stock(force=True)
-    ashop_gp_snap = await _get_live_ashop_gp_stock(force=True)
+    bshop_snap, ashop_gp_snap = await asyncio.gather(
+        _get_live_bshop_plus_stock(force=True),
+        _get_live_ashop_gp_stock(force=True),
+    )
     return {
         "today": today_stats,
         "counts": {
@@ -7881,10 +7928,14 @@ async def admin_update_controls(
     if body.gc_in_stock is not None:
         updates.append(("toggle_gc_available", "1" if body.gc_in_stock else "0"))
         updates.append(("stock_mode_gc", "in_stock" if body.gc_in_stock else "out_of_stock"))
+    if body.gc_500_in_stock is not None:
+        updates.append(("toggle_gc_500_available", "1" if body.gc_500_in_stock else "0"))
+        updates.append(("stock_mode_gc_500", "in_stock" if body.gc_500_in_stock else "out_of_stock"))
     for fld, m_key in (
         (body.stock_mode_plus, "PLUS"),
         (body.stock_mode_gp, "GROUP"),
         (body.stock_mode_gc, "GIFTCARD"),
+        (body.stock_mode_gc_500, "GIFTCARD_500"),
         (body.stock_mode_bf_gp, "BF_GAMEPASS"),
     ):
         if fld is not None:
@@ -7895,6 +7946,7 @@ async def admin_update_controls(
             updates.append((mode_k, norm_m))
             if leg_k:
                 updates.append((leg_k, "0" if norm_m == "out_of_stock" else "1"))
+    restocked_buckets: list[str] = []
     if body.stock_qty_plus is not None:
         q = max(-1, min(10_000_000, int(body.stock_qty_plus)))
         updates.append(("stock_qty_plus", str(q)))
@@ -7902,6 +7954,8 @@ async def admin_update_controls(
             updates.append(("toggle_plus_in_stock", "0"))
         elif q > 0:
             updates.append(("toggle_plus_in_stock", "1"))
+            if body.stock_mode_plus is None and body.plus_in_stock is None:
+                restocked_buckets.append("PLUS")
     if body.stock_qty_gp is not None:
         q = max(-1, min(10_000_000, int(body.stock_qty_gp)))
         updates.append(("stock_qty_gp", str(q)))
@@ -7909,6 +7963,8 @@ async def admin_update_controls(
             updates.append(("toggle_gp_in_stock", "0"))
         elif q > 0:
             updates.append(("toggle_gp_in_stock", "1"))
+            if body.stock_mode_gp is None and body.gp_in_stock is None:
+                restocked_buckets.append("GROUP")
     if body.stock_qty_gc is not None:
         q = max(-1, min(100_000, int(body.stock_qty_gc)))
         updates.append(("stock_qty_gc", str(q)))
@@ -7916,6 +7972,17 @@ async def admin_update_controls(
             updates.append(("toggle_gc_available", "0"))
         elif q > 0:
             updates.append(("toggle_gc_available", "1"))
+            if body.stock_mode_gc is None and body.gc_in_stock is None:
+                restocked_buckets.append("GIFTCARD")
+    if body.stock_qty_gc_500 is not None:
+        q = max(-1, min(100_000, int(body.stock_qty_gc_500)))
+        updates.append(("stock_qty_gc_500", str(q)))
+        if q == 0:
+            updates.append(("toggle_gc_500_available", "0"))
+        elif q > 0:
+            updates.append(("toggle_gc_500_available", "1"))
+            if body.stock_mode_gc_500 is None and body.gc_500_in_stock is None:
+                restocked_buckets.append("GIFTCARD_500")
     if body.bshop_sync_plus_stock is not None:
         updates.append(("bshop_sync_plus_stock", "1" if body.bshop_sync_plus_stock else "0"))
         _bshop_stock_cache = None
@@ -7981,6 +8048,11 @@ async def admin_update_controls(
 
     async with open_db() as db:
         await db.execute("BEGIN IMMEDIATE")
+        existing_cfg = dict(await (await db.execute("SELECT key, value FROM bot_config")).fetchall())
+        for b_key in restocked_buckets:
+            mode_k, _ = _STOCK_MODE_KEYS[b_key]
+            if str(existing_cfg.get(mode_k) or "").strip().lower() == "out_of_stock":
+                updates.append((mode_k, "in_stock"))
         for k, v in updates:
             await db.execute("INSERT OR REPLACE INTO bot_config (key, value) VALUES (?, ?)", (k, v))
         await db.commit()

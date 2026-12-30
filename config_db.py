@@ -406,14 +406,51 @@ def cleanup_old_staged_receipts(max_age_hours: int = 24) -> int:
     return removed
 
 
-def normalize_stock_units(method: str, raw_amount: int) -> int:
-    """Converts raw order amount into inventory units (cards for GIFTCARD, Robux for PLUS/GROUP)."""
+def resolve_stock_bucket(
+    method: str,
+    product_id: str = "",
+    gc_robux_per_card: int = 0,
+    item_label: str = "",
+    robux_amount: int = 0,
+) -> str:
+    """Maps order/catalog attributes to the stock bucket key (separating 500 R$ vs 1,000 R$ Gift Cards)."""
+    m_up = str(method or "").upper().strip()
+    if m_up == "GIFTCARD_500":
+        return "GIFTCARD_500"
+    if m_up == "GIFTCARD":
+        pid = str(product_id or "").strip().lower()
+        if pid == "robux-giftcard-500":
+            return "GIFTCARD_500"
+        if pid == "robux-giftcard":
+            return "GIFTCARD"
+        if int(gc_robux_per_card or 0) == DEFAULT_GIFTCARD_500_ROBUX:
+            return "GIFTCARD_500"
+        if int(gc_robux_per_card or 0) == DEFAULT_GIFTCARD_ROBUX:
+            return "GIFTCARD"
+        lbl = str(item_label or "").lower()
+        if "500 robux" in lbl or "500 r$" in lbl:
+            return "GIFTCARD_500"
+        if "1,000 robux" in lbl or "1000 robux" in lbl or "1,000 r$" in lbl or "$10" in lbl:
+            return "GIFTCARD"
+        if int(robux_amount or 0) == DEFAULT_GIFTCARD_500_ROBUX:
+            return "GIFTCARD_500"
+        return "GIFTCARD"
+    return m_up
+
+
+def normalize_stock_units(method: str, raw_amount: int, per_card_robux: int = 0) -> int:
+    """Converts raw order amount into inventory units (cards for GIFTCARD/GIFTCARD_500, Robux for PLUS/GROUP)."""
     m_up = str(method or "").upper().strip()
     amt = max(0, int(raw_amount or 0))
-    if m_up == "GIFTCARD":
+    if m_up in ("GIFTCARD", "GIFTCARD_500"):
         if amt <= 0:
             return 0
-        return max(1, int(round(amt / DEFAULT_GIFTCARD_ROBUX))) if amt > 20 else amt
+        denom = (
+            int(per_card_robux)
+            if int(per_card_robux or 0) > 0
+            else (DEFAULT_GIFTCARD_500_ROBUX if m_up == "GIFTCARD_500" else DEFAULT_GIFTCARD_ROBUX)
+        )
+        return max(1, int(round(amt / denom))) if amt > 20 else amt
     return amt
 
 
@@ -431,6 +468,7 @@ async def adjust_method_stock_qty(
         "PLUS": ("stock_qty_plus", "toggle_plus_in_stock"),
         "GROUP": ("stock_qty_gp", "toggle_gp_in_stock"),
         "GIFTCARD": ("stock_qty_gc", "toggle_gc_available"),
+        "GIFTCARD_500": ("stock_qty_gc_500", "toggle_gc_500_available"),
     }
     if m_up not in key_map or int(delta_units or 0) == 0:
         return None
@@ -458,14 +496,22 @@ async def adjust_method_stock_qty(
     return old_q, new_q
 
 
+_wal_initialized_paths: set[str] = set()
+
+
 @asynccontextmanager
 async def open_db(path: str | None = None):
     """Opens SQLite connection with consistent WAL/NORMAL/busy_timeout PRAGMAs."""
     target = path or DB_PATH
+    abs_target = os.path.abspath(target)
     async with aiosqlite.connect(target) as db:
-        await db.execute("PRAGMA journal_mode = WAL")
+        if abs_target not in _wal_initialized_paths:
+            await db.execute("PRAGMA journal_mode = WAL")
+            _wal_initialized_paths.add(abs_target)
         await db.execute("PRAGMA synchronous = NORMAL")
         await db.execute("PRAGMA busy_timeout = 5000")
+        await db.execute("PRAGMA temp_store = MEMORY")
+        await db.execute("PRAGMA cache_size = -4000")
         yield db
 
 
@@ -1271,6 +1317,10 @@ async def init_db(application: Application = None):
         await db.execute("CREATE INDEX IF NOT EXISTS idx_customers_uname_low ON customers (LOWER(username))")
         await db.execute("CREATE INDEX IF NOT EXISTS idx_reviews_tg_uid ON reviews (tg_user_id)")
         await db.execute("CREATE INDEX IF NOT EXISTS idx_reviews_pub_created ON reviews (is_public, created_at)")
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_customers_referred_by ON customers (referred_by) WHERE referred_by > 0")
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_wallet_ledger_user_type ON wallet_ledger (tg_user_id, tx_type, id DESC)")
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_support_unread_admin ON support_messages (sender_role, read_by_admin)")
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_ma_checkouts_req_id ON miniapp_checkouts (tg_user_id, client_request_id) WHERE client_request_id != ''")
 
         catalog_seeds = [
             ('robux-plus', 'robux', 'Robux', 'Robux', 'Roblox Plus Transfer', 'Roblox Plus Transfer', 'PLUS', 'Instant • 1–5 min', 'အမြန် • ၁–၅ မိနစ်', 1, 10, 'robux-coin'),
@@ -1324,6 +1374,7 @@ async def init_db(application: Application = None):
             ('gc_500_buy', str(DEFAULT_GIFTCARD_500_COST)),
             ('ashop_sync_gp_stock', '1'),
             ('toggle_gc_available', '1'),
+            ('toggle_gc_500_available', '1'),
             ('vouch_comment_count', '400'),
             ('friend_tg_id', str(FRIEND_USER_ID)),
             ('friend_business_conn_id', ''),
@@ -1373,6 +1424,7 @@ async def init_db(application: Application = None):
             ('stock_qty_plus', '-1'),
             ('stock_qty_gp', '-1'),
             ('stock_qty_gc', '-1'),
+            ('stock_qty_gc_500', '-1'),
             ('auto_backup_enabled', '1'),
             ('auto_backup_interval_hours', '6'),
             ('auto_backup_keep_count', '14'),
@@ -1416,6 +1468,7 @@ async def init_db(application: Application = None):
             ('stock_mode_plus', 'in_stock'),
             ('stock_mode_gp', 'in_stock'),
             ('stock_mode_gc', 'in_stock'),
+            ('stock_mode_gc_500', 'in_stock'),
             ('stock_mode_bf_gp', 'in_stock'),
             ('show_delivery_etas', '1'),
             ('eta_plus', '5–15 min'),
