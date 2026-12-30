@@ -6046,7 +6046,7 @@ async def update_miniapp_profile(
                     new_heard_to_notify = clean_h
         await db.commit()
         if new_heard_to_notify:
-            asyncio.create_task(notify_heard_about(uid, user["full_name"], new_heard_to_notify))
+            asyncio.create_task(notify_heard_about(uid, user["full_name"], user.get("username") or "", new_heard_to_notify))
         _leaderboard_cache.clear()
         r = await (
             await db.execute(

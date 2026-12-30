@@ -22,7 +22,16 @@
 | **Actions Needed (NEW)** | `action_group_id` | `-5537701992` | Failures, BShop errors, stale orders, `notify_ops_error` (`/setactiongroup`) |
 | **Data Backup (NEW)** | `backup_group_id` | `-5431019858` | Automated 6h SQLite backups (`/setbackupgroup`) |
 
-## 0. Wave 5 Shipped to Production (2026-12-30)
+## 0. Wave 5.1 Polish & Fixes Shipped to Production (2026-12-30)
+- **Unified Blox-Fruits-style hero layout on Plus, Group & Gift Card (`ProductConfigSheet.tsx`):**
+  - Top-right compact icon tile, `ROBUX` eyebrow, pill badge (`MOST POPULAR` on Plus, `LOWEST RATE` on Group, `DIGITAL PIN` on Gift Card), top header stock pill (`IN STOCK` / `PRE-ORDER` / `OUT OF STOCK`), EN + Burmese explanation texts, and consistent 2-column `STOCK` + `DELIVERY` cards.
+  - Added **`Check Plus Guide`** button on Plus (opens upgraded `DeliveryGuidesSheet` embedding the 3 real Roblox guide screenshots for Age 16+ and 500/1,000 vs 5,000/10,000 transfer limits in EN + Burmese).
+  - Added **`View Roblox Groups & How to Join`** button on Group (opens updated `GroupRequirementsSheet` explaining the **one-time 15-day wait across ALL listed groups**).
+- **Fixed `notify_heard_about()` live `TypeError`:** Added missing `username` argument in `miniapp_api.py` `update_miniapp_profile`.
+- **Quick Admin Order Chat shortcut:** Added `Chat` buttons directly on pending checkouts, pending orders, and customer recent orders inside `AdminPanelSheet.tsx` (opens `OrderChatSheet` in admin mode without leaving the Admin Panel).
+- **`ashopweb` PR #2 note:** PR #2 (`f0e31ba`, `Apply site review fixes on latest main (#2)`) by Acey's tester merged accessibility/SEO/404 fixes on Dec 27; rebase had a conflict in `src/pages/HomePage.tsx` so it was aborted cleanly without force-pushing.
+
+## 0b. Wave 5 Shipped to Production (2026-12-30)
 - **3-State Stock Switch (`in_stock` / `preorder` / `out_of_stock`):**
   - Per-method `bot_config` keys: `stock_mode_plus`, `stock_mode_gp`, `stock_mode_gc`, `stock_mode_bf_gp` (syncs legacy `toggle_*` keys automatically for bot parity).
   - Defaults to blocking (`out_of_stock`) when empty; admin can flip `preorder` ON per product in 1 tap. Pre-order checkouts bypass finite stock exhaustion and tag approved orders with `[PRE-ORDER]` in `item_label`/`promo_tag` + Telegram review header.
