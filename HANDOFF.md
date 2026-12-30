@@ -22,7 +22,26 @@
 | **Actions Needed (NEW)** | `action_group_id` | `-5537701992` | Failures, BShop errors, stale orders, `notify_ops_error` (`/setactiongroup`) |
 | **Data Backup (NEW)** | `backup_group_id` | `-5431019858` | Automated 6h SQLite backups (`/setbackupgroup`) |
 
-## 0. Wave 5.4 — Primary Group Rule, Separated Profile Tools & History API SPA Routing (2026-12-30)
+## 0. Wave 5.5 — Global Gift Cards, Live Group Stock Sync, Resell Rates, Multi-Account & Copy Fixes (2026-12-30)
+- **500 R$ & 1,000 R$ Global Gift Cards (configurable, zero hardcoding):**
+  - Added `robux-giftcard-500` (`500 Robux Gift Card [Global]`, `gc_500_sell = 35,000`, `gc_500_buy = 29,500`) and migrated `robux-giftcard` → `1,000 Robux Gift Card [Global]`.
+  - Updated `build_giftcard_redemption_reminder()`, `format_giftcard_item_label()`, `ProductConfigSheet.tsx`, and `OrderDetailSheet.tsx` — removed old "Convert to Robux" credit instructions; Global codes credit Robux directly in any region.
+- **Live `AShop Group` Robux Stock Sync (`ashop_sync_gp_stock = 1`):**
+  - `_get_live_ashop_gp_stock()` reads `economy.roblox.com/v1/groups/574707928/currency` (60s TTL cache) via alt cookie — verified live **`2,448 R$`**! Wired into `/bootstrap`, `POST /api/miniapp/checkouts` (bypassed in `preorder` mode), and Admin Panel.
+- **Resell (Cost) Rates in In-App Admin Panel (`AdminPanelSheet.tsx`):**
+  - Upgraded to **Sell & Resell (Cost) Rates** covering Plus, Group, 500 R$ GC, 1,000 R$ GC, and BF Gifting (`plus_buy_rate`, `gp_buy_rate`, `gc_500_sell`, `gc_500_buy`, `gc_10_buy`, `bf_gp_buy_rate`) + `Auto-Sync AShop Group Stock` toggle.
+- **Group Copy, Pre-Pay Check, Multi-Account Bug & Switch CTA Fixes:**
+  - Removed customer-facing `Required` / `Backup` badges and restored **"Join ALL listed groups and wait 15 days"** copy in `GroupRequirementsSheet.tsx` (added **`Check Eligibility`** CTA button), `ReceiveCheckSheet.tsx`, and `PreCheckoutCheckModal.tsx`.
+  - Added live inline **Group Eligibility badge** + `Check` refresh button BEFORE tapping Pay in both `ProductConfigSheet.tsx` (single + multi) and `CheckoutSetupPage.tsx`.
+  - Fixed multi-account modal bug: now renders **EVERY account's status** instead of only the first ineligible user.
+  - Group blocked modal now offers **`Switch to Plus Transfer`** (while Plus blocked keeps **`Switch to Gift Card`**).
+- **Public Review Channel CTA (`orders_crm.py`):** Switched `Buy Robux` button on both completed order + gift card review posts from personal DM username to `https://t.me/<bot>?start=reviews`; fixed lingering `🎄 Bonus` → `🎁 Bonus`.
+- **Next Chat Milestone (Requested by Acey):**
+  - Customize AShop bot messages (clean human copy, no awkward AI phrasing).
+  - Rewrite all guides & help copy across the Mini App and website (`ashopmyanmar.com`) to be genuinely useful + polish natural Burmese translations.
+- **Verified live:** `tests.test_group_eligibility` + `tests.test_wave5_features` → **14/14 PASS**; `tsc --noEmit` 0 errors; Vite build `781ms`; Playwright `v55_*.png` inspected.
+
+## 0a. Wave 5.4 — Primary Group Rule, Separated Profile Tools & History API SPA Routing (2026-12-30)
 - **Alt Eligibility Cookie Active Live:** Dedicated alt cookie configured via Admin Panel/env — live `GET /api/miniapp/tools/group-eligibility?username=AceyDaCool` returns `primary_group_status: "eligible"`, `overall_status: "eligible"`, `can_buy_now: true`, **`9/9` eligible**, `is_primary: true` on `AShop Group` (`574707928`).
 - **Primary Group Hard Requirement (`miniapp_api.py`, `ReceiveCheckSheet.tsx`, `PreCheckoutCheckModal.tsx`, `GroupRequirementsSheet.tsx`):**
   - `is_primary` flag added per group (`True` for `AShop Group` `574707928`, `False` for backup partner groups GP 2–9).

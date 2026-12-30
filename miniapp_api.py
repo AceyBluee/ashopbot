@@ -293,6 +293,41 @@ def _get_http_client() -> httpx.AsyncClient:
 
 _pending_ocr_tasks: dict[str, asyncio.Task] = {}
 _bshop_stock_cache: tuple[dict[str, Any], float] | None = None
+_ashop_gp_stock_cache: tuple[dict[str, Any], float] | None = None
+
+
+async def _get_live_ashop_gp_stock(force: bool = False) -> dict[str, Any]:
+    """Reads live AShop Group Robux balance via dedicated alt cookie (60s TTL cache)."""
+    global _ashop_gp_stock_cache
+    own_gids = get_ashop_own_group_ids()
+    gid = int(own_gids[0]) if own_gids else 574707928
+    ck = get_ashop_roblox_cookie()
+    if not ck:
+        return {"configured": False, "available_robux": None, "group_id": gid, "status": "no_cookie"}
+    now = time.monotonic()
+    if not force and _ashop_gp_stock_cache is not None and (now - _ashop_gp_stock_cache[1]) < 60.0:
+        return _ashop_gp_stock_cache[0]
+    snap: dict[str, Any] = {"configured": True, "available_robux": None, "group_id": gid, "status": "error"}
+    try:
+        st, body = await roblox_http_request(
+            "GET",
+            f"https://economy.roblox.com/v1/groups/{gid}/currency",
+            timeout=8,
+            extra_headers={"Cookie": f".ROBLOSECURITY={ck}"},
+        )
+        if st == 200 and body:
+            data = json.loads(body) or {}
+            if "robux" in data:
+                snap["available_robux"] = max(0, int(data["robux"]))
+                snap["status"] = "ok"
+        else:
+            snap["status"] = f"http_{st}"
+    except Exception as exc:
+        snap["status"] = f"error:{type(exc).__name__}"
+        if _ashop_gp_stock_cache is not None:
+            return _ashop_gp_stock_cache[0]
+    _ashop_gp_stock_cache = (snap, time.monotonic())
+    return snap
 
 
 async def _get_live_bshop_plus_stock(force: bool = False) -> dict[str, Any]:
@@ -1174,7 +1209,8 @@ async def _load_active_catalog(db: aiosqlite.Connection, cfg: dict[str, str]) ->
     t2 = float(cfg.get("tier2_rate", "58") or "58")
     t3 = float(cfg.get("tier3_rate", "57") or "57")
     gp_sell = float(cfg.get("gp_sell_rate", "46") or "46")
-    gc_sell = int(round(float(cfg.get("gc_10_sell", "58000") or "58000")))
+    gc_sell = int(round(float(cfg.get("gc_10_sell", "66000") or "66000")))
+    gc_500_sell = int(round(float(cfg.get("gc_500_sell", "35000") or "35000")))
 
     plus_in_stock = cfg.get("toggle_plus_in_stock", "1") == "1"
     gp_in_stock = cfg.get("toggle_gp_in_stock", "1") == "1"
@@ -1207,8 +1243,11 @@ async def _load_active_catalog(db: aiosqlite.Connection, cfg: dict[str, str]) ->
             min_amt, max_amt = 50, 20000
         else:
             stock_flag = stock_flag and gc_in_stock
-            display_rate = float(gc_sell)
-            unit_label = "Ks / $10 Card"
+            is_gc_500 = (pid == "robux-giftcard-500")
+            card_price = gc_500_sell if is_gc_500 else gc_sell
+            card_rbx = 500 if is_gc_500 else 1000
+            display_rate = float(card_price)
+            unit_label = "Ks / 500 R$ Card" if is_gc_500 else "Ks / 1,000 R$ Card"
             min_amt, max_amt = 1, 10
 
         prod = {
@@ -1232,7 +1271,8 @@ async def _load_active_catalog(db: aiosqlite.Connection, cfg: dict[str, str]) ->
                 "tier2": t2,
                 "tier3": t3,
                 "group": gp_sell,
-                "giftcard_10_mmk": gc_sell,
+                "giftcard_10_mmk": (gc_500_sell if pid == "robux-giftcard-500" else gc_sell),
+                **({"giftcard_robux": 500 if pid == "robux-giftcard-500" else 1000} if m_up == "GIFTCARD" else {}),
             },
         }
         products.append(prod)
@@ -1597,6 +1637,15 @@ async def miniapp_bootstrap(user: dict[str, Any] | None = Depends(get_optional_t
         if cfg.get("bshop_sync_plus_stock", "1") == "1" and bshop_plus_avail is not None:
             local_plus = stock_map.get("PLUS")
             stock_map["PLUS"] = int(bshop_plus_avail) if local_plus is None else min(int(local_plus), int(bshop_plus_avail))
+        ashop_gp_snap = (
+            await _get_live_ashop_gp_stock()
+            if cfg.get("ashop_sync_gp_stock", "1") == "1"
+            else {"configured": bool(get_ashop_roblox_cookie()), "available_robux": None, "status": "disabled"}
+        )
+        ashop_gp_avail = ashop_gp_snap.get("available_robux")
+        if cfg.get("ashop_sync_gp_stock", "1") == "1" and ashop_gp_avail is not None:
+            local_gp = stock_map.get("GROUP")
+            stock_map["GROUP"] = int(ashop_gp_avail) if local_gp is None else min(int(local_gp), int(ashop_gp_avail))
         products_out = []
         for p in products:
             pc = dict(p)
@@ -2013,6 +2062,18 @@ async def create_miniapp_checkout(
         except Exception:
             bshop_plus_avail_chk = None
 
+    ashop_gp_avail_chk: int | None = None
+    if cfg.get("ashop_sync_gp_stock", "1") == "1" and any(
+        not _is_bf_account_item(it) and not _is_bf_gp_item(it) and prod_map[it.product_id]["method"] == "GROUP"
+        for it in payload.items
+    ):
+        try:
+            g_snap = await _get_live_ashop_gp_stock()
+            if g_snap.get("available_robux") is not None:
+                ashop_gp_avail_chk = int(g_snap["available_robux"])
+        except Exception:
+            ashop_gp_avail_chk = None
+
     bf_gp_stock_state = _resolve_stock_state(cfg, "BF_GAMEPASS", None)
     bf_lim_enabled_chk = cfg.get("bf_limited_enabled", "1") == "1"
 
@@ -2180,11 +2241,22 @@ async def create_miniapp_checkout(
         if amt < prod["min_amount"] or amt > prod["max_amount"]:
             raise HTTPException(status_code=400, detail=f"Amount for {prod['title_en']} must be {prod['min_amount']}–{prod['max_amount']}")
 
+        gc_robux_per_card = 0
+        gc_item_label = ""
         if method == "GIFTCARD":
-            sell_r, buy_r = await get_method_rates("GIFTCARD", amt)
+            is_gc_500 = (prod["product_id"] == "robux-giftcard-500")
+            if is_gc_500:
+                sell_r = float(cfg.get("gc_500_sell", "35000") or "35000")
+                buy_r = float(cfg.get("gc_500_buy", "29500") or "29500")
+                gc_robux_per_card = 500
+                gc_item_label = "500 Robux Gift Card [Global]" if amt == 1 else f"{amt}x 500 Robux Gift Card [Global]"
+            else:
+                sell_r, buy_r = await get_method_rates("GIFTCARD", amt)
+                gc_robux_per_card = 1000
+                gc_item_label = "1,000 Robux Gift Card [Global]" if amt == 1 else f"{amt}x 1,000 Robux Gift Card [Global]"
             sale_price = int(round(amt * sell_r))
             cost_price = int(round(amt * buy_r))
-            roblox_user = "$10 Gift Card" if amt == 1 else f"{amt}x $10 Gift Card"
+            roblox_user = gc_item_label
             roblox_uid = None
             avatar_url = ""
         else:
@@ -2226,7 +2298,7 @@ async def create_miniapp_checkout(
                         _, buy_r_b = await get_method_rates("PLUS", amt)
                         cost_price = int(round((amt + bonus_r) * buy_r_b))
         item_stock_mode = _get_configured_stock_mode(cfg, method)
-        validated_items.append({
+        item_dict: dict[str, Any] = {
             "product_id": prod["product_id"],
             "title_en": prod["title_en"],
             "method": method,
@@ -2240,7 +2312,11 @@ async def create_miniapp_checkout(
             "promo_tag": promo_tag_it,
             "sale_price": sale_price,
             "cost_price": cost_price,
-        })
+        }
+        if method == "GIFTCARD":
+            item_dict["gc_robux_per_card"] = gc_robux_per_card
+            item_dict["item_label"] = gc_item_label
+        validated_items.append(item_dict)
 
     paid_to = (cfg.get("default_payment_collector") or "FRIEND").strip().upper()
     if paid_to not in ("FRIEND", "ME"):
@@ -2321,6 +2397,9 @@ async def create_miniapp_checkout(
             if bshop_plus_avail_chk is not None:
                 local_plus_av = avail_map.get("PLUS")
                 avail_map["PLUS"] = int(bshop_plus_avail_chk) if local_plus_av is None else min(int(local_plus_av), int(bshop_plus_avail_chk))
+            if ashop_gp_avail_chk is not None:
+                local_gp_av = avail_map.get("GROUP")
+                avail_map["GROUP"] = int(ashop_gp_avail_chk) if local_gp_av is None else min(int(local_gp_av), int(ashop_gp_avail_chk))
             for m_key, req_q in requested_qty_by_method.items():
                 if req_q <= 0:
                     continue
@@ -6439,7 +6518,7 @@ async def evaluate_group_payout_eligibility(
        when optional ASHOP_ROBLOX_COOKIE is configured in env.
     Never exposes 'bshop', 'cookie', or internal errors unless include_admin_meta=True (admin bot command only).
     """
-    global _roblox_cookie_alert_ts
+    global _roblox_cookie_alert_ts, _ashop_gp_stock_cache
     clean = (username or "").strip().lstrip("@")
     if not _RBLX_NAME_RE.match(clean):
         raise HTTPException(status_code=400, detail="Enter a valid Roblox username (3-20 chars)")
@@ -7463,6 +7542,7 @@ class AdminControlsRequest(BaseModel):
     stock_qty_gp: int | None = None
     stock_qty_gc: int | None = None
     bshop_sync_plus_stock: bool | None = None
+    ashop_sync_gp_stock: bool | None = None
     show_delivery_etas: bool | None = None
     eta_plus: str | None = None
     eta_group: str | None = None
@@ -7482,8 +7562,14 @@ class AdminControlsRequest(BaseModel):
     tier1_rate: float | None = None
     tier2_rate: float | None = None
     tier3_rate: float | None = None
+    plus_buy_rate: float | None = None
     gp_sell_rate: float | None = None
+    gp_buy_rate: float | None = None
     gc_10_sell: int | None = None
+    gc_10_buy: int | None = None
+    gc_500_sell: int | None = None
+    gc_500_buy: int | None = None
+    bf_gp_buy_rate: float | None = None
 
 
 def _require_admin_user(user: dict[str, Any]) -> int:
@@ -7525,6 +7611,7 @@ def _serialize_admin_controls(cfg: dict[str, str]) -> dict[str, Any]:
         "stock_qty_gp": _int_val("stock_qty_gp", -1),
         "stock_qty_gc": _int_val("stock_qty_gc", -1),
         "bshop_sync_plus_stock": cfg.get("bshop_sync_plus_stock", "1") == "1",
+        "ashop_sync_gp_stock": cfg.get("ashop_sync_gp_stock", "1") == "1",
         "show_delivery_etas": cfg.get("show_delivery_etas", "1") == "1",
         "eta_plus": str(cfg.get("eta_plus", "5–15 min") or "5–15 min"),
         "eta_group": str(cfg.get("eta_group", "5–15 min") or "5–15 min"),
@@ -7546,8 +7633,14 @@ def _serialize_admin_controls(cfg: dict[str, str]) -> dict[str, Any]:
         "tier1_rate": _flt_val("tier1_rate", 64.0),
         "tier2_rate": _flt_val("tier2_rate", 64.0),
         "tier3_rate": _flt_val("tier3_rate", 64.0),
+        "plus_buy_rate": _flt_val("plus_buy_rate", 46.0),
         "gp_sell_rate": _flt_val("gp_sell_rate", 56.0),
+        "gp_buy_rate": _flt_val("gp_buy_rate", 36.0),
         "gc_10_sell": _int_val("gc_10_sell", 66000),
+        "gc_10_buy": _int_val("gc_10_buy", 53900),
+        "gc_500_sell": _int_val("gc_500_sell", 35000),
+        "gc_500_buy": _int_val("gc_500_buy", 29500),
+        "bf_gp_buy_rate": _flt_val("bf_gp_buy_rate", 0.0),
     }
 
 
@@ -7695,6 +7788,7 @@ async def admin_panel_overview(
         unread_chats_count = int(unr_chat_row[0] or 0) if unr_chat_row else 0
 
     bshop_snap = await _get_live_bshop_plus_stock(force=True)
+    ashop_gp_snap = await _get_live_ashop_gp_stock(force=True)
     return {
         "today": today_stats,
         "counts": {
@@ -7710,6 +7804,12 @@ async def admin_panel_overview(
             "plus_online": bshop_snap.get("online"),
             "plus_available_robux": bshop_snap.get("available_robux"),
             "plus_status": bshop_snap.get("status") or "unknown",
+        },
+        "ashop_gp": {
+            "configured": bool(ashop_gp_snap.get("configured")),
+            "available_robux": ashop_gp_snap.get("available_robux"),
+            "group_id": ashop_gp_snap.get("group_id"),
+            "status": ashop_gp_snap.get("status") or "unknown",
         },
         "controls": _serialize_admin_controls(cfg),
         "pending_checkouts": pending_checkouts,
@@ -7759,7 +7859,7 @@ async def admin_update_controls(
     request: Request,
     user: dict[str, Any] = Depends(get_current_tg_user),
 ) -> dict[str, Any]:
-    global _store_meta_cache, _bshop_stock_cache
+    global _store_meta_cache, _bshop_stock_cache, _ashop_gp_stock_cache
     verify_csrf_origin(request, allow_missing=True)
     _require_admin_user(user)
     updates: list[tuple[str, str]] = []
@@ -7819,6 +7919,9 @@ async def admin_update_controls(
     if body.bshop_sync_plus_stock is not None:
         updates.append(("bshop_sync_plus_stock", "1" if body.bshop_sync_plus_stock else "0"))
         _bshop_stock_cache = None
+    if body.ashop_sync_gp_stock is not None:
+        updates.append(("ashop_sync_gp_stock", "1" if body.ashop_sync_gp_stock else "0"))
+        _ashop_gp_stock_cache = None
     if body.show_delivery_etas is not None:
         updates.append(("show_delivery_etas", "1" if body.show_delivery_etas else "0"))
     for k_eta, v_eta in (
@@ -7859,10 +7962,22 @@ async def admin_update_controls(
         updates.append(("tier2_rate", f"{body.tier2_rate:g}"))
     if body.tier3_rate is not None and 1 <= body.tier3_rate <= 500:
         updates.append(("tier3_rate", f"{body.tier3_rate:g}"))
+    if body.plus_buy_rate is not None and 1 <= body.plus_buy_rate <= 500:
+        updates.append(("plus_buy_rate", f"{body.plus_buy_rate:g}"))
     if body.gp_sell_rate is not None and 1 <= body.gp_sell_rate <= 500:
         updates.append(("gp_sell_rate", f"{body.gp_sell_rate:g}"))
+    if body.gp_buy_rate is not None and 1 <= body.gp_buy_rate <= 500:
+        updates.append(("gp_buy_rate", f"{body.gp_buy_rate:g}"))
     if body.gc_10_sell is not None and 1000 <= body.gc_10_sell <= 500_000:
         updates.append(("gc_10_sell", str(int(body.gc_10_sell))))
+    if body.gc_10_buy is not None and 1000 <= body.gc_10_buy <= 500_000:
+        updates.append(("gc_10_buy", str(int(body.gc_10_buy))))
+    if body.gc_500_sell is not None and 1000 <= body.gc_500_sell <= 500_000:
+        updates.append(("gc_500_sell", str(int(body.gc_500_sell))))
+    if body.gc_500_buy is not None and 1000 <= body.gc_500_buy <= 500_000:
+        updates.append(("gc_500_buy", str(int(body.gc_500_buy))))
+    if body.bf_gp_buy_rate is not None and 0 <= body.bf_gp_buy_rate <= 500:
+        updates.append(("bf_gp_buy_rate", f"{body.bf_gp_buy_rate:g}"))
 
     async with open_db() as db:
         await db.execute("BEGIN IMMEDIATE")
@@ -7952,7 +8067,7 @@ async def admin_manage_roblox_cookie(
     request: Request,
     user: dict[str, Any] = Depends(get_current_tg_user),
 ) -> dict[str, Any]:
-    global _roblox_cookie_alert_ts
+    global _roblox_cookie_alert_ts, _ashop_gp_stock_cache
     verify_csrf_origin(request, allow_missing=True)
     _require_admin_user(user)
     act = (body.action or "save").strip().lower()
@@ -7964,6 +8079,7 @@ async def admin_manage_roblox_cookie(
         with _group_elig_lock:
             _group_elig_cache.clear()
         _roblox_cookie_alert_ts = 0.0
+        _ashop_gp_stock_cache = None
         return {"ok": True, "configured": False, "message": "Roblox cookie cleared."}
 
     if act == "test":
@@ -7994,6 +8110,7 @@ async def admin_manage_roblox_cookie(
     with _group_elig_lock:
         _group_elig_cache.clear()
     _roblox_cookie_alert_ts = 0.0
+    _ashop_gp_stock_cache = None
     return {
         "ok": True,
         "configured": True,

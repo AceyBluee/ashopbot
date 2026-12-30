@@ -255,6 +255,9 @@ DEFAULT_DONE_MESSAGE = (
 DEFAULT_GIFTCARD_ROBUX = 1000
 DEFAULT_GIFTCARD_SALE = 62000
 DEFAULT_GIFTCARD_COST = 53900
+DEFAULT_GIFTCARD_500_ROBUX = 500
+DEFAULT_GIFTCARD_500_SALE = 35000
+DEFAULT_GIFTCARD_500_COST = 29500
 
 DEFAULT_PLUS_GUIDE = (
     "⚡ <b>Roblox Plus Transfer Guide</b>\n\n"
@@ -1272,7 +1275,8 @@ async def init_db(application: Application = None):
         catalog_seeds = [
             ('robux-plus', 'robux', 'Robux', 'Robux', 'Roblox Plus Transfer', 'Roblox Plus Transfer', 'PLUS', 'Instant • 1–5 min', 'အမြန် • ၁–၅ မိနစ်', 1, 10, 'robux-coin'),
             ('robux-group', 'robux', 'Robux', 'Robux', 'Robux Group Payout', 'Robux Group Payout', 'GROUP', 'Lowest Rate • 15d Group', 'အသက်သာဆုံး • ၁၅ ရက် Group', 1, 20, 'robux-coin'),
-            ('robux-giftcard', 'robux', 'Robux', 'Robux', '$10 Roblox Gift Card', '$10 Roblox Gift Card', 'GIFTCARD', 'Global Code • 10–30 min', 'တရားဝင်ကုဒ် • ၁၀–၃၀ မိနစ်', 1, 30, 'roblox-mark'),
+            ('robux-giftcard-500', 'robux', 'Robux', 'Robux', '500 Robux Gift Card [Global]', '500 Robux Gift Card [Global]', 'GIFTCARD', 'Direct 500 R$ • Global', '500 R$ တိုက်ရိုက် • Global', 1, 25, 'roblox-mark'),
+            ('robux-giftcard', 'robux', 'Robux', 'Robux', '1,000 Robux Gift Card [Global]', '1,000 Robux Gift Card [Global]', 'GIFTCARD', 'Direct 1,000 R$ • Global', '1,000 R$ တိုက်ရိုက် • Global', 1, 30, 'roblox-mark'),
         ]
         await db.executemany('''
             INSERT OR IGNORE INTO miniapp_catalog (
@@ -1280,6 +1284,15 @@ async def init_db(application: Application = None):
                 title_en, title_my, method, badge_en, badge_my, in_stock, sort_order, icon_key
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ''', catalog_seeds)
+        # Idempotent migration for existing DBs: upgrade $10 label to 1,000 Robux Gift Card [Global]
+        await db.execute('''
+            UPDATE miniapp_catalog
+            SET title_en = '1,000 Robux Gift Card [Global]',
+                title_my = '1,000 Robux Gift Card [Global]',
+                badge_en = 'Direct 1,000 R$ • Global',
+                badge_my = '1,000 R$ တိုက်ရိုက် • Global'
+            WHERE product_id = 'robux-giftcard' AND title_en LIKE '%$10%'
+        ''')
 
         # Seed default custom buttons only for non-empty valid URLs
         cursor = await db.execute("SELECT COUNT(*) FROM custom_buttons")
@@ -1307,6 +1320,9 @@ async def init_db(application: Application = None):
             ('gp_buy_rate', '36'),
             ('gc_10_sell', str(DEFAULT_GIFTCARD_SALE)),
             ('gc_10_buy', str(DEFAULT_GIFTCARD_COST)),
+            ('gc_500_sell', str(DEFAULT_GIFTCARD_500_SALE)),
+            ('gc_500_buy', str(DEFAULT_GIFTCARD_500_COST)),
+            ('ashop_sync_gp_stock', '1'),
             ('toggle_gc_available', '1'),
             ('vouch_comment_count', '400'),
             ('friend_tg_id', str(FRIEND_USER_ID)),
@@ -3500,34 +3516,42 @@ def mask_giftcard_codes_list(codes: list[str]) -> list[str]:
 
 
 def format_giftcard_item_label(robux_amount: int, short: bool = False) -> str:
-    """Formats a human-readable gift card item label (e.g. '2x $10 Gift Card', never '$20')."""
+    """Formats a human-readable Global direct-Robux gift card label."""
     amt = int(robux_amount or 0)
     if 1 <= amt <= 20:
         qty = amt
         rbx = qty * 1000
     else:
         rbx = amt if amt > 0 else DEFAULT_GIFTCARD_ROBUX
+        if rbx == 500:
+            return "500 R$ Gift Card [Global]" if short else "500 Robux Gift Card [Global]"
+        if rbx > 500 and rbx % 500 == 0 and rbx % 1000 != 0:
+            qty500 = rbx // 500
+            return (
+                f"{qty500}x 500 R$ Gift Card [Global]"
+                if short
+                else f"{qty500}x 500 Robux Gift Card [Global]"
+            )
         if rbx >= 1000 and rbx % 1000 == 0:
             qty = rbx // 1000
         elif rbx % 100 == 0:
-            usd = rbx // 100
             return (
-                f"${usd} Gift Card ({rbx:,} R$)"
+                f"{rbx:,} R$ Gift Card [Global]"
                 if short
-                else f"${usd} Roblox Digital Gift Card - {rbx:,} Robux"
+                else f"{rbx:,} Robux Gift Card [Global]"
             )
         else:
             return (
                 f"Gift Card ({rbx:,} R$)"
                 if short
-                else f"Roblox Digital Gift Card - {rbx:,} Robux"
+                else f"Roblox Gift Card [Global] - {rbx:,} Robux"
             )
     if qty == 1:
-        return "$10 Gift Card (1,000 R$)" if short else "$10 Roblox Digital Gift Card - 1,000 Robux"
+        return "1,000 R$ Gift Card [Global]" if short else "1,000 Robux Gift Card [Global]"
     return (
-        f"{qty}x $10 Gift Card ({rbx:,} R$)"
+        f"{qty}x 1,000 R$ Gift Card [Global]"
         if short
-        else f"{qty}x $10 Roblox Digital Gift Card - {rbx:,} Robux"
+        else f"{qty}x 1,000 Robux Gift Card [Global]"
     )
 
 

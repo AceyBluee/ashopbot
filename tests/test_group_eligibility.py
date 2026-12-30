@@ -311,6 +311,89 @@ class GroupEligibilityTests(unittest.TestCase):
             else:
                 os.environ["ASHOP_ROBLOX_COOKIE"] = orig_env_cookie
 
+    def test_wave55_gc500_global_reminder_gp_stock_and_resell_rates(self) -> None:
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        import miniapp_auth
+
+        # 1) Global gift card labels & direct-Robux redemption text
+        self.assertEqual(config_db.format_giftcard_item_label(500, short=False), "500 Robux Gift Card [Global]")
+        self.assertEqual(config_db.format_giftcard_item_label(1000, short=False), "1,000 Robux Gift Card [Global]")
+        self.assertEqual(config_db.format_giftcard_item_label(1500, short=False), "3x 500 Robux Gift Card [Global]")
+        rem = orders_crm.build_giftcard_redemption_reminder(500)
+        self.assertIn("500 Robux", rem)
+        self.assertNotIn("Convert to Robux", rem)
+
+        # 2) Live AShop Group Robux balance helper
+        miniapp_api._ashop_gp_stock_cache = None
+        with (
+            patch.object(miniapp_api, "get_ashop_roblox_cookie", return_value="alt_cookie_123"),
+            patch.object(miniapp_api, "get_ashop_own_group_ids", return_value=[574707928]),
+            patch.object(miniapp_api, "roblox_http_request", AsyncMock(return_value=(200, b'{"robux":2448}'))),
+        ):
+            snap = asyncio.run(miniapp_api._get_live_ashop_gp_stock(force=True))
+        self.assertEqual(snap["available_robux"], 2448)
+        self.assertEqual(snap["status"], "ok")
+
+        # 3) 500 R$ Global Gift Card checkout charges configured 35,000 Ks sell / 29,500 Ks cost
+        #    and Admin Controls updates resell rates + ashop_sync_gp_stock
+        async def _seed():
+            async with config_db.open_db() as db:
+                await config_db.ensure_customer_row(db, 999111, "buyer_gc", "Buyer GC")
+                await db.commit()
+        asyncio.run(_seed())
+
+        app = FastAPI()
+        app.include_router(miniapp_api.router)
+        app.dependency_overrides[miniapp_auth.get_current_tg_user] = lambda: {"id": 999111, "username": "buyer_gc", "full_name": "Buyer GC", "auth_type": "telegram_miniapp", "email_verified": True}
+        client = TestClient(app)
+
+        r_chk = client.post(
+            "/api/miniapp/checkouts",
+            json={"items": [{"product_id": "robux-giftcard-500", "amount": 2}]},
+        )
+        self.assertEqual(r_chk.status_code, 200, r_chk.text)
+        body_chk = r_chk.json()
+        self.assertEqual(body_chk["quoted_total_mmk"], 70000)
+
+        # Confirm cost_price stored accurately inside miniapp_checkouts (2 * 29,500 = 59,000)
+        async def _read_cost():
+            async with config_db.open_db() as db:
+                row = await (await db.execute("SELECT items_json FROM miniapp_checkouts WHERE checkout_id = ?", (body_chk["checkout_id"],))).fetchone()
+                return json.loads(row[0])[0]
+        it_saved = asyncio.run(_read_cost())
+        self.assertEqual(it_saved["cost_price"], 59000)
+        self.assertEqual(it_saved["gc_robux_per_card"], 500)
+        self.assertIn("500 Robux Gift Card [Global]", it_saved["item_label"])
+
+        # Admin controls updates resell rates + group sync
+        with patch.object(miniapp_api, "is_admin", return_value=True):
+            r_adm = client.post(
+                "/api/miniapp/admin/controls",
+                json={
+                    "ashop_sync_gp_stock": False,
+                    "plus_buy_rate": 58,
+                    "gp_buy_rate": 50,
+                    "gc_10_buy": 55000,
+                    "gc_500_sell": 36000,
+                    "gc_500_buy": 30000,
+                    "bf_gp_buy_rate": 32,
+                },
+            )
+        self.assertEqual(r_adm.status_code, 200, r_adm.text)
+        c = r_adm.json()["controls"]
+        self.assertFalse(c["ashop_sync_gp_stock"])
+        self.assertEqual(c["plus_buy_rate"], 58.0)
+        self.assertEqual(c["gp_buy_rate"], 50.0)
+        self.assertEqual(c["gc_10_buy"], 55000)
+        self.assertEqual(c["gc_500_sell"], 36000)
+        self.assertEqual(c["gc_500_buy"], 30000)
+        self.assertEqual(c["bf_gp_buy_rate"], 32.0)
+
+        # Verify review channel CTA uses bot link, NOT personal username
+        fake_bot = type("Bot", (), {"username": "ashopautobot"})()
+        self.assertEqual(orders_crm._get_public_buy_app_url(fake_bot), "https://t.me/ashopautobot?start=reviews")
+
 
 if __name__ == "__main__":
     unittest.main()

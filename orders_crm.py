@@ -5611,7 +5611,7 @@ async def complete_order_by_ref(
         elif str(order_method or "").upper() == "BF_GAMEPASS":
             item_disp = f"{order_item_label or 'Blox Fruits Pass/Perm'} ({order[4]:,} MMK)"
         else:
-            bonus_note = f" (incl. +{order_bonus_robux:,} 🎄 Bonus)" if order_bonus_robux > 0 else ""
+            bonus_note = f" (incl. +{order_bonus_robux:,} 🎁 Bonus)" if order_bonus_robux > 0 else ""
             item_disp = f"{order[3]:,} Robux{bonus_note} ({order[4]:,} MMK)"
         public_receipt = (
             f"{header}\n\n"
@@ -5621,8 +5621,8 @@ async def complete_order_by_ref(
             f"{duration_line}"
             f"<tg-emoji emoji-id='5956502869363396895'>🖥</tg-emoji> Ref: <code>{safe_ref}</code>"
         )
-        dm_url = await get_admin_dm_url()
-        public_markup = InlineKeyboardMarkup([[InlineKeyboardButton("🛒 Buy Robux", url=dm_url)]]) if is_valid_http_url(dm_url) else None
+        buy_app_url = _get_public_buy_app_url(bot)
+        public_markup = InlineKeyboardMarkup([[InlineKeyboardButton("🛒 Buy Robux", url=buy_app_url)]]) if is_valid_http_url(buy_app_url) else None
         try:
             public_banner = await generate_order_receipt_image(
                 ref_id,
@@ -6430,14 +6430,22 @@ async def cmd_gcsale(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await _handle_group_giftcard_order(update, context, is_silent=True)
 
 
+def _get_public_buy_app_url(bot) -> str:
+    """Returns the Telegram bot/app deep link for public review channel 'Buy Robux' CTAs."""
+    bot_uname = str(getattr(bot, "username", None) or "").strip().lstrip("@")
+    if not bot_uname:
+        bot_uname = "ashopautobot"
+    return f"https://t.me/{bot_uname}?start=reviews"
+
+
 def build_giftcard_redemption_reminder(robux_amount: int = DEFAULT_GIFTCARD_ROBUX) -> str:
-    """Builds a clean Burmese gift card redemption reminder without em-dashes."""
+    """Builds a clean Burmese Global direct-Robux gift card redemption guide."""
     rbx_equiv = get_giftcard_robux_equiv(robux_amount)
     return (
-        "🎁 <b>Gift Card Redeem လုပ်နည်း</b>\n\n"
-        "1. ဖုန်း Browser (Chrome / Safari) မှတစ်ဆင့် <b>roblox.com/redeem</b> သို့ ဝင်ပြီး မိမိ Roblox Account ဖြင့် Login ဝင်ပါ။\n"
-        "2. အပေါ်က Code ကို Copy ယူပြီး Redeem နှိပ်ပါ။\n"
-        f"3. Credit ဝင်ပြီးပါက Website ပေါ်မှာပဲ <b>Convert to Robux</b> ကို နှိပ်ပေးမှ Robux အပြည့် ({rbx_equiv:,}+ Robux) ရရှိမှာ ဖြစ်ပါတယ်ဗျ။\n\n"
+        "🎁 <b>Gift Card Redeem လုပ်နည်း (Global)</b>\n\n"
+        "1. ဖုန်း Browser (Chrome / Safari) မှ <b>roblox.com/redeem</b> သို့ဝင်ပြီး မိမိ Roblox Account ဖြင့် Login ဝင်ပါ။\n"
+        "2. အပေါ်က PIN Code ကို Copy ယူပြီး Redeem နှိပ်ပါ။\n"
+        f"3. <b>{rbx_equiv:,} Robux</b> သည် မိမိ Robux Balance ထဲသို့ <b>တိုက်ရိုက်</b> ဝင်ရောက်သွားပါမည် (Global Code ဖြစ်၍ မည်သည့် Region မဆို သုံးနိုင်ပြီး Credit မှ Robux ပြောင်းစရာ မလိုပါ)။\n\n"
         "ဝယ်ယူအားပေးမှုအတွက် ကျေးဇူးတင်ပါတယ်ဗျ 🙏"
     )
 
@@ -7094,8 +7102,8 @@ async def complete_giftcard_order_by_ref(
             f"{duration_line}"
             f"<tg-emoji emoji-id='5956502869363396895'>🖥</tg-emoji> Ref: <code>{safe_ref}</code>"
         )
-        dm_url = await get_admin_dm_url()
-        public_markup = InlineKeyboardMarkup([[InlineKeyboardButton("🛒 Buy Robux", url=dm_url)]]) if is_valid_http_url(dm_url) else None
+        buy_app_url = _get_public_buy_app_url(bot)
+        public_markup = InlineKeyboardMarkup([[InlineKeyboardButton("🛒 Buy Robux", url=buy_app_url)]]) if is_valid_http_url(buy_app_url) else None
         try:
             await bot.send_photo(
                 chat_id=PUBLIC_RECEIPT_CHANNEL_ID,
@@ -11258,8 +11266,12 @@ async def approve_miniapp_checkout(
                 raw_amt = int(it.get("amount") or 0)
                 bonus_r = 0
                 promo_tag_val = ""
-                if method == "GIFTCARD" and 0 < raw_amt <= 20:
-                    amt = raw_amt * DEFAULT_GIFTCARD_ROBUX
+                if method == "GIFTCARD":
+                    per_card = int(
+                        it.get("gc_robux_per_card")
+                        or (500 if str(it.get("product_id") or "") == "robux-giftcard-500" else DEFAULT_GIFTCARD_ROBUX)
+                    )
+                    amt = (raw_amt * per_card) if (0 < raw_amt <= 20) else raw_amt
                 elif method == "BF_GAMEPASS":
                     amt = int(it.get("gp_robux") or 0) or raw_amt
                 else:
@@ -11294,7 +11306,12 @@ async def approve_miniapp_checkout(
                         if not dup_claim:
                             bonus_r = raw_bonus
                             promo_tag_val = "APP_FIRST_5PCT"
-                item_lbl = str(it.get("item_label") or it.get("title_en") or "").strip() if method == "BF_GAMEPASS" else ""
+                if method == "BF_GAMEPASS":
+                    item_lbl = str(it.get("item_label") or it.get("title_en") or "").strip()
+                elif method == "GIFTCARD":
+                    item_lbl = str(it.get("item_label") or format_giftcard_item_label(amt, short=False)).strip()
+                else:
+                    item_lbl = ""
                 if it.get("is_preorder"):
                     if not promo_tag_val:
                         promo_tag_val = "PREORDER"
