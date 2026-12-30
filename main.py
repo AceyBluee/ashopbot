@@ -132,6 +132,7 @@ from orders_crm import (
     cmd_bshop_limit,
     cmd_bshop_send,
     cmd_check,
+    cmd_checkgroup,
     cmd_checkouts,
     cmd_creators,
     cmd_creatorstats,
@@ -2343,13 +2344,13 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             return
         ref_id = data.replace("bshop_send_", "").strip()
         try:
-            await query.answer(f"🤖 Sending {ref_id} via BShop Plus...")
+            await query.answer(f"🤖 Sending {ref_id} via BShop...")
         except Exception:
             pass
         ok_bs, bs_msg = await submit_order_to_bshop(context.bot, ref_id)
         if ok_bs:
             caption_or_text = query.message.caption_html if query.message.caption else query.message.text_html
-            new_text = f"{caption_or_text}\n\n🤖 <b>Queued on BShop Plus (Auto-Polling)</b>"
+            new_text = f"{caption_or_text}\n\n🤖 <b>Queued on BShop (Auto-Polling)</b>"
             queued_markup = InlineKeyboardMarkup([[
                 InlineKeyboardButton("🔄 Check BShop Status", callback_data=f"bshop_check_{ref_id}"),
                 InlineKeyboardButton("✅ Done Manually", callback_data=f"fulfill_{ref_id}"),
@@ -3152,6 +3153,7 @@ def main():
     app.add_handler(CommandHandler("bfs", cmd_bfs))
     app.add_handler(CommandHandler("setminiapp", cmd_setminiapp))
     app.add_handler(CommandHandler("setrblxgroups", cmd_setrblxgroups))
+    app.add_handler(CommandHandler("checkgroup", cmd_checkgroup))
     app.add_handler(CommandHandler(["walletadd", "addbal"], cmd_walletadd))
     app.add_handler(CommandHandler(["setbal", "setwallet"], cmd_setbal))
     app.add_handler(CommandHandler(["appusers", "users"], cmd_appusers))

@@ -90,10 +90,13 @@ async def _curl_request(
     url: str,
     json_body: dict | None = None,
     timeout: int = 8,
+    extra_headers: dict[str, str] | None = None,
 ) -> tuple[int, bytes]:
     """
     Executes an IPv4 HTTP request via async `curl -4` subprocess.
     Handles both JSON GET/POST requests and binary PNG downloads cleanly.
+    When extra_headers are supplied (e.g. Cookie), passes them via `-K -` stdin
+    so secrets never appear in process argv / /proc/<pid>/cmdline.
     Raises FileNotFoundError if `curl` is not installed.
     """
     if not str(url or "").startswith("https://"):
@@ -110,9 +113,20 @@ async def _curl_request(
         "-A", _ROBLOX_HEADERS["User-Agent"],
         "-w", "\n%{http_code}",
     ]
-    payload_bytes: bytes | None = None
-    if json_body is not None:
-        payload_bytes = json.dumps(json_body).encode("utf-8")
+    stdin_bytes: bytes | None = None
+    if extra_headers and json_body is None:
+        cfg_lines: list[str] = []
+        for hk, hv in extra_headers.items():
+            clean_k = str(hk).replace("\r", "").replace("\n", "").strip()
+            clean_v = str(hv).replace("\r", "").replace("\n", "").strip()
+            escaped = f"{clean_k}: {clean_v}".replace("\\", "\\\\").replace('"', '\\"')
+            cfg_lines.append(f'header = "{escaped}"')
+        cmd.extend(["-K", "-"])
+        stdin_bytes = ("\n".join(cfg_lines) + "\n").encode("utf-8")
+        if not any(str(k).lower() == "accept" for k in extra_headers):
+            cmd.extend(["-H", "Accept: application/json"])
+    elif json_body is not None:
+        stdin_bytes = json.dumps(json_body).encode("utf-8")
         cmd.extend([
             "-H", "Content-Type: application/json",
             "-H", "Accept: application/json",
@@ -125,13 +139,13 @@ async def _curl_request(
 
     proc = await asyncio.create_subprocess_exec(
         *cmd,
-        stdin=asyncio.subprocess.PIPE if payload_bytes is not None else asyncio.subprocess.DEVNULL,
+        stdin=asyncio.subprocess.PIPE if stdin_bytes is not None else asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
     try:
         stdout, stderr = await asyncio.wait_for(
-            proc.communicate(input=payload_bytes),
+            proc.communicate(input=stdin_bytes),
             timeout=timeout + 3,
         )
     except asyncio.TimeoutError:
@@ -159,15 +173,23 @@ async def roblox_http_request(
     url: str,
     json_body: dict | None = None,
     timeout: int = 8,
+    extra_headers: dict[str, str] | None = None,
 ) -> tuple[int, bytes]:
     """
     Primary Roblox HTTP helper: uses `curl -4` first (avoids httpx TLS tarpit on VPS),
-    falling back to the shared IPv4 `httpx.AsyncClient` only if `curl` is missing.
+    falling back to the shared IPv4 `httpx.AsyncClient` only if `curl` is missing
+    (or when both extra_headers and json_body are supplied together).
     """
     global _curl_available
-    if _curl_available is not False:
+    if _curl_available is not False and not (extra_headers and json_body is not None):
         try:
-            status, body = await _curl_request(method, url, json_body=json_body, timeout=timeout)
+            status, body = await _curl_request(
+                method,
+                url,
+                json_body=json_body,
+                timeout=timeout,
+                extra_headers=extra_headers,
+            )
             _curl_available = True
             return status, body
         except FileNotFoundError:
@@ -175,10 +197,11 @@ async def roblox_http_request(
             print("[ROBLOX HTTP] curl binary not found — falling back to IPv4 httpx client.")
 
     client = get_roblox_http_client()
+    hdrs = dict(extra_headers) if extra_headers else None
     if method.upper() == "POST":
-        resp = await client.post(url, json=json_body)
+        resp = await client.post(url, json=json_body, headers=hdrs)
     else:
-        resp = await client.get(url)
+        resp = await client.get(url, headers=hdrs)
     return resp.status_code, resp.content
 
 

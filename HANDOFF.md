@@ -22,7 +22,24 @@
 | **Actions Needed (NEW)** | `action_group_id` | `-5537701992` | Failures, BShop errors, stale orders, `notify_ops_error` (`/setactiongroup`) |
 | **Data Backup (NEW)** | `backup_group_id` | `-5431019858` | Automated 6h SQLite backups (`/setbackupgroup`) |
 
-## 0. Wave 5.2 — 9 Roblox Groups Live + Group Parser/Cache Fixes (2026-12-30)
+## 0. Wave 5.3 — Group Payout Eligibility (Phase A + Phase B Check) & BShop Group Payout Send (2026-12-30)
+- **Unified Per-Group Eligibility Engine (`GET /api/miniapp/tools/group-eligibility?username=...`):**
+  - Checks public Roblox membership across all 9 groups (`groups.roblox.com/v2/users/{uid}/groups/roles`), live partner eligibility via BShop `check_eligibility_batch()` (GP 2–9, zero cookies), and optional direct Roblox eligibility for `AShop Group` (`574707928`) via `economy.roblox.com/v1/groups/{gid}/users-payout-eligibility` when `ASHOP_ROBLOX_COOKIE` is set in VPS `.env`.
+  - Secure cookie handling in `receipt_gen.py` (`curl -4 -K -` stdin so `.ROBLOSECURITY` never appears in process argv); debounced 6h alert to `Actions Needed` on `401/403` with graceful fallback. Customer responses never expose `"BShop"` or `"cookie"`.
+- **Phase A BShop Group Payout Dispatch + `/checkgroup`:**
+  - Extended `submit_order_to_bshop()` (`orders_crm.py`) to support `GROUP` orders `>= 1,000 R$` with pre-flight `check_eligibility_batch()`, quote check, and `delivery_channel="group_payout"`; orders `< 1,000 R$` or ineligible abort cleanly with `0 MMK` spent.
+  - Wired `Send via BShop` button on Telegram order cards + `BShop GP` button on `AdminPanelSheet.tsx` for `GROUP >= 1,000 R$`, plus `Group Payout` status inside `/bshop`.
+  - Added admin bot command `/checkgroup <username>` (`cmd_checkgroup`) showing per-group verdicts + BShop & cookie diagnostics.
+- **Mini App UI (`ReceiveCheckSheet.tsx`, `PreCheckoutCheckModal.tsx`, `CheckoutSetupPage.tsx`):**
+  - `ReceiveCheckSheet` auto-runs live check showing overall verdict banner + all 9 groups with status pills (`Eligible` / `Waiting 14d` / `Joined` / `Not Joined`) and direct `Join` links on missing groups.
+  - `PreCheckoutCheckModal` `group` stage auto-checks buyers before payment: green `Continue to Pay` if eligible, amber/red blocker with `Join` links + `Switch to $10 Gift Card` if waiting/not joined, graceful manual fallback on unverified/API blip.
+- **Verified live (2026-12-30):**
+  - `tests.test_group_eligibility` + `tests.test_wave5_features` → **11/11 PASS**; `tsc --noEmit` 0 errors; Vite build `1.54s`; Playwright `390x844` visual checks (`ge_receive_check_ok.png`, `ge_receive_check_wait.png`, `ge_receive_check_new.png`).
+  - Live `GET /api/miniapp/tools/group-eligibility?username=AceyDaCool` → `overall_status: "eligible"`, `eligible_count: 8`, `joined_count: 9`, GP 1 `joined_unverified`, GP 2–9 `eligible`.
+  - Live `GET /api/miniapp/tools/group-eligibility?username=Roblox` → `overall_status: "not_joined"`, `can_buy_now: false`.
+  - **Next (optional):** To activate Phase B direct eligibility on `AShop Group` (`574707928`), add a dedicated payout-role alt's `.ROBLOSECURITY` as `ASHOP_ROBLOX_COOKIE` in VPS `.env`, restart `ashop-bot`, and verify with `/checkgroup AceyDaCool`. Once confirmed working on VPS IP, we can build Phase B auto-payout.
+
+## 0a. Wave 5.2 — 9 Roblox Groups Live + Group Parser/Cache Fixes (2026-12-30)
 - **9 Roblox Payout Groups configured in production (`bot_config.roblox_group_ids`):**
   - GP 1 `574707928` (`AShop Group` — owner `AceyDaCool`)
   - GP 2–9 `33181437, 1037533108, 453327573, 1071657057, 823506371, 644359988, 475270257, 374195991` (BShop partner groups)

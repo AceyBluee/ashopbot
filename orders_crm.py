@@ -33,6 +33,8 @@ from bshop_client import (
     bshop_bf_create_order,
     bshop_bf_release_hold,
     cancel_order as bshop_cancel_order,
+    check_eligibility_batch as bshop_check_eligibility_batch,
+    create_order as bshop_create_order,
     get_balance as bshop_get_balance,
     get_balance_transactions as bshop_get_balance_transactions,
     get_order as bshop_get_order,
@@ -1402,6 +1404,72 @@ async def reject_wallet_topup(bot, topup_id: str, actor_id: int, reason: str) ->
             except Exception:
                 pass
     return {"ok": True, "status": "rejected", "topup_id": tid, "reason": reason}
+
+
+async def cmd_checkgroup(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Admin command: /checkgroup <roblox_username> — checks payout eligibility across ALL configured groups."""
+    if not is_admin(update.effective_user.id, update.effective_chat.id):
+        return
+    args = context.args or []
+    if not args:
+        await update.message.reply_text(
+            "👥 <b>Group Payout Eligibility Check</b>\n"
+            "Usage: <code>/checkgroup &lt;roblox_username&gt;</code>",
+            parse_mode="HTML",
+        )
+        return
+    target = args[0].strip().lstrip("@")
+    wait_msg = await update.message.reply_text(
+        f"⏳ Checking group payout eligibility for <code>@{html.escape(target)}</code>...",
+        parse_mode="HTML",
+    )
+    try:
+        import miniapp_api
+        res = await miniapp_api.evaluate_group_payout_eligibility(
+            target, bypass_cache=True, include_admin_meta=True
+        )
+    except Exception as e_chk:
+        detail = getattr(e_chk, "detail", None) or str(e_chk)
+        await wait_msg.edit_text(
+            f"❌ Eligibility check failed for <code>@{html.escape(target)}</code>: {html.escape(str(detail))}",
+            parse_mode="HTML",
+        )
+        return
+
+    status_icon = {
+        "eligible": "✅ Eligible",
+        "waiting_cooldown": "⏳ Waiting 14d",
+        "joined_unverified": "🔵 Joined (unverified)",
+        "not_joined": "❌ Not Joined",
+        "restricted": "🚫 Restricted",
+    }
+    overall = str(res.get("overall_status") or "not_joined")
+    lines = [
+        f"👥 <b>Group Eligibility — @{html.escape(str(res.get('username') or target))}</b> (<code>{res.get('user_id')}</code>)",
+        f"• <b>Verdict:</b> {status_icon.get(overall, overall)} ({res.get('eligible_count', 0)}/{res.get('total_groups', 0)} ready · {res.get('joined_count', 0)} joined)\n",
+    ]
+    for g in (res.get("groups") or []):
+        st_lbl = status_icon.get(str(g.get("status") or ""), str(g.get("status") or ""))
+        lines.append(f"{g.get('index', '?')}. {html.escape(str(g.get('name') or ''))} — {st_lbl}")
+
+    meta = res.get("_admin_meta") or {}
+    ck_cfg = meta.get("ashop_cookie_configured")
+    ck_val = meta.get("ashop_cookie_valid")
+    if not ck_cfg:
+        ck_line = "not set (membership only)"
+    elif ck_val is True:
+        ck_line = "active ✅"
+    elif ck_val is False:
+        ck_line = "expired/401/403 ⚠️"
+    else:
+        ck_line = "set"
+    lines.append(
+        "\n<i>Diagnostics: "
+        f"BShop={html.escape(str(meta.get('bshop_status') or 'n/a'))}"
+        + (f" ({html.escape(str(meta.get('bshop_reason')))})" if meta.get("bshop_reason") else "")
+        + f" · AShop cookie={ck_line}</i>"
+    )
+    await wait_msg.edit_text("\n".join(lines), parse_mode="HTML")
 
 
 async def cmd_setrblxgroups(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -9690,8 +9758,9 @@ def build_order_card_keyboard(
     method: str,
     roblox_user: str,
     btn_amt: str,
+    robux_amount: int = 0,
 ) -> InlineKeyboardMarkup | None:
-    """Builds the Ops/Order group action buttons; adds 1-click BShop send on PLUS, Enter PIN(s) on GIFTCARD & Pause Timer."""
+    """Builds the Ops/Order group action buttons; adds 1-click BShop send on PLUS and GROUP (>= 1,000 R$), Enter PIN(s) on GIFTCARD & Pause Timer."""
     m_up = str(method or "").upper().strip()
     if m_up == "BLOXFRUIT":
         return None
@@ -9707,7 +9776,21 @@ def build_order_card_keyboard(
         ),
         InlineKeyboardButton("⏸ Pause", callback_data=f"order_pause_{ref_id}"),
     ]]
-    if m_up == "PLUS" and is_bshop_configured(require_secret=True):
+    show_bshop = False
+    if is_bshop_configured(require_secret=True):
+        if m_up == "PLUS":
+            show_bshop = True
+        elif m_up == "GROUP":
+            amt_num = int(robux_amount or 0)
+            if amt_num <= 0:
+                m_digits = re.search(r"([\d,]+)\s*R\$", str(btn_amt or ""))
+                if m_digits:
+                    try:
+                        amt_num = int(m_digits.group(1).replace(",", ""))
+                    except ValueError:
+                        amt_num = 0
+            show_bshop = amt_num >= 1000
+    if show_bshop:
         rows.append([
             InlineKeyboardButton("🤖 Send via BShop", callback_data=f"bshop_send_{ref_id}")
         ])
@@ -9775,6 +9858,12 @@ async def render_bshop_status_view() -> tuple[str, InlineKeyboardMarkup]:
     plus_reason = str(plus_st.get("reason") or "")
     plus_eta = str(plus_st.get("eta") or "N/A")
 
+    gp_st = status_res.get("group_payout") or {}
+    gp_enabled = bool(gp_st.get("enabled", False))
+    gp_online = bool(gp_st.get("online"))
+    gp_status_str = str(gp_st.get("status") or ("available" if gp_online else "offline"))
+    gp_eta = str(gp_st.get("eta") or "N/A")
+
     bal_lines = []
     if isinstance(bal_res, dict):
         dealer = bal_res.get("dealer") or {}
@@ -9808,13 +9897,15 @@ async def render_bshop_status_view() -> tuple[str, InlineKeyboardMarkup]:
 
     agent_icon = "🟢 Online" if agent_online else "🔴 Offline"
     plus_icon = "🟢 Online" if (plus_enabled and plus_online) else "🔴 Offline"
+    gp_icon = "🟢 Online" if (gp_enabled and gp_online) else "🔴 Offline"
     reason_note = f" · <i>{html.escape(plus_reason)}</i>" if (plus_reason and plus_reason != plus_status_str) else ""
     secret_line = "• <b>Order Sending:</b> ✅ Key + Secret Ready" if secret_ready else "• <b>Order Sending:</b> ⚠️ Missing <code>BSHOP_WHOLESALE_SECRET</code> (read-only)"
 
     msg = (
-        f"🤖 <b>BShop Plus Auto-Send ({env_label})</b>\n\n"
+        f"🤖 <b>BShop Wholesale Auto-Send ({env_label})</b>\n\n"
         f"• <b>Laptop Agent:</b> {agent_icon}\n"
         f"• <b>Plus Delivery:</b> {plus_icon} ({html.escape(plus_status_str)}, ETA: {html.escape(plus_eta)}{reason_note})\n"
+        f"• <b>Group Payout:</b> {gp_icon} ({html.escape(gp_status_str)}, ETA: {html.escape(gp_eta)}, min 1,000 R$)\n"
         + ("\n".join(bal_lines) + "\n" if bal_lines else "")
         + f"{secret_line}\n"
         f"• <b>Watched BShop Orders:</b> <code>{in_flight}</code>"
@@ -9868,8 +9959,11 @@ async def _submit_order_to_bshop_inner(
             order_method, cur_delivered, cur_supplier, cur_sup_no, cur_sup_status, cur_idem
         ) = row
 
-        if str(order_method or "").upper().strip() != "PLUS":
-            return False, f"⚠️ <code>{html.escape(ref_id)}</code> is <b>{html.escape(order_method)}</b>. BShop integration is for <b>PLUS</b> orders only."
+        m_up = str(order_method or "").upper().strip()
+        if m_up not in ("PLUS", "GROUP"):
+            return False, f"⚠️ <code>{html.escape(ref_id)}</code> is <b>{html.escape(order_method)}</b>. BShop integration is for <b>PLUS</b> and <b>GROUP</b> orders only."
+        bshop_channel = "group_payout" if m_up == "GROUP" else "plus"
+        chan_label = "Group Payout" if m_up == "GROUP" else "Plus Auto-Send"
 
         if cur_status not in ("PENDING", "PARTIAL", "ON_HOLD"):
             return False, f"⚠️ <code>{html.escape(ref_id)}</code> is <b>{html.escape(cur_status)}</b> and cannot be dispatched."
@@ -9907,7 +10001,14 @@ async def _submit_order_to_bshop_inner(
         else:
             is_partial_chunk = False
 
-    # Pre-check live Plus sender availability (read-only) before risking a mutating call
+    if bshop_channel == "group_payout" and send_robux < 1000:
+        return False, (
+            f"⚠️ <b>Below BShop Group Payout Minimum (1,000 R$)</b>\n"
+            f"Order <code>{html.escape(ref_id)}</code> is <code>{send_robux:,} R$</code>. Fulfill orders under 1,000 R$ manually from <b>AShop Group (GP 1)</b>.\n"
+            f"<i>0 MMK spent — order kept {html.escape(cur_status)}.</i>"
+        )
+
+    # Pre-check live sender availability (read-only) before risking a mutating call
     try:
         st = await bshop_get_status()
     except BShopAPIError as e_st:
@@ -9915,23 +10016,44 @@ async def _submit_order_to_bshop_inner(
     except Exception as e_st:
         return False, f"❌ BShop status check failed: <code>{html.escape(str(e_st))}</code>\n<i>0 MMK spent — order kept {cur_status}.</i>"
 
-    plus_st = st.get("plus") or {}
-    if not st.get("agent_online") or not plus_st.get("enabled", True) or not plus_st.get("online"):
-        reason = plus_st.get("reason") or plus_st.get("status") or "offline"
+    chan_st = st.get(bshop_channel) or {}
+    if not st.get("agent_online") or not chan_st.get("enabled", True) or not chan_st.get("online"):
+        reason = chan_st.get("reason") or chan_st.get("status") or "offline"
         return False, (
-            f"🔴 <b>BShop Plus Auto-Send is Offline</b> (<code>{html.escape(str(reason))}</code>).\n"
+            f"🔴 <b>BShop {chan_label} is Offline</b> (<code>{html.escape(str(reason))}</code>).\n"
             f"<i>Rejected cleanly — 0 MMK spent. Order <code>{html.escape(ref_id)}</code> remains {html.escape(cur_status)}.</i>"
         )
 
+    # Pre-flight Group Payout recipient eligibility check (zero MMK spent if ineligible)
+    if bshop_channel == "group_payout":
+        try:
+            elig = await bshop_check_eligibility_batch([r["username"] for r in recipients])
+        except BShopAPIError as e_el:
+            return False, f"❌ BShop eligibility check failed (<code>{html.escape(e_el.error_code)}</code>): {html.escape(e_el.friendly_message())}\n<i>0 MMK spent — order kept {cur_status}.</i>"
+        except Exception as e_el:
+            return False, f"❌ BShop eligibility check failed: <code>{html.escape(str(e_el))}</code>\n<i>0 MMK spent — order kept {cur_status}.</i>"
+        if not elig.get("all_eligible"):
+            bad_lines = [
+                f"• @{html.escape(str(it.get('username') or '?'))}: <code>{html.escape(str(it.get('status') or 'ineligible'))}</code>"
+                + (f" ({html.escape(str(it.get('reason')))})" if it.get("reason") else "")
+                for it in (elig.get("results") or [])
+                if str(it.get("status") or "").lower() != "eligible"
+            ]
+            return False, (
+                f"⛔ <b>Group Payout Eligibility Check Failed</b>\n"
+                + ("\n".join(bad_lines) if bad_lines else "One or more recipients are not eligible yet.")
+                + f"\n<i>0 MMK spent — order <code>{html.escape(ref_id)}</code> kept {html.escape(cur_status)}.</i>"
+            )
+
     # Pre-check price & wallet balance sufficiency (read-only)
     try:
-        q = await quote_plus_order(recipients, amount_robux=send_robux)
+        q = await quote_plus_order(recipients, amount_robux=send_robux, delivery_channel=bshop_channel)
     except BShopAPIError as e_q:
         return False, f"❌ BShop quote rejected (<code>{html.escape(e_q.error_code)}</code>): {html.escape(e_q.friendly_message())}\n<i>0 MMK spent — order kept {cur_status}.</i>"
     except Exception as e_q:
         return False, f"❌ BShop quote failed: <code>{html.escape(str(e_q))}</code>\n<i>0 MMK spent — order kept {cur_status}.</i>"
 
-    if not q.get("auto_delivery_online", True):
+    if bshop_channel == "plus" and not q.get("auto_delivery_online", True):
         return False, f"🔴 BShop Plus auto-delivery went offline before dispatch. <i>0 MMK spent — {html.escape(ref_id)} kept {html.escape(cur_status)}.</i>"
     if not q.get("can_pay_with_balance"):
         need_mmk = float(q.get("total_amount_mmk") or 0)
@@ -9960,12 +10082,22 @@ async def _submit_order_to_bshop_inner(
             await db.commit()
 
     try:
-        res_data = await place_plus_order(
-            recipients,
-            idempotency_key=idem_key,
-            notes=f"AShop {ref_id}",
-            require_auto_delivery=True,
-        )
+        if bshop_channel == "group_payout":
+            res_data = await bshop_create_order(
+                recipients,
+                idempotency_key=idem_key,
+                delivery_channel="group_payout",
+                pay_with_balance=True,
+                validate_eligibility=True,
+                notes=f"AShop {ref_id}",
+            )
+        else:
+            res_data = await place_plus_order(
+                recipients,
+                idempotency_key=idem_key,
+                notes=f"AShop {ref_id}",
+                require_auto_delivery=True,
+            )
     except BShopAPIError as e_ord:
         async with aiosqlite.connect(DB_PATH) as db:
             await db.execute(
@@ -10026,7 +10158,7 @@ async def _submit_order_to_bshop_inner(
         else ""
     )
     return True, (
-        f"🤖 <b>Sent to BShop Plus Auto-Send!</b>\n\n"
+        f"🤖 <b>Sent to BShop {chan_label}!</b>\n\n"
         f"• <b>AShop Ref:</b> <code>{html.escape(ref_id)}</code>\n"
         f"• <b>BShop Ref:</b> <code>{html.escape(bshop_order_no)}</code> (<i>{html.escape(bshop_status)}</i>)\n"
         f"• <b>Targets:</b> <code>{html.escape(rec_list)}</code>\n"

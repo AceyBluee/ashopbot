@@ -47,6 +47,7 @@ from bshop_client import (
     bshop_bf_get_values,
     bshop_bf_list_accounts,
     bshop_bf_release_hold,
+    check_eligibility_batch as bshop_check_eligibility_batch,
     get_balance as get_bshop_balance,
     get_status as get_bshop_status,
     is_bshop_configured,
@@ -68,6 +69,8 @@ from config_db import (
     ensure_customer_row,
     get_action_chat_id,
     get_app_order_chat_id,
+    get_ashop_own_group_ids,
+    get_ashop_roblox_cookie,
     get_backup_chat_id,
     get_bf_gp_rate_mmk,
     get_config,
@@ -93,6 +96,7 @@ from config_db import (
     normalize_stock_units,
     notify_heard_about,
     notify_new_user_signup,
+    notify_ops_error,
     now_mmt,
     now_mmt_iso,
     open_db,
@@ -169,6 +173,12 @@ _RBLX_CACHE_MAX = 128
 
 _rblx_group_lock = threading.Lock()
 _rblx_group_cache: dict[int, tuple[dict[str, Any], float]] = {}
+
+_group_elig_lock = threading.Lock()
+_group_elig_cache: OrderedDict[str, tuple[dict[str, Any], float]] = OrderedDict()
+_GROUP_ELIG_TTL_SEC = 180.0
+_GROUP_ELIG_MAX_CACHE = 400
+_roblox_cookie_alert_ts: float = 0.0
 
 _qr_bytes_lock = threading.Lock()
 _qr_bytes_cache: OrderedDict[str, tuple[bytes, float]] = OrderedDict()
@@ -6397,6 +6407,271 @@ async def list_roblox_groups(
             for idx, g in enumerate([x for x in gids if x in cached_results], start=1)
         ]
     }
+
+
+def _map_roblox_direct_eligibility(raw_val: Any) -> str | None:
+    """Maps Roblox economy usersGroupPayoutEligibility string to normalized status."""
+    s = str(raw_val or "").strip().lower()
+    if s == "eligible":
+        return "eligible"
+    if s in ("insufficienttenure", "pending"):
+        return "waiting_cooldown"
+    if s == "notingroup":
+        return "not_joined"
+    if s in ("devicerestricted", "payoutrestricted", "restricted", "noteligible"):
+        return "restricted"
+    return None
+
+
+async def evaluate_group_payout_eligibility(
+    username: str,
+    *,
+    bypass_cache: bool = False,
+    include_admin_meta: bool = False,
+) -> dict[str, Any]:
+    """
+    Unified per-group Group Payout eligibility check across ALL configured Roblox groups:
+    1) Public membership across all configured groups (groups.roblox.com/v2/users/{uid}/groups/roles)
+    2) Partner groups (GP 2-9) via BShop check_eligibility_batch() — zero Roblox cookies needed
+    3) AShop-owned group(s) (e.g. 574707928) via economy.roblox.com/v1/groups/{gid}/users-payout-eligibility
+       when optional ASHOP_ROBLOX_COOKIE is configured in env.
+    Never exposes 'bshop', 'cookie', or internal errors unless include_admin_meta=True (admin bot command only).
+    """
+    global _roblox_cookie_alert_ts
+    clean = (username or "").strip().lstrip("@")
+    if not _RBLX_NAME_RE.match(clean):
+        raise HTTPException(status_code=400, detail="Enter a valid Roblox username (3-20 chars)")
+
+    cache_key = clean.lower()
+    now_m = time.monotonic()
+    if not bypass_cache and not include_admin_meta:
+        with _group_elig_lock:
+            hit = _group_elig_cache.get(cache_key)
+            if hit and (now_m - hit[1]) < _GROUP_ELIG_TTL_SEC:
+                _group_elig_cache.move_to_end(cache_key)
+                return dict(hit[0])
+
+    rblx = await _lookup_roblox_user_live(clean)
+    if rblx and rblx.get("not_found"):
+        raise HTTPException(status_code=404, detail=f"Roblox account '{clean}' was not found")
+    if not rblx or not rblx.get("id"):
+        raise HTTPException(status_code=503, detail="Roblox lookup unavailable — try again shortly")
+
+    user_id = int(rblx["id"])
+    resolved_username = str(rblx["username"])
+    groups_resp = await list_roblox_groups(user=None)
+    configured_groups: list[dict[str, Any]] = list(groups_resp.get("groups") or [])
+    gids = [int(g["id"]) for g in configured_groups]
+    own_gids = set(get_ashop_own_group_ids())
+    cookie = get_ashop_roblox_cookie()
+
+    async def _fetch_public_memberships() -> tuple[bool, set[int]]:
+        try:
+            st, body = await roblox_http_request(
+                "GET",
+                f"https://groups.roblox.com/v2/users/{user_id}/groups/roles",
+                timeout=8,
+            )
+            if st == 200 and body:
+                data = (json.loads(body) or {}).get("data") or []
+                found: set[int] = set()
+                for row in data:
+                    grp = row.get("group") or {}
+                    gid_v = int(grp.get("id") or 0)
+                    if gid_v > 0:
+                        found.add(gid_v)
+                return True, found
+        except Exception:
+            pass
+        return False, set()
+
+    async def _fetch_bshop_elig() -> tuple[bool, str, str]:
+        if not is_bshop_configured(require_secret=False):
+            return False, "", ""
+        try:
+            res = await bshop_check_eligibility_batch([resolved_username])
+            items = list(res.get("results") or [])
+            target_low = resolved_username.lower()
+            matched = next(
+                (it for it in items if str(it.get("username") or "").strip().lstrip("@").lower() == target_low),
+                items[0] if items else None,
+            )
+            if matched:
+                st_str = str(matched.get("status") or "").strip().lower()
+                rsn_str = str(matched.get("reason") or "").strip()
+                return True, st_str, rsn_str
+        except Exception:
+            pass
+        return False, "", ""
+
+    async def _fetch_own_group_direct(gid: int) -> tuple[int, str | None, bool]:
+        """Returns (gid, mapped_status_or_none, cookie_invalid)."""
+        if not cookie:
+            return gid, None, False
+        try:
+            st, body = await roblox_http_request(
+                "GET",
+                f"https://economy.roblox.com/v1/groups/{gid}/users-payout-eligibility?userIds={user_id}",
+                timeout=8,
+                extra_headers={"Cookie": f".ROBLOSECURITY={cookie}"},
+            )
+            if st in (401, 403):
+                return gid, None, True
+            if st == 200 and body:
+                payload = json.loads(body) or {}
+                elig_map = payload.get("usersGroupPayoutEligibility") or {}
+                raw_state = elig_map.get(str(user_id))
+                return gid, _map_roblox_direct_eligibility(raw_state), False
+        except Exception:
+            pass
+        return gid, None, False
+
+    own_targets = [g for g in gids if g in own_gids]
+    tasks: list[Any] = [_fetch_public_memberships(), _fetch_bshop_elig()]
+    for og in own_targets:
+        tasks.append(_fetch_own_group_direct(og))
+
+    results = await asyncio.gather(*tasks, return_exceptions=True)
+    membership_ok, member_gids = results[0] if not isinstance(results[0], Exception) else (False, set())
+    bshop_ok, bshop_status, bshop_reason = results[1] if not isinstance(results[1], Exception) else (False, "", "")
+    direct_states: dict[int, str | None] = {}
+    cookie_invalid = False
+    for r_dir in results[2:]:
+        if isinstance(r_dir, Exception):
+            continue
+        d_gid, d_state, d_invalid = r_dir
+        direct_states[int(d_gid)] = d_state
+        if d_invalid:
+            cookie_invalid = True
+
+    if cookie_invalid and (time.monotonic() - _roblox_cookie_alert_ts) > 21600.0:
+        _roblox_cookie_alert_ts = time.monotonic()
+        try:
+            bot = get_telegram_bot()
+            if bot is not None:
+                asyncio.create_task(
+                    notify_ops_error(
+                        bot,
+                        "ROBLOX_COOKIE",
+                        "AShop own-group eligibility cookie returned 401/403",
+                        "Check/refresh ASHOP_ROBLOX_COOKIE in VPS .env (dedicated payout-role alt). Falling back to membership-only for AShop Group.",
+                        throttle_sec=21600.0,
+                    )
+                )
+        except Exception:
+            pass
+
+    bshop_eligible = bshop_ok and bshop_status == "eligible"
+    bshop_restricted = bshop_ok and (
+        bshop_status in ("restricted", "device_restricted", "payout_restricted")
+        or "restrict" in bshop_reason.lower()
+    )
+
+    out_groups: list[dict[str, Any]] = []
+    for g in configured_groups:
+        gid = int(g["id"])
+        is_member = gid in member_gids
+        status: str
+        if gid in own_gids:
+            d_state = direct_states.get(gid)
+            if d_state is not None:
+                status = d_state
+                is_member = d_state != "not_joined"
+            else:
+                status = "joined_unverified" if is_member else "not_joined"
+        else:
+            if membership_ok and not is_member:
+                status = "not_joined"
+            elif bshop_eligible:
+                status = "eligible"
+            elif bshop_ok and is_member:
+                status = "restricted" if bshop_restricted else "waiting_cooldown"
+            elif is_member:
+                status = "joined_unverified"
+            else:
+                status = "not_joined"
+
+        out_groups.append({
+            "id": gid,
+            "index": int(g.get("index") or (len(out_groups) + 1)),
+            "name": str(g.get("name") or f"AShop Roblox Group #{gid}"),
+            "icon_url": str(g.get("icon_url") or ""),
+            "join_url": str(g.get("join_url") or f"https://www.roblox.com/communities/{gid}"),
+            "is_member": bool(is_member),
+            "status": status,
+        })
+
+    eligible_count = sum(1 for x in out_groups if x["status"] == "eligible")
+    waiting_count = sum(1 for x in out_groups if x["status"] == "waiting_cooldown")
+    unverified_count = sum(1 for x in out_groups if x["status"] == "joined_unverified")
+    restricted_count = sum(1 for x in out_groups if x["status"] == "restricted")
+    joined_count = sum(1 for x in out_groups if x["is_member"])
+    total_groups = len(out_groups)
+
+    if eligible_count > 0:
+        overall_status = "eligible"
+    elif unverified_count > 0:
+        overall_status = "joined_unverified"
+    elif waiting_count > 0:
+        overall_status = "waiting_cooldown"
+    elif restricted_count > 0:
+        overall_status = "restricted"
+    else:
+        overall_status = "not_joined"
+
+    public_payload: dict[str, Any] = {
+        "username": resolved_username,
+        "display_name": str(rblx.get("display_name") or resolved_username),
+        "user_id": user_id,
+        "avatar_url": str(rblx.get("avatar_url") or ""),
+        "overall_status": overall_status,
+        "can_buy_now": overall_status in ("eligible", "joined_unverified"),
+        "eligible_count": eligible_count,
+        "joined_count": joined_count,
+        "waiting_count": waiting_count,
+        "total_groups": total_groups,
+        "all_joined": (total_groups > 0 and joined_count == total_groups),
+        "groups": out_groups,
+    }
+
+    with _group_elig_lock:
+        _group_elig_cache[resolved_username.lower()] = (public_payload, time.monotonic())
+        _group_elig_cache[cache_key] = (public_payload, time.monotonic())
+        while len(_group_elig_cache) > _GROUP_ELIG_MAX_CACHE:
+            _group_elig_cache.popitem(last=False)
+
+    if include_admin_meta:
+        res_with_meta = dict(public_payload)
+        res_with_meta["_admin_meta"] = {
+            "bshop_ok": bshop_ok,
+            "bshop_status": bshop_status or "unavailable",
+            "bshop_reason": bshop_reason,
+            "membership_ok": membership_ok,
+            "ashop_cookie_configured": bool(cookie),
+            "ashop_cookie_valid": (not cookie_invalid) if cookie else None,
+            "own_group_ids": sorted(own_gids),
+        }
+        return res_with_meta
+
+    return dict(public_payload)
+
+
+@router.get("/tools/group-eligibility")
+async def check_group_payout_eligibility(
+    request: Request,
+    username: str = Query(..., min_length=3, max_length=24),
+    user: dict[str, Any] | None = Depends(get_optional_tg_user),
+) -> dict[str, Any]:
+    if user and user.get("id"):
+        rl_key = int(user["id"])
+    else:
+        fwd = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+        ip_raw = fwd or (request.client.host if request.client else "anon")
+        rl_key = int(hashlib.sha256(ip_raw.encode("utf-8")).hexdigest()[:12], 16)
+    if not rate_limiter.check(rl_key, "group_elig", limit=20, window_sec=60):
+        raise HTTPException(status_code=429, detail="Too many checks — please wait a few seconds")
+
+    return await evaluate_group_payout_eligibility(username, bypass_cache=False, include_admin_meta=False)
 
 
 @router.get("/leaderboard")

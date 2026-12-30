@@ -56,6 +56,10 @@ RESEND_API_KEY = os.getenv("RESEND_API_KEY", "").strip()
 EMAIL_FROM = os.getenv("EMAIL_FROM", "AShop Myanmar <noreply@ashopmyanmar.com>").strip()
 COOKIE_DOMAIN = os.getenv("COOKIE_DOMAIN", ".ashopmyanmar.com").strip()
 
+# Optional Phase B direct Roblox group payout eligibility check (server-only env, never in SQLite/git)
+ASHOP_ROBLOX_COOKIE = (os.getenv("ASHOP_ROBLOX_COOKIE", "") or "").strip()
+ASHOP_OWN_GROUP_IDS_RAW = (os.getenv("ASHOP_OWN_GROUP_IDS", "574707928") or "574707928").strip()
+
 DISPOSABLE_EMAIL_DOMAINS: frozenset[str] = frozenset({
     "mailinator.com", "guerrillamail.com", "guerrillamailblock.com",
     "10minutemail.com", "tempmail.com", "temp-mail.org", "temp-mail.io",
@@ -4175,6 +4179,17 @@ def parse_roblox_group_ids(raw: str | None) -> list[int]:
         if gid and gid > 0 and gid not in out:
             out.append(gid)
     return out
+
+
+def get_ashop_roblox_cookie() -> str:
+    """Reads optional dedicated alt .ROBLOSECURITY cookie from env (never stored in SQLite)."""
+    return (os.getenv("ASHOP_ROBLOX_COOKIE", ASHOP_ROBLOX_COOKIE) or "").strip()
+
+
+def get_ashop_own_group_ids() -> list[int]:
+    """Returns AShop-owned Roblox group IDs eligible for direct payout-eligibility checks."""
+    raw = (os.getenv("ASHOP_OWN_GROUP_IDS", ASHOP_OWN_GROUP_IDS_RAW) or "574707928").strip()
+    return parse_roblox_group_ids(raw) or [574707928]
 
 
 async def get_roblox_group_ids() -> list[int]:
