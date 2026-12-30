@@ -29,7 +29,8 @@
   - Added **`View Roblox Groups & How to Join`** button on Group (opens updated `GroupRequirementsSheet` explaining the **one-time 15-day wait across ALL listed groups**).
 - **Fixed `notify_heard_about()` live `TypeError`:** Added missing `username` argument in `miniapp_api.py` `update_miniapp_profile`.
 - **Quick Admin Order Chat shortcut:** Added `Chat` buttons directly on pending checkouts, pending orders, and customer recent orders inside `AdminPanelSheet.tsx` (opens `OrderChatSheet` in admin mode without leaving the Admin Panel).
-- **`ashopweb` PR #2 note:** PR #2 (`f0e31ba`, `Apply site review fixes on latest main (#2)`) by Acey's tester merged accessibility/SEO/404 fixes on Dec 27; rebase had a conflict in `src/pages/HomePage.tsx` so it was aborted cleanly without force-pushing.
+- **`ashopweb` PR #2 merged & deployed (`52c5e47`):** Merged `f0e31ba` (`Apply site review fixes on latest main (#2)`) cleanly with the `Open in Telegram` hero button; live at `ashopmyanmar.com` (`200 OK`, `404.html` `200 OK`). **Note for VPS root owner:** `deploy/nginx-ashopmyanmar-site.conf` (custom 404 + security headers + clean trailing-slash rules) needs a one-time root nginx apply if not already live.
+- **Final synced `origin/main` commits (2026-12-30):** `ashopbot` (see latest `HANDOFF.md` commit), `ashop-miniapp` `28c9591`, `ashopweb` `52c5e47`.
 
 ## 0b. Wave 5 Shipped to Production (2026-12-30)
 - **3-State Stock Switch (`in_stock` / `preorder` / `out_of_stock`):**
@@ -55,7 +56,7 @@
   7. Customer Lookup (`GET /api/miniapp/admin/customers?q=...` searching TG ID, username, name, or `miniapp_saved_roblox`).
   8. Store, KPay & Promos + 1-tap **Send DB Backup Now** (`POST /api/miniapp/admin/backup`).
 - **Verification:** `py_compile` clean across all modules; `tests.test_wave5_features` **5/5 PASS** (note: 2 pre-existing stale assertions in `test_staging_upgrade_v4.py` reflect pre-Wave-4 defaults for `toggle_review_cashback` and sync upload); Mini App `npx tsc --noEmit` 0 errors + clean Vite build + `390x844` Playwright visual checks (caught & fixed doubled countdown pill on bundle banners).
-- **Pending Note:** `ashopweb` local commits (`c99c4f6`, `56e7c5e`) remain unpushed because `origin/main` has friend's PR #2 (`f0e31ba`).
+- **Pending Note:** All 3 repos (`ashopbot`, `ashop-miniapp`, `ashopweb`) are synced on GitHub `origin/main` and deployed live to production.
 
 ## 1. Wave 1 Shipped to Production (2026-12-29)
 - **Staging bot stopped & disabled:** `sudo systemctl disable --now ashop-bot-staging` (freed ~115 MiB RAM). Re-enable anytime with `sudo systemctl enable --now ashop-bot-staging`.
