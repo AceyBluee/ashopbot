@@ -34,10 +34,11 @@
   - `ReceiveCheckSheet` auto-runs live check showing overall verdict banner + all 9 groups with status pills (`Eligible` / `Waiting 14d` / `Joined` / `Not Joined`) and direct `Join` links on missing groups.
   - `PreCheckoutCheckModal` `group` stage auto-checks buyers before payment: green `Continue to Pay` if eligible, amber/red blocker with `Join` links + `Switch to $10 Gift Card` if waiting/not joined, graceful manual fallback on unverified/API blip.
 - **Verified live (2026-12-30):**
-  - `tests.test_group_eligibility` + `tests.test_wave5_features` → **11/11 PASS**; `tsc --noEmit` 0 errors; Vite build `1.54s`; Playwright `390x844` visual checks (`ge_receive_check_ok.png`, `ge_receive_check_wait.png`, `ge_receive_check_new.png`).
-  - Live `GET /api/miniapp/tools/group-eligibility?username=AceyDaCool` → `overall_status: "eligible"`, `eligible_count: 8`, `joined_count: 9`, GP 1 `joined_unverified`, GP 2–9 `eligible`.
+  - **Phase B Eligibility Cookie Verified LIVE on VPS:** `ASHOP_ROBLOX_COOKIE` tested in `/home/ashop/ashopbot/.env` (`chmod 600`) → `users/authenticated` `200`, `users-payout-eligibility` `200` (`Eligible` / `NotInGroup`). Live `GET /api/miniapp/tools/group-eligibility?username=AceyDaCool` → **`9/9` eligible**! *(Note: swap to dedicated payout-role alt cookie & rotate main session soon.)*
+  - **Zero-restart Cookie Manager LIVE:** In-App **Admin Panel → Group Requirements → AShop Group Eligibility Cookie** (`POST /api/miniapp/admin/roblox-cookie` — `Verify & Save`, `Test`, `Clear`, never echoed or saved to SQLite backups) + private-DM-only bot command `/setrblxcookie` (auto-deletes message, refuses groups).
+  - `tests.test_group_eligibility` + `tests.test_wave5_features` → **12/12 PASS**; `tsc --noEmit` 0 errors; Vite build `2.32s`; Playwright `390x844` visual checks (`ge_receive_check_ok.png`, `ge_receive_check_wait.png`, `ge_receive_check_new.png`).
   - Live `GET /api/miniapp/tools/group-eligibility?username=Roblox` → `overall_status: "not_joined"`, `can_buy_now: false`.
-  - **Next (optional):** To activate Phase B direct eligibility on `AShop Group` (`574707928`), add a dedicated payout-role alt's `.ROBLOSECURITY` as `ASHOP_ROBLOX_COOKIE` in VPS `.env`, restart `ashop-bot`, and verify with `/checkgroup AceyDaCool`. Once confirmed working on VPS IP, we can build Phase B auto-payout.
+  - **Decision:** Keeping **Eligibility Check ONLY** on `AShop Group` (no automated cookie payout yet, to avoid VPS breach/CAPTCHA/double-spend risks since Plus is the main channel and BShop already handles `GROUP >= 1,000 R$`).
 
 ## 0a. Wave 5.2 — 9 Roblox Groups Live + Group Parser/Cache Fixes (2026-12-30)
 - **9 Roblox Payout Groups configured in production (`bot_config.roblox_group_ids`):**

@@ -192,6 +192,7 @@ from orders_crm import (
     cmd_setplus,
     cmd_setplusguide,
     cmd_setrate,
+    cmd_setrblxcookie,
     cmd_setrblxgroups,
     cmd_setreferralreward,
     cmd_setreviewchannel,
@@ -3153,6 +3154,7 @@ def main():
     app.add_handler(CommandHandler("bfs", cmd_bfs))
     app.add_handler(CommandHandler("setminiapp", cmd_setminiapp))
     app.add_handler(CommandHandler("setrblxgroups", cmd_setrblxgroups))
+    app.add_handler(CommandHandler("setrblxcookie", cmd_setrblxcookie))
     app.add_handler(CommandHandler("checkgroup", cmd_checkgroup))
     app.add_handler(CommandHandler(["walletadd", "addbal"], cmd_walletadd))
     app.add_handler(CommandHandler(["setbal", "setwallet"], cmd_setbal))

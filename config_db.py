@@ -4186,6 +4186,39 @@ def get_ashop_roblox_cookie() -> str:
     return (os.getenv("ASHOP_ROBLOX_COOKIE", ASHOP_ROBLOX_COOKIE) or "").strip()
 
 
+def set_ashop_roblox_cookie(new_cookie: str, env_path: str | None = None) -> None:
+    """
+    Atomically updates ASHOP_ROBLOX_COOKIE in memory (zero-restart) and in .env (chmod 600).
+    Never stores the cookie in SQLite (which gets backed up to Telegram) and never logs its value.
+    """
+    global ASHOP_ROBLOX_COOKIE
+    clean = str(new_cookie or "").replace("\r", "").replace("\n", "").strip()
+    ASHOP_ROBLOX_COOKIE = clean
+    if clean:
+        os.environ["ASHOP_ROBLOX_COOKIE"] = clean
+    else:
+        os.environ.pop("ASHOP_ROBLOX_COOKIE", None)
+
+    target_env = env_path or os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+    lines: list[str] = []
+    if os.path.isfile(target_env):
+        with open(target_env, "r", encoding="utf-8") as f:
+            for line in f:
+                if line.lstrip().startswith("ASHOP_ROBLOX_COOKIE="):
+                    continue
+                lines.append(line.rstrip("\n"))
+    if clean:
+        lines.append(f"ASHOP_ROBLOX_COOKIE={clean}")
+    tmp_path = target_env + ".tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        f.write(("\n".join(lines) + "\n") if lines else "")
+    try:
+        os.chmod(tmp_path, 0o600)
+    except OSError:
+        pass
+    os.replace(tmp_path, target_env)
+
+
 def get_ashop_own_group_ids() -> list[int]:
     """Returns AShop-owned Roblox group IDs eligible for direct payout-eligibility checks."""
     raw = (os.getenv("ASHOP_OWN_GROUP_IDS", ASHOP_OWN_GROUP_IDS_RAW) or "574707928").strip()

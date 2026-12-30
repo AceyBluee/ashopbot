@@ -196,6 +196,71 @@ class GroupEligibilityTests(unittest.TestCase):
             self.assertEqual(create_mock.call_args.kwargs["delivery_channel"], "group_payout")
             self.assertTrue(create_mock.call_args.kwargs["idempotency_key"])
 
+    def test_set_ashop_roblox_cookie_and_admin_endpoint(self) -> None:
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        import miniapp_auth
+
+        env_file = os.path.join(self._tmp.name, ".env")
+        with open(env_file, "w", encoding="utf-8") as f:
+            f.write("BOT_TOKEN=keep_me\nASHOP_ROBLOX_COOKIE=old_val\nOTHER=1\n")
+
+        orig_env_cookie = os.environ.get("ASHOP_ROBLOX_COOKIE")
+        orig_mod_cookie = config_db.ASHOP_ROBLOX_COOKIE
+        try:
+            config_db.set_ashop_roblox_cookie("new_secret_cookie_1234567890", env_path=env_file)
+            self.assertEqual(config_db.get_ashop_roblox_cookie(), "new_secret_cookie_1234567890")
+            with open(env_file, "r", encoding="utf-8") as f:
+                txt = f.read()
+            self.assertIn("BOT_TOKEN=keep_me", txt)
+            self.assertIn("OTHER=1", txt)
+            self.assertNotIn("old_val", txt)
+            self.assertEqual(txt.count("ASHOP_ROBLOX_COOKIE="), 1)
+
+            app = FastAPI()
+            app.include_router(miniapp_api.router)
+            app.dependency_overrides[miniapp_auth.get_current_tg_user] = lambda: {"id": 999, "username": "adm", "full_name": "Adm"}
+            client = TestClient(app)
+
+            # Non-admin must get 403
+            self.assertEqual(client.post("/api/miniapp/admin/roblox-cookie", json={"action": "test"}).status_code, 403)
+
+            with (
+                patch.object(miniapp_api, "is_admin", return_value=True),
+                patch.object(miniapp_api, "set_ashop_roblox_cookie") as mock_set,
+            ):
+                # Invalid / no-permission cookie -> 400 and does NOT overwrite
+                with patch.object(miniapp_api, "verify_ashop_roblox_cookie", AsyncMock(return_value={"valid": False, "error": "No permission"})):
+                    r_bad = client.post("/api/miniapp/admin/roblox-cookie", json={"action": "save", "cookie": "bad_cookie_12345678901234"})
+                    self.assertEqual(r_bad.status_code, 400)
+                    mock_set.assert_not_called()
+
+                # Valid cookie -> 200, saves, and NEVER echoes cookie back
+                valid_secret = "VALID_SECRET_ROBLOX_COOKIE_987654321"
+                with patch.object(miniapp_api, "verify_ashop_roblox_cookie", AsyncMock(return_value={"valid": True, "account_id": 111, "account_name": "AshopAlt", "display_name": "Alt", "group_id": 574707928})):
+                    r_ok = client.post("/api/miniapp/admin/roblox-cookie", json={"action": "save", "cookie": valid_secret})
+                    self.assertEqual(r_ok.status_code, 200, r_ok.text)
+                    self.assertNotIn(valid_secret, r_ok.text)
+                    self.assertEqual(r_ok.json()["account_name"], "AshopAlt")
+                    mock_set.assert_called_once_with(valid_secret)
+
+                # Clear -> 200
+                r_clr = client.post("/api/miniapp/admin/roblox-cookie", json={"action": "clear"})
+                self.assertEqual(r_clr.status_code, 200)
+                self.assertFalse(r_clr.json()["configured"])
+                mock_set.assert_called_with("")
+
+                # _serialize_admin_controls exposes boolean only, never the cookie
+                ctrl = miniapp_api._serialize_admin_controls({})
+                self.assertIn("ashop_cookie_configured", ctrl)
+                self.assertNotIn("new_secret_cookie_1234567890", json.dumps(ctrl))
+        finally:
+            config_db.ASHOP_ROBLOX_COOKIE = orig_mod_cookie
+            if orig_env_cookie is None:
+                os.environ.pop("ASHOP_ROBLOX_COOKIE", None)
+            else:
+                os.environ["ASHOP_ROBLOX_COOKIE"] = orig_env_cookie
+
 
 if __name__ == "__main__":
     unittest.main()

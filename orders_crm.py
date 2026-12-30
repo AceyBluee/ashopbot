@@ -126,6 +126,7 @@ from config_db import (
     get_admin_name,
     get_app_order_chat_id,
     get_app_orders_group_id,
+    get_ashop_roblox_cookie,
     get_backup_chat_id,
     get_backup_group_id,
     get_bf_gp_rate_mmk,
@@ -186,6 +187,7 @@ from config_db import (
     revert_customer_completed_order,
     revoke_env_admin,
     set_config,
+    set_ashop_roblox_cookie,
     set_exact_partner_debt,
     today_mmt_str,
     toggle_db_admin,
@@ -1404,6 +1406,91 @@ async def reject_wallet_topup(bot, topup_id: str, actor_id: int, reason: str) ->
             except Exception:
                 pass
     return {"ok": True, "status": "rejected", "topup_id": tid, "reason": reason}
+
+
+async def cmd_setrblxcookie(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Admin-only, private-DM-only command to verify/update/test/clear ASHOP_ROBLOX_COOKIE in .env (zero restart)."""
+    if not is_admin(update.effective_user.id, update.effective_chat.id):
+        return
+    chat = update.effective_chat
+    msg = update.message
+    if chat is None or msg is None:
+        return
+    # Always delete the message immediately so a pasted cookie never stays in Telegram history
+    has_args = bool(context.args)
+    if has_args and (context.args[0] or "").strip().lower() not in ("test", "clear", "off", "status"):
+        try:
+            await msg.delete()
+        except Exception:
+            pass
+    if getattr(chat, "type", "") != "private":
+        await chat.send_message(
+            "⚠️ For security, use <code>/setrblxcookie</code> only in a <b>private DM</b> with the bot — "
+            "or update it safely inside the <b>App Admin Panel → Group Requirements</b>.",
+            parse_mode="HTML",
+        )
+        return
+    if not has_args:
+        cfg_txt = "✅ Configured" if get_ashop_roblox_cookie() else "Not set"
+        await msg.reply_text(
+            f"🔐 <b>AShop Group Eligibility Cookie</b> ({cfg_txt})\n\n"
+            "<b>Recommended:</b> Update it in the <b>App Admin Panel → Group Requirements</b>.\n"
+            "<b>Or in this private DM:</b>\n"
+            "• <code>/setrblxcookie &lt;cookie&gt;</code> — verify & save (auto-deletes your message)\n"
+            "• <code>/setrblxcookie test</code> — test the active cookie\n"
+            "• <code>/setrblxcookie clear</code> — remove the cookie",
+            parse_mode="HTML",
+        )
+        return
+
+    import miniapp_api
+    raw_arg = " ".join(context.args).strip()
+    low = raw_arg.lower()
+    if low in ("clear", "off", "remove"):
+        set_ashop_roblox_cookie("")
+        with miniapp_api._group_elig_lock:
+            miniapp_api._group_elig_cache.clear()
+        miniapp_api._roblox_cookie_alert_ts = 0.0
+        await chat.send_message("🗑 Cleared <code>ASHOP_ROBLOX_COOKIE</code> from server <code>.env</code>.", parse_mode="HTML")
+        return
+
+    if low in ("test", "status"):
+        existing = get_ashop_roblox_cookie()
+        if not existing:
+            await chat.send_message("ℹ️ No <code>ASHOP_ROBLOX_COOKIE</code> is currently configured.", parse_mode="HTML")
+            return
+        wait_m = await chat.send_message("⏳ Testing active Roblox cookie...", parse_mode="HTML")
+        res = await miniapp_api.verify_ashop_roblox_cookie(existing)
+        if res.get("valid"):
+            await wait_m.edit_text(
+                f"✅ Cookie active for <b>@{html.escape(str(res['account_name']))}</b> (Group <code>#{res['group_id']}</code>).",
+                parse_mode="HTML",
+            )
+        else:
+            await wait_m.edit_text(
+                f"⚠️ Cookie check failed: {html.escape(str(res.get('error') or 'Unknown error'))}",
+                parse_mode="HTML",
+            )
+        return
+
+    wait_m = await chat.send_message("⏳ Verifying Roblox cookie & group permission...", parse_mode="HTML")
+    res = await miniapp_api.verify_ashop_roblox_cookie(raw_arg)
+    if not res.get("valid"):
+        await wait_m.edit_text(
+            f"❌ Cookie NOT saved: {html.escape(str(res.get('error') or 'Invalid cookie'))}",
+            parse_mode="HTML",
+        )
+        return
+    set_ashop_roblox_cookie(raw_arg)
+    with miniapp_api._group_elig_lock:
+        miniapp_api._group_elig_cache.clear()
+    miniapp_api._roblox_cookie_alert_ts = 0.0
+    await wait_m.edit_text(
+        f"✅ Verified & saved cookie for <b>@{html.escape(str(res['account_name']))}</b> "
+        f"(Group <code>#{res['group_id']}</code>) to server <code>.env</code>.\n"
+        f"<i>Active immediately — no restart needed.</i>",
+        parse_mode="HTML",
+    )
 
 
 async def cmd_checkgroup(update: Update, context: ContextTypes.DEFAULT_TYPE):

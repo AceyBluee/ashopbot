@@ -108,6 +108,7 @@ from config_db import (
     remove_staged_file,
     resolve_telegram_dm_chat_id,
     save_staged_receipt_jpeg,
+    set_ashop_roblox_cookie,
     set_user_lang,
 )
 from kpay_ocr import (
@@ -1834,6 +1835,7 @@ async def miniapp_bootstrap(user: dict[str, Any] | None = Depends(get_optional_t
         "bf_limited_ends_at": str(cfg.get("bf_limited_ends_at", "") or "").strip(),
         "roblox_group_ids": str(cfg.get("roblox_group_ids", "") or "").strip(),
         "group_wait_note": str(cfg.get("group_wait_note", "Stay in our Roblox group for 15 days before payout.") or "").strip(),
+        "ashop_cookie_configured": bool(get_ashop_roblox_cookie()),
         "google_client_id": os.getenv("GOOGLE_CLIENT_ID", GOOGLE_CLIENT_ID),
         "web_auth_enabled": True,
     }
@@ -7530,6 +7532,7 @@ def _serialize_admin_controls(cfg: dict[str, str]) -> dict[str, Any]:
         "bf_limited_ends_at": str(cfg.get("bf_limited_ends_at", "") or "").strip(),
         "roblox_group_ids": str(cfg.get("roblox_group_ids", "") or "").strip(),
         "group_wait_note": str(cfg.get("group_wait_note", "Stay in our Roblox group for 15 days before payout.") or "").strip(),
+        "ashop_cookie_configured": bool(get_ashop_roblox_cookie()),
         "first_app_bonus_enabled": cfg.get("toggle_app_first_bonus", "1") == "1",
         "first_app_bonus_pct": _int_val("app_first_bonus_pct", 5),
         "referral_enabled": cfg.get("toggle_referral_reward", "1") == "1",
@@ -7869,6 +7872,132 @@ async def admin_update_controls(
         with _rblx_group_lock:
             _rblx_group_cache.clear()
     return {"ok": True, "controls": _serialize_admin_controls(cfg)}
+
+
+class AdminRobloxCookieRequest(BaseModel):
+    action: str = Field(default="save")  # save | test | clear
+    cookie: str = Field(default="", max_length=4000)
+
+
+async def verify_ashop_roblox_cookie(cookie: str) -> dict[str, Any]:
+    """
+    Validates a .ROBLOSECURITY cookie against Roblox and verifies it has 'Spend group funds'
+    permission on the first configured AShop own group (e.g. 574707928). Never logs or returns cookie.
+    """
+    clean = str(cookie or "").replace("\r", "").replace("\n", "").strip()
+    if not clean or len(clean) < 20:
+        return {"valid": False, "error": "Cookie looks empty or too short."}
+    hdrs = {"Cookie": f".ROBLOSECURITY={clean}"}
+    try:
+        st_u, body_u = await roblox_http_request(
+            "GET",
+            "https://users.roblox.com/v1/users/authenticated",
+            timeout=10,
+            extra_headers=hdrs,
+        )
+    except Exception as exc:
+        return {"valid": False, "error": f"Unable to reach Roblox auth check ({exc})."}
+    if st_u != 200 or not body_u:
+        return {"valid": False, "error": f"Roblox rejected cookie (HTTP {st_u})."}
+    try:
+        u_data = json.loads(body_u) or {}
+        account_id = int(u_data.get("id") or 0)
+        account_name = str(u_data.get("name") or "").strip()
+        display_name = str(u_data.get("displayName") or account_name).strip()
+    except Exception:
+        return {"valid": False, "error": "Unexpected response from Roblox auth check."}
+    if not account_id or not account_name:
+        return {"valid": False, "error": "Roblox did not return an authenticated user."}
+
+    own_gids = get_ashop_own_group_ids()
+    gid = int(own_gids[0]) if own_gids else 574707928
+    try:
+        st_g, body_g = await roblox_http_request(
+            "GET",
+            f"https://economy.roblox.com/v1/groups/{gid}/users-payout-eligibility?userIds={account_id}",
+            timeout=10,
+            extra_headers=hdrs,
+        )
+    except Exception as exc:
+        return {"valid": False, "account_name": account_name, "account_id": account_id, "error": f"Signed in as @{account_name}, but group check failed ({exc})."}
+
+    if st_g == 200 and body_g:
+        try:
+            g_data = json.loads(body_g) or {}
+            if "usersGroupPayoutEligibility" in g_data:
+                return {
+                    "valid": True,
+                    "account_id": account_id,
+                    "account_name": account_name,
+                    "display_name": display_name,
+                    "group_id": gid,
+                }
+        except Exception:
+            pass
+    return {
+        "valid": False,
+        "account_id": account_id,
+        "account_name": account_name,
+        "error": f"Signed in as @{account_name}, but this account lacks 'Spend group funds' permission in Group #{gid} (HTTP {st_g}).",
+    }
+
+
+@router.post("/admin/roblox-cookie")
+async def admin_manage_roblox_cookie(
+    body: AdminRobloxCookieRequest,
+    request: Request,
+    user: dict[str, Any] = Depends(get_current_tg_user),
+) -> dict[str, Any]:
+    global _roblox_cookie_alert_ts
+    verify_csrf_origin(request, allow_missing=True)
+    _require_admin_user(user)
+    act = (body.action or "save").strip().lower()
+    if act not in ("save", "test", "clear"):
+        raise HTTPException(status_code=400, detail="Invalid action (use save, test, or clear)")
+
+    if act == "clear":
+        set_ashop_roblox_cookie("")
+        with _group_elig_lock:
+            _group_elig_cache.clear()
+        _roblox_cookie_alert_ts = 0.0
+        return {"ok": True, "configured": False, "message": "Roblox cookie cleared."}
+
+    if act == "test":
+        existing = get_ashop_roblox_cookie()
+        if not existing:
+            return {"ok": False, "configured": False, "message": "No Roblox cookie configured."}
+        res = await verify_ashop_roblox_cookie(existing)
+        return {
+            "ok": bool(res.get("valid")),
+            "configured": True,
+            **{k: v for k, v in res.items() if k != "valid"},
+            "message": (
+                f"Active & verified for @{res['account_name']} (Group #{res['group_id']})"
+                if res.get("valid")
+                else str(res.get("error") or "Cookie invalid")
+            ),
+        }
+
+    # act == "save"
+    candidate = (body.cookie or "").replace("\r", "").replace("\n", "").strip()
+    if not candidate:
+        raise HTTPException(status_code=400, detail="Paste a .ROBLOSECURITY cookie first.")
+    res = await verify_ashop_roblox_cookie(candidate)
+    if not res.get("valid"):
+        raise HTTPException(status_code=400, detail=str(res.get("error") or "Invalid Roblox cookie."))
+
+    set_ashop_roblox_cookie(candidate)
+    with _group_elig_lock:
+        _group_elig_cache.clear()
+    _roblox_cookie_alert_ts = 0.0
+    return {
+        "ok": True,
+        "configured": True,
+        "account_name": res["account_name"],
+        "account_id": res["account_id"],
+        "group_id": res["group_id"],
+        "message": f"Verified & saved cookie for @{res['account_name']} (Group #{res['group_id']})",
+    }
 
 
 async def _load_receipt_image_bytes(local_path: str, tg_file_id: str) -> bytes | None:
