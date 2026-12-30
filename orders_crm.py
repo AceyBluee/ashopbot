@@ -168,6 +168,7 @@ from config_db import (
     parse_debt_amount,
     parse_giftcard_codes,
     parse_mmt,
+    parse_roblox_group_ids,
     parse_multi_account_tokens,
     parse_order_args_async,
     pending_vouch_reviews,
@@ -1423,13 +1424,12 @@ async def cmd_setrblxgroups(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await set_config("roblox_group_ids", "")
         await update.message.reply_text("🔴 Cleared Roblox groups list.", parse_mode="HTML")
         return
-    parsed: list[str] = []
-    for tok in re.split(r"[\s,;]+", raw_joined):
-        t = tok.strip()
-        if t.isdigit() and int(t) > 0 and t not in parsed:
-            parsed.append(t)
+    parsed = [str(x) for x in parse_roblox_group_ids(raw_joined)]
     if not parsed:
-        await update.message.reply_text("❌ Provide numeric Roblox Group IDs, e.g. <code>/setrblxgroups 34567890</code>.", parse_mode="HTML")
+        await update.message.reply_text(
+            "❌ Provide numeric Roblox Group IDs or links, e.g. <code>/setrblxgroups 574707928,33181437</code>.",
+            parse_mode="HTML",
+        )
         return
     await set_config("roblox_group_ids", ",".join(parsed))
     await update.message.reply_text(

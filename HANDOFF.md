@@ -22,7 +22,21 @@
 | **Actions Needed (NEW)** | `action_group_id` | `-5537701992` | Failures, BShop errors, stale orders, `notify_ops_error` (`/setactiongroup`) |
 | **Data Backup (NEW)** | `backup_group_id` | `-5431019858` | Automated 6h SQLite backups (`/setbackupgroup`) |
 
-## 0. Wave 5.1 Polish & Fixes Shipped to Production (2026-12-30)
+## 0. Wave 5.2 — 9 Roblox Groups Live + Group Parser/Cache Fixes (2026-12-30)
+- **9 Roblox Payout Groups configured in production (`bot_config.roblox_group_ids`):**
+  - GP 1 `574707928` (`AShop Group` — owner `AceyDaCool`)
+  - GP 2–9 `33181437, 1037533108, 453327573, 1071657057, 823506371, 644359988, 475270257, 374195991` (BShop partner groups)
+- **Root causes fixed:**
+  - Added `parse_roblox_group_ids()` in `config_db.py` (accepts comma/whitespace/newline IDs AND `roblox.com/share/g|communities|groups/<id>` URLs, ignores stray small numbers like `GP 1`).
+  - Wired into `PATCH/POST /api/miniapp/admin/controls` (limit raised `200 → 1000`, clears `_rblx_group_cache` immediately on save) and bot `/setrblxgroups`.
+  - Upgraded `GET /api/miniapp/tools/roblox-groups` to batch fetch names (`groups.roblox.com/v2/groups?groupIds=...`) and icons (`thumbnails.roblox.com/v1/groups/icons`) in 1 call each, semaphore-throttle `v1` `memberCount` (`Semaphore(2)` + `0.15s` pause), and cache failures for only `60s` instead of `30m`.
+  - Upgraded `AdminPanelSheet.tsx` Group IDs input to a multi-line `<textarea>` with live `X groups active` counter.
+- **Verified live:** `ashop-bot` `active`, `/api/health` `ok`, `/api/miniapp/tools/roblox-groups` returns all 9 real names + icons, `https://app.ashopmyanmar.com/` `200 OK`, `tests.test_wave5_features` `6/6 PASS`.
+- **Group Payout Research (awaiting approval before coding):**
+  - GP 2–9 belong to BShop → **BShop's live `check_eligibility_batch()` already works** with zero Roblox cookies (`group_payout` online, `55 Ks/R$`, min `1,000 R$`).
+  - GP 1 (`574707928`) belongs to Acey → real eligibility requires `economy.roblox.com/v1/groups/{gid}/users-payout-eligibility` with `.ROBLOSECURITY` (Open Cloud does NOT support group payouts); auto payout requires `groups.roblox.com/v1/groups/{gid}/payouts` + `X-CSRF-TOKEN` + 2FA `rblx-challenge-*` TOTP flow.
+
+## 0a. Wave 5.1 Polish & Fixes Shipped to Production (2026-12-30)
 - **Unified Blox-Fruits-style hero layout on Plus, Group & Gift Card (`ProductConfigSheet.tsx`):**
   - Top-right compact icon tile, `ROBUX` eyebrow, pill badge (`MOST POPULAR` on Plus, `LOWEST RATE` on Group, `DIGITAL PIN` on Gift Card), top header stock pill (`IN STOCK` / `PRE-ORDER` / `OUT OF STOCK`), EN + Burmese explanation texts, and consistent 2-column `STOCK` + `DELIVERY` cards.
   - Added **`Check Plus Guide`** button on Plus (opens upgraded `DeliveryGuidesSheet` embedding the 3 real Roblox guide screenshots for Age 16+ and 500/1,000 vs 5,000/10,000 transfer limits in EN + Burmese).

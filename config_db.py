@@ -4159,17 +4159,28 @@ def prune_old_backups(backup_dir: str, keep_count: int = 14) -> list[str]:
     return deleted
 
 
-async def get_roblox_group_ids() -> list[int]:
-    """Parses comma/whitespace-separated Roblox group IDs from bot_config."""
-    raw = await get_config("roblox_group_ids", "")
+def parse_roblox_group_ids(raw: str | None) -> list[int]:
+    """Parses Roblox group IDs from comma/whitespace-separated numbers or Roblox group URLs."""
     out: list[int] = []
     for tok in re.split(r"[\s,;]+", raw or ""):
         t = tok.strip()
-        if t.isdigit() and int(t) > 0:
+        if not t:
+            continue
+        m = re.search(r"roblox\.com/(?:share/g|communities|groups)/(\d+)", t, re.IGNORECASE)
+        gid: int | None = None
+        if m:
+            gid = int(m.group(1))
+        elif t.isdigit() and int(t) >= 1000:
             gid = int(t)
-            if gid not in out:
-                out.append(gid)
+        if gid and gid > 0 and gid not in out:
+            out.append(gid)
     return out
+
+
+async def get_roblox_group_ids() -> list[int]:
+    """Parses Roblox group IDs or URLs from bot_config."""
+    raw = await get_config("roblox_group_ids", "")
+    return parse_roblox_group_ids(raw)
 
 
 async def get_support_group_id() -> int:

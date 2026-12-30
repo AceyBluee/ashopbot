@@ -80,6 +80,7 @@ from config_db import (
     get_review_channel_id,
     get_roblox_group_ids,
     get_support_group_id,
+    parse_roblox_group_ids,
     get_telegram_bot,
     get_user_lang,
     is_admin,
@@ -6318,47 +6319,75 @@ async def list_roblox_groups(
                 missing_gids.append(gid)
 
     if missing_gids:
+        ids_q = ",".join(str(x) for x in missing_gids)
+        name_map: dict[int, str] = {}
         icon_map: dict[int, str] = {}
-        try:
-            ids_q = ",".join(str(x) for x in missing_gids)
-            st_ic, body_ic = await roblox_http_request(
-                "GET",
-                f"https://thumbnails.roblox.com/v1/groups/icons?groupIds={ids_q}&size=150x150&format=Png&isCircular=false",
-                timeout=6.0,
-            )
-            if st_ic == 200 and body_ic:
-                for it in ((json.loads(body_ic) or {}).get("data") or []):
-                    tid = int(it.get("targetId") or 0)
-                    if tid and it.get("imageUrl"):
-                        icon_map[tid] = str(it["imageUrl"])
-        except Exception:
-            pass
+
+        async def _fetch_names_batch() -> None:
+            try:
+                st_v2, body_v2 = await roblox_http_request(
+                    "GET",
+                    f"https://groups.roblox.com/v2/groups?groupIds={ids_q}",
+                    timeout=8.0,
+                )
+                if st_v2 == 200 and body_v2:
+                    for it in ((json.loads(body_v2) or {}).get("data") or []):
+                        gid_v = int(it.get("id") or 0)
+                        if gid_v and it.get("name"):
+                            name_map[gid_v] = str(it["name"])
+            except Exception:
+                pass
+
+        async def _fetch_icons_batch() -> None:
+            try:
+                st_ic, body_ic = await roblox_http_request(
+                    "GET",
+                    f"https://thumbnails.roblox.com/v1/groups/icons?groupIds={ids_q}&size=150x150&format=Png&isCircular=false",
+                    timeout=8.0,
+                )
+                if st_ic == 200 and body_ic:
+                    for it in ((json.loads(body_ic) or {}).get("data") or []):
+                        tid = int(it.get("targetId") or 0)
+                        if tid and it.get("imageUrl"):
+                            icon_map[tid] = str(it["imageUrl"])
+            except Exception:
+                pass
+
+        await asyncio.gather(_fetch_names_batch(), _fetch_icons_batch(), return_exceptions=True)
+
+        v1_sem = asyncio.Semaphore(2)
 
         async def _fetch_grp(gid: int):
+            got_real_name = gid in name_map
             item = {
                 "id": gid,
-                "name": f"AShop Roblox Group #{gid}",
+                "name": name_map.get(gid) or f"AShop Roblox Group #{gid}",
                 "member_count": None,
                 "icon_url": icon_map.get(gid, ""),
                 "join_url": f"https://www.roblox.com/communities/{gid}",
             }
-            try:
-                st_g, body_g = await roblox_http_request(
-                    "GET",
-                    f"https://groups.roblox.com/v1/groups/{gid}",
-                    timeout=6.0,
-                )
-                if st_g == 200 and body_g:
-                    d = json.loads(body_g) or {}
-                    if d.get("name"):
-                        item["name"] = str(d["name"])
-                    if isinstance(d.get("memberCount"), int):
-                        item["member_count"] = d["memberCount"]
-            except Exception:
-                pass
+            async with v1_sem:
+                try:
+                    st_g, body_g = await roblox_http_request(
+                        "GET",
+                        f"https://groups.roblox.com/v1/groups/{gid}",
+                        timeout=6.0,
+                    )
+                    if st_g == 200 and body_g:
+                        d = json.loads(body_g) or {}
+                        if d.get("name"):
+                            item["name"] = str(d["name"])
+                            got_real_name = True
+                        if isinstance(d.get("memberCount"), int):
+                            item["member_count"] = d["memberCount"]
+                except Exception:
+                    pass
+                await asyncio.sleep(0.15)
             cached_results[gid] = item
+            # Cache real names for 30 min; cache failures for only 60s so they self-heal quickly.
+            cache_ts = time.monotonic() if got_real_name else (time.monotonic() - 1740.0)
             with _rblx_group_lock:
-                _rblx_group_cache[gid] = (item, time.monotonic())
+                _rblx_group_cache[gid] = (item, cache_ts)
 
         await asyncio.gather(*(_fetch_grp(g) for g in missing_gids), return_exceptions=True)
 
@@ -7525,11 +7554,11 @@ async def admin_update_controls(
         updates.append(("bf_limited_enabled", "1" if body.bf_limited_enabled else "0"))
     if body.bf_limited_ends_at is not None:
         updates.append(("bf_limited_ends_at", body.bf_limited_ends_at.strip()[:40]))
+    clear_group_cache = False
     if body.roblox_group_ids is not None:
-        clean_gids = ",".join(
-            g.strip() for g in body.roblox_group_ids.split(",") if g.strip().isdigit()
-        )
-        updates.append(("roblox_group_ids", clean_gids[:200]))
+        clean_gids = ",".join(str(g) for g in parse_roblox_group_ids(body.roblox_group_ids))
+        updates.append(("roblox_group_ids", clean_gids[:1000]))
+        clear_group_cache = True
     if body.group_wait_note is not None:
         updates.append(("group_wait_note", body.group_wait_note.strip()[:200]))
     if body.first_app_bonus_enabled is not None:
@@ -7561,6 +7590,9 @@ async def admin_update_controls(
         cfg = dict(await (await db.execute("SELECT key, value FROM bot_config")).fetchall())
 
     _store_meta_cache = None
+    if clear_group_cache:
+        with _rblx_group_lock:
+            _rblx_group_cache.clear()
     return {"ok": True, "controls": _serialize_admin_controls(cfg)}
 
 

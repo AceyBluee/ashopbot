@@ -189,6 +189,45 @@ class Wave5FeaturesTests(unittest.TestCase):
             self.assertEqual(r_get.status_code, 200)
             self.assertEqual(len(r_get.json()["messages"]), 1)
 
+    def test_parse_roblox_group_ids_and_cache_clear(self) -> None:
+        pasted = """
+        GP 1
+        https://www.roblox.com/share/g/574707928
+        GP 2
+        https://www.roblox.com/share/g/33181437
+        GP 3 ( NEW )
+        https://www.roblox.com/share/g/1037533108
+        GP 4 ( NEW )
+        https://www.roblox.com/communities/453327573
+        GP 5 ( NEW )
+        https://www.roblox.com/groups/1071657057
+        823506371, 644359988
+        475270257;374195991
+        574707928
+        """
+        expected = [
+            574707928, 33181437, 1037533108, 453327573,
+            1071657057, 823506371, 644359988, 475270257, 374195991,
+        ]
+        self.assertEqual(config_db.parse_roblox_group_ids(pasted), expected)
+        self.assertEqual(config_db.parse_roblox_group_ids("123456, 789012\n345678"), [123456, 789012, 345678])
+
+        # Updating roblox_group_ids via admin/controls accepts URLs/newlines & clears cache
+        with miniapp_api._rblx_group_lock:
+            miniapp_api._rblx_group_cache[574707928] = ({"id": 574707928, "name": "Stale"}, 999999.0)
+        with patch.object(miniapp_api, "is_admin", return_value=True):
+            r = self.client.post(
+                "/api/miniapp/admin/controls",
+                json={"roblox_group_ids": pasted},
+            )
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(
+            r.json()["controls"]["roblox_group_ids"],
+            ",".join(str(x) for x in expected),
+        )
+        with miniapp_api._rblx_group_lock:
+            self.assertEqual(len(miniapp_api._rblx_group_cache), 0)
+
 
 if __name__ == "__main__":
     unittest.main()
