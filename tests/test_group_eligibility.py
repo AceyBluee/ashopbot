@@ -61,17 +61,67 @@ class GroupEligibilityTests(unittest.TestCase):
         ):
             res = asyncio.run(miniapp_api.evaluate_group_payout_eligibility("AceyDaCool", bypass_cache=True))
 
-        self.assertEqual(res["overall_status"], "eligible")
+        # No cookie for primary AShop Group -> joined_unverified (still allowed to buy)
+        self.assertEqual(res["primary_group_status"], "joined_unverified")
+        self.assertEqual(res["overall_status"], "joined_unverified")
         self.assertTrue(res["can_buy_now"])
         self.assertEqual(res["eligible_count"], 1)
         self.assertEqual(res["joined_count"], 2)
         g_map = {g["id"]: g for g in res["groups"]}
+        self.assertTrue(g_map[574707928]["is_primary"])
+        self.assertFalse(g_map[33181437]["is_primary"])
         self.assertEqual(g_map[574707928]["status"], "joined_unverified")
         self.assertEqual(g_map[33181437]["status"], "eligible")
         self.assertEqual(g_map[1037533108]["status"], "not_joined")
         raw_json = json.dumps(res).lower()
         self.assertNotIn("bshop_status", raw_json)
         self.assertNotIn("cookie", raw_json)
+
+    def test_primary_group_is_hard_requirement(self) -> None:
+        # Case A: Eligible in AShop Group ONLY (0 backup groups joined) -> CAN buy
+        async def _fake_primary_only(method, url, json_body=None, timeout=8, extra_headers=None):
+            if "users/555/groups/roles" in url:
+                return 200, json.dumps({"data": [{"group": {"id": 574707928}}]}).encode()
+            if "users-payout-eligibility" in url:
+                return 200, json.dumps({"usersGroupPayoutEligibility": {"555": "Eligible"}}).encode()
+            return 404, b""
+
+        with (
+            patch.object(miniapp_api, "_lookup_roblox_user_live", AsyncMock(return_value={"id": 555, "username": "OnlyPrimary", "display_name": "OnlyPrimary", "avatar_url": ""})),
+            patch.object(miniapp_api, "list_roblox_groups", AsyncMock(return_value=_mock_groups_list())),
+            patch.object(miniapp_api, "roblox_http_request", AsyncMock(side_effect=_fake_primary_only)),
+            patch.object(miniapp_api, "is_bshop_configured", return_value=True),
+            patch.object(miniapp_api, "bshop_check_eligibility_batch", AsyncMock(return_value={"results": [{"username": "OnlyPrimary", "status": "not_member", "reason": "Not in group"}]})),
+            patch.object(miniapp_api, "get_ashop_roblox_cookie", return_value="fake_cookie_val"),
+            patch.object(miniapp_api, "get_ashop_own_group_ids", return_value=[574707928]),
+        ):
+            res_a = asyncio.run(miniapp_api.evaluate_group_payout_eligibility("OnlyPrimary", bypass_cache=True))
+        self.assertEqual(res_a["primary_group_status"], "eligible")
+        self.assertEqual(res_a["overall_status"], "eligible")
+        self.assertTrue(res_a["can_buy_now"])
+
+        # Case B: Eligible in BShop backup groups ONLY, NOT in AShop Group -> CANNOT buy
+        async def _fake_backup_only(method, url, json_body=None, timeout=8, extra_headers=None):
+            if "users/666/groups/roles" in url:
+                return 200, json.dumps({"data": [{"group": {"id": 33181437}}]}).encode()
+            if "users-payout-eligibility" in url:
+                return 200, json.dumps({"usersGroupPayoutEligibility": {"666": "NotInGroup"}}).encode()
+            return 404, b""
+
+        with (
+            patch.object(miniapp_api, "_lookup_roblox_user_live", AsyncMock(return_value={"id": 666, "username": "BackupOnly", "display_name": "BackupOnly", "avatar_url": ""})),
+            patch.object(miniapp_api, "list_roblox_groups", AsyncMock(return_value=_mock_groups_list())),
+            patch.object(miniapp_api, "roblox_http_request", AsyncMock(side_effect=_fake_backup_only)),
+            patch.object(miniapp_api, "is_bshop_configured", return_value=True),
+            patch.object(miniapp_api, "bshop_check_eligibility_batch", AsyncMock(return_value={"results": [{"username": "BackupOnly", "status": "eligible", "reason": None}]})),
+            patch.object(miniapp_api, "get_ashop_roblox_cookie", return_value="fake_cookie_val"),
+            patch.object(miniapp_api, "get_ashop_own_group_ids", return_value=[574707928]),
+        ):
+            res_b = asyncio.run(miniapp_api.evaluate_group_payout_eligibility("BackupOnly", bypass_cache=True))
+        self.assertEqual(res_b["primary_group_status"], "not_joined")
+        self.assertEqual(res_b["overall_status"], "not_joined")
+        self.assertFalse(res_b["can_buy_now"])
+        self.assertEqual(res_b["eligible_count"], 1)
 
     def test_phase_b_direct_roblox_statuses(self) -> None:
         cases = [

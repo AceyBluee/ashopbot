@@ -6600,34 +6600,38 @@ async def evaluate_group_payout_eligibility(
             "icon_url": str(g.get("icon_url") or ""),
             "join_url": str(g.get("join_url") or f"https://www.roblox.com/communities/{gid}"),
             "is_member": bool(is_member),
+            "is_primary": bool(gid in own_gids),
             "status": status,
         })
 
     eligible_count = sum(1 for x in out_groups if x["status"] == "eligible")
     waiting_count = sum(1 for x in out_groups if x["status"] == "waiting_cooldown")
-    unverified_count = sum(1 for x in out_groups if x["status"] == "joined_unverified")
-    restricted_count = sum(1 for x in out_groups if x["status"] == "restricted")
     joined_count = sum(1 for x in out_groups if x["is_member"])
     total_groups = len(out_groups)
 
-    if eligible_count > 0:
-        overall_status = "eligible"
-    elif unverified_count > 0:
-        overall_status = "joined_unverified"
-    elif waiting_count > 0:
-        overall_status = "waiting_cooldown"
-    elif restricted_count > 0:
-        overall_status = "restricted"
+    # Hard requirement to buy Group Payout is eligibility in AShop's primary group (e.g. 574707928).
+    # Backup partner groups (GP 2-9) are still checked and displayed with Join buttons.
+    eval_pool = [x for x in out_groups if x["is_primary"]] or out_groups
+    pool_statuses = {x["status"] for x in eval_pool}
+    if "eligible" in pool_statuses:
+        primary_status = "eligible"
+    elif "joined_unverified" in pool_statuses:
+        primary_status = "joined_unverified"
+    elif "waiting_cooldown" in pool_statuses:
+        primary_status = "waiting_cooldown"
+    elif "restricted" in pool_statuses:
+        primary_status = "restricted"
     else:
-        overall_status = "not_joined"
+        primary_status = "not_joined"
 
     public_payload: dict[str, Any] = {
         "username": resolved_username,
         "display_name": str(rblx.get("display_name") or resolved_username),
         "user_id": user_id,
         "avatar_url": str(rblx.get("avatar_url") or ""),
-        "overall_status": overall_status,
-        "can_buy_now": overall_status in ("eligible", "joined_unverified"),
+        "primary_group_status": primary_status,
+        "overall_status": primary_status,
+        "can_buy_now": primary_status in ("eligible", "joined_unverified"),
         "eligible_count": eligible_count,
         "joined_count": joined_count,
         "waiting_count": waiting_count,

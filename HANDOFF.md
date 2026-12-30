@@ -22,7 +22,20 @@
 | **Actions Needed (NEW)** | `action_group_id` | `-5537701992` | Failures, BShop errors, stale orders, `notify_ops_error` (`/setactiongroup`) |
 | **Data Backup (NEW)** | `backup_group_id` | `-5431019858` | Automated 6h SQLite backups (`/setbackupgroup`) |
 
-## 0. Wave 5.3 — Group Payout Eligibility (Phase A + Phase B Check) & BShop Group Payout Send (2026-12-30)
+## 0. Wave 5.4 — Primary Group Rule, Separated Profile Tools & History API SPA Routing (2026-12-30)
+- **Alt Eligibility Cookie Active Live:** Dedicated alt cookie configured via Admin Panel/env — live `GET /api/miniapp/tools/group-eligibility?username=AceyDaCool` returns `primary_group_status: "eligible"`, `overall_status: "eligible"`, `can_buy_now: true`, **`9/9` eligible**, `is_primary: true` on `AShop Group` (`574707928`).
+- **Primary Group Hard Requirement (`miniapp_api.py`, `ReceiveCheckSheet.tsx`, `PreCheckoutCheckModal.tsx`, `GroupRequirementsSheet.tsx`):**
+  - `is_primary` flag added per group (`True` for `AShop Group` `574707928`, `False` for backup partner groups GP 2–9).
+  - Buying verdict (`primary_group_status`, `overall_status`, `can_buy_now`) now depends strictly on `AShop Group` (`574707928`); backup groups GP 2–9 remain visible with live statuses & `Join` buttons.
+- **Separated Profile Tools (`ProfileTab.tsx`, `ReceiveCheckSheet.tsx`):**
+  - `Check Group Eligibility` (`/tools/group-check`) is now a dedicated Group-only tool (removed mixed Plus Readiness card) showing `REQUIRED` badge on `AShop Group` and `BACKUP` on GP 2–9.
+  - `Check Plus Limit` (`/tools/plus-limit`) stays separate right underneath.
+- **Clean History API SPA Routing (`src/lib/router.ts`, `src/App.tsx`, `vite.config.ts`, `public/_redirects`, `deploy/nginx-app-spa.conf`):**
+  - 23 clean lowercase slash routes (`/`, `/shop`, `/shop/robux`, `/shop/blox-fruits`, `/cart`, `/orders`, `/profile`, `/blox-fruits/vault`, `/blox-fruits/gamepasses`, `/wallet`, `/stats`, `/profile/edit`, `/inbox`, `/settings`, `/referral`, `/leaderboard`, `/tools/group-check`, `/tools/plus-limit`, `/tools/groups`, `/guides/plus`, `/guides/group`, `/admin`, `/admin/inbox`).
+  - Zero duplicate history pushes, `popstate` Back/Forward sync, unknown paths redirect to `/` via `replaceState`, Telegram query/hash (`#tgWebAppData=...`) preserved, `base: '/'` root-relative assets, `public/_redirects` + `deploy/nginx-app-spa.conf` added.
+- **Verified live:** `tests.test_group_eligibility` + `tests.test_wave5_features` → **13/13 PASS**; `tsc --noEmit` 0 errors; Vite build `2.03s`; Playwright routing/Back-Forward/hash-preservation **ALL PASS**; `v54_*.png` inspected; live `app.ashopmyanmar.com` (`/`, `/cart`, `/orders`, `/profile`, `/tools/group-check` → `200`, `/assets/nope.js` → `404`).
+
+## 0a. Wave 5.3 — Group Payout Eligibility (Phase A + Phase B Check) & BShop Group Payout Send (2026-12-30)
 - **Unified Per-Group Eligibility Engine (`GET /api/miniapp/tools/group-eligibility?username=...`):**
   - Checks public Roblox membership across all 9 groups (`groups.roblox.com/v2/users/{uid}/groups/roles`), live partner eligibility via BShop `check_eligibility_batch()` (GP 2–9, zero cookies), and optional direct Roblox eligibility for `AShop Group` (`574707928`) via `economy.roblox.com/v1/groups/{gid}/users-payout-eligibility` when `ASHOP_ROBLOX_COOKIE` is set in VPS `.env`.
   - Secure cookie handling in `receipt_gen.py` (`curl -4 -K -` stdin so `.ROBLOSECURITY` never appears in process argv); debounced 6h alert to `Actions Needed` on `401/403` with graceful fallback. Customer responses never expose `"BShop"` or `"cookie"`.
