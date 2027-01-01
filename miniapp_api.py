@@ -491,7 +491,15 @@ def normalize_bf_account(raw: dict[str, Any], bf_markup_mmk: int = 0) -> dict[st
     available = bool(resv.get("purchasable", True)) and str(resv.get("status") or "available").lower() != "sold"
 
     item["account_id"] = aid
-    item["account_code"] = str(item.get("account_code") or f"BF-{aid}")
+    raw_code = (
+        item.get("account_code")
+        or item.get("batch_code")
+        or item.get("public_code")
+        or item.get("sku")
+        or item.get("code")
+        or ""
+    )
+    item["account_code"] = str(raw_code).strip() or f"BF-{aid}"
     item["display_title"] = title
     item["title"] = title
     item["subtitle"] = str(item.get("subtitle") or "")
@@ -8521,4 +8529,81 @@ async def admin_trigger_backup(
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Backup send failed: {exc}")
     return {"ok": True, "group_id": int(target_gid), "size_kb": round(size_bytes / 1024, 1)}
+
+
+class PushSubscribeRequest(BaseModel):
+    endpoint: str = Field(..., min_length=12, max_length=1000)
+    p256dh: str = Field(..., min_length=16, max_length=256)
+    auth: str = Field(..., min_length=12, max_length=128)
+
+
+class PushUnsubscribeRequest(BaseModel):
+    endpoint: str = Field(..., min_length=12, max_length=1000)
+
+
+@router.get("/push/vapid-key")
+async def get_push_vapid_key() -> dict[str, str]:
+    from web_push import get_or_create_vapid_keys
+    _, pub_b64 = await get_or_create_vapid_keys()
+    return {"public_key": pub_b64}
+
+
+@router.post("/push/subscribe")
+async def subscribe_web_push(
+    body: PushSubscribeRequest,
+    request: Request,
+    user: dict[str, Any] = Depends(get_current_tg_user),
+) -> dict[str, Any]:
+    verify_csrf_origin(request, allow_missing=True)
+    uid = int(user["id"])
+    ep = body.endpoint.strip()
+    if not ep.startswith("https://"):
+        raise HTTPException(status_code=400, detail="Push endpoint must use HTTPS")
+    ua = str(request.headers.get("user-agent") or "")[:240]
+    now_iso = now_mmt_iso()
+    async with open_db() as db:
+        await db.execute("BEGIN IMMEDIATE")
+        await db.execute(
+            """
+            INSERT INTO push_subscriptions (tg_user_id, endpoint, p256dh, auth, user_agent, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(endpoint) DO UPDATE SET
+                tg_user_id = excluded.tg_user_id,
+                p256dh = excluded.p256dh,
+                auth = excluded.auth,
+                user_agent = excluded.user_agent,
+                updated_at = excluded.updated_at
+            """,
+            (uid, ep, body.p256dh.strip(), body.auth.strip(), ua, now_iso, now_iso),
+        )
+        # Keep at most 5 devices per user
+        await db.execute(
+            """
+            DELETE FROM push_subscriptions
+            WHERE tg_user_id = ?
+              AND id NOT IN (
+                  SELECT id FROM push_subscriptions WHERE tg_user_id = ? ORDER BY updated_at DESC, id DESC LIMIT 5
+              )
+            """,
+            (uid, uid),
+        )
+        await db.commit()
+    return {"ok": True}
+
+
+@router.post("/push/unsubscribe")
+async def unsubscribe_web_push(
+    body: PushUnsubscribeRequest,
+    request: Request,
+    user: dict[str, Any] = Depends(get_current_tg_user),
+) -> dict[str, Any]:
+    verify_csrf_origin(request, allow_missing=True)
+    uid = int(user["id"])
+    async with open_db() as db:
+        await db.execute(
+            "DELETE FROM push_subscriptions WHERE tg_user_id = ? AND endpoint = ?",
+            (uid, body.endpoint.strip()),
+        )
+        await db.commit()
+    return {"ok": True}
 

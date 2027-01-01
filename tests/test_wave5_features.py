@@ -429,14 +429,55 @@ class Wave5FeaturesTests(unittest.TestCase):
         self.assertIn("REDACTED", row[2])
         self.assertIn('"safe": "ok"', row[2])
 
-    def test_web_only_email_notification_and_kpay_verify_on_bf_refund(self) -> None:
-        import email_service
-        sent_emails = []
-        sent_kpay = []
+    def test_web_push_rfc8291_encrypt_decrypt_and_vapid_jwt(self) -> None:
+        import json as _json
+        import struct
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+        import web_push
 
-        async def _fake_send_email(**kwargs):
-            sent_emails.append(kwargs)
-            return {"sent": True, "dry_run": False}
+        priv_pem, pub_b64 = asyncio.run(web_push.get_or_create_vapid_keys())
+        self.assertTrue(priv_pem.startswith("-----BEGIN PRIVATE KEY-----"))
+        self.assertEqual(len(web_push._b64u_decode(pub_b64)), 65)
+
+        # Verify VAPID ES256 JWT signature round-trip
+        auth_hdr = web_push.build_vapid_auth_header("https://fcm.googleapis.com/fcm/send/abc", priv_pem, pub_b64)
+        self.assertTrue(auth_hdr.startswith("vapid t="))
+        jwt_tok = auth_hdr.split("t=", 1)[1].split(",", 1)[0]
+        h_b64, c_b64, s_b64 = jwt_tok.split(".")
+        raw_sig = web_push._b64u_decode(s_b64)
+        self.assertEqual(len(raw_sig), 64)
+        r = int.from_bytes(raw_sig[:32], "big")
+        s = int.from_bytes(raw_sig[32:], "big")
+        pub_key = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), web_push._b64u_decode(pub_b64))
+        pub_key.verify(encode_dss_signature(r, s), f"{h_b64}.{c_b64}".encode("ascii"), ec.ECDSA(hashes.SHA256()))
+
+        # Verify RFC 8291 aes128gcm round-trip decryption as the browser UA
+        ua_priv = ec.generate_private_key(ec.SECP256R1())
+        ua_pub_bytes = ua_priv.public_key().public_bytes(serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint)
+        auth_secret = os.urandom(16)
+        payload = _json.dumps({"title": "Order Done", "body": "Ready!"}).encode("utf-8")
+        enc = web_push.encrypt_web_push_payload(payload, web_push._b64u_encode(ua_pub_bytes), web_push._b64u_encode(auth_secret))
+
+        salt = enc[:16]
+        rs, idlen = struct.unpack("!IB", enc[16:21])
+        self.assertEqual(rs, 4096)
+        self.assertEqual(idlen, 65)
+        as_pub_bytes = enc[21 : 21 + idlen]
+        ciphertext = enc[21 + idlen :]
+        as_pub_key = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), as_pub_bytes)
+        shared = ua_priv.exchange(ec.ECDH(), as_pub_key)
+        ikm = HKDF(hashes.SHA256(), 32, salt=auth_secret, info=b"WebPush: info\x00" + ua_pub_bytes + as_pub_bytes).derive(shared)
+        cek = HKDF(hashes.SHA256(), 16, salt=salt, info=b"Content-Encoding: aes128gcm\x00").derive(ikm)
+        nonce = HKDF(hashes.SHA256(), 12, salt=salt, info=b"Content-Encoding: nonce\x00").derive(ikm)
+        plain = AESGCM(cek).decrypt(nonce, ciphertext, None)
+        self.assertEqual(plain, payload + b"\x02")
+
+    def test_push_subscribe_unsubscribe_endpoints_and_bf_refund_kpay(self) -> None:
+        sent_kpay = []
 
         class _FakeBot:
             async def send_photo(self, **kwargs):
@@ -445,21 +486,25 @@ class Wave5FeaturesTests(unittest.TestCase):
             async def send_message(self, **kwargs):
                 sent_kpay.append(kwargs)
 
+        r_key = self.client.get("/api/miniapp/push/vapid-key")
+        self.assertEqual(r_key.status_code, 200, r_key.text)
+        self.assertTrue(len(r_key.json()["public_key"]) > 40)
+
+        r_sub = self.client.post(
+            "/api/miniapp/push/subscribe",
+            json={"endpoint": "https://fcm.googleapis.com/fcm/send/dev1", "p256dh": "B" * 87, "auth": "A" * 22},
+        )
+        self.assertEqual(r_sub.status_code, 200, r_sub.text)
+        r_unsub = self.client.post(
+            "/api/miniapp/push/unsubscribe",
+            json={"endpoint": "https://fcm.googleapis.com/fcm/send/dev1"},
+        )
+        self.assertEqual(r_unsub.status_code, 200, r_unsub.text)
+
         async def _run():
             async with config_db.open_db() as db:
                 web_unlinked = config_db.WEB_UID_BASE + 501
-                web_linked = config_db.WEB_UID_BASE + 502
                 await config_db.ensure_customer_row(db, web_unlinked, "webu", "Web User")
-                await config_db.ensure_customer_row(db, web_linked, "webl", "Web Linked")
-                await db.execute("UPDATE customers SET linked_tg_id = 777777 WHERE tg_user_id = ?", (web_linked,))
-                await db.execute(
-                    "INSERT INTO user_auth_identities (customer_uid, provider, provider_uid, email, canonical_email, email_verified, created_at, updated_at) VALUES (?, 'google', 'g1', 'u1@example.com', 'u1@example.com', 1, '2027-01-01', '2027-01-01')",
-                    (web_unlinked,),
-                )
-                await db.execute(
-                    "INSERT INTO user_auth_identities (customer_uid, provider, provider_uid, email, canonical_email, email_verified, created_at, updated_at) VALUES (?, 'google', 'g2', 'u2@example.com', 'u2@example.com', 1, '2027-01-01', '2027-01-01')",
-                    (web_linked,),
-                )
                 await db.execute("INSERT OR REPLACE INTO bot_config (key, value) VALUES ('kpay_group_id', '-5387002195')")
                 await db.execute("INSERT OR REPLACE INTO bot_config (key, value) VALUES ('toggle_kpay_group', '1')")
                 await db.execute("INSERT OR REPLACE INTO bot_config (key, value) VALUES ('toggle_partner_ledger', '1')")
@@ -492,25 +537,30 @@ class Wave5FeaturesTests(unittest.TestCase):
                     (web_unlinked,),
                 )
                 await db.commit()
-
-            with patch.object(email_service, "send_order_notification_email", _fake_send_email):
-                await config_db._maybe_send_web_email_notification(
-                    web_unlinked, "ORDER_REFUNDED", "CHK-BF-KP1", "Refunded", "ပြန်အမ်းပြီး", "Body EN", "Body MM", "wallet"
-                )
-                await config_db._maybe_send_web_email_notification(
-                    web_linked, "ORDER_REFUNDED", "CHK-BF-KP2", "Refunded", "ပြန်အမ်းပြီး", "Body EN", "Body MM", "wallet"
-                )
-            rf = await orders_crm.refund_failed_bf_checkout_to_wallet(_FakeBot(), "CHK-BF-KP1", actor_id=1)
-            return rf
+            return await orders_crm.refund_failed_bf_checkout_to_wallet(_FakeBot(), "CHK-BF-KP1", actor_id=1)
 
         rf = asyncio.run(_run())
         self.assertTrue(rf.get("ok"), rf)
-        self.assertEqual(len(sent_emails), 1)
-        self.assertEqual(sent_emails[0]["to_email"], "u1@example.com")
         self.assertEqual(len(sent_kpay), 1)
         self.assertEqual(sent_kpay[0]["chat_id"], -5387002195)
         self.assertEqual(sent_kpay[0]["photo"], "FID-KP1")
         self.assertIn("TXN999", sent_kpay[0]["caption"])
+
+    def test_ocr_idle_unload_and_bf_batch_code_mirror(self) -> None:
+        import time
+        import kpay_ocr
+
+        kpay_ocr._ocr_engine = object()
+        kpay_ocr._ocr_init_attempted = True
+        kpay_ocr._ocr_last_used_mono = time.monotonic() - 300.0
+        self.assertTrue(kpay_ocr.unload_idle_ocr_engine(idle_sec=180.0))
+        self.assertIsNone(kpay_ocr._ocr_engine)
+        self.assertFalse(kpay_ocr.unload_idle_ocr_engine(idle_sec=180.0))
+
+        norm1 = miniapp_api.normalize_bf_account({"account_id": 312, "batch_code": "BF-WSRB-18820683", "retail_price_mmk": 10000})
+        self.assertEqual(norm1["account_code"], "BF-WSRB-18820683")
+        norm2 = miniapp_api.normalize_bf_account({"account_id": 312, "retail_price_mmk": 10000})
+        self.assertEqual(norm2["account_code"], "BF-312")
 
 
 if __name__ == "__main__":

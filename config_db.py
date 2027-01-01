@@ -1,6 +1,8 @@
 from collections import OrderedDict
 import asyncio
+import ctypes
 import datetime
+import gc
 import html
 import json
 import os
@@ -513,8 +515,20 @@ async def open_db(path: str | None = None):
         await db.execute("PRAGMA synchronous = NORMAL")
         await db.execute("PRAGMA busy_timeout = 5000")
         await db.execute("PRAGMA temp_store = MEMORY")
-        await db.execute("PRAGMA cache_size = -4000")
+        await db.execute("PRAGMA cache_size = -2000")
         yield db
+
+
+def trim_process_memory() -> None:
+    """Runs garbage collection and releases freed heap arenas back to the OS on Linux."""
+    try:
+        gc.collect()
+        if os.name == "posix":
+            libc = ctypes.CDLL("libc.so.6")
+            if hasattr(libc, "malloc_trim"):
+                libc.malloc_trim(0)
+    except Exception:
+        pass
 
 
 def prune_runtime_caches(max_keys: int = 500, ttl_sec: float = 1800.0) -> None:
@@ -544,6 +558,13 @@ def prune_runtime_caches(max_keys: int = 500, ttl_sec: float = 1800.0) -> None:
     for cid, st in list(pending_vouch_reviews.items()):
         if isinstance(st, dict) and st.get("expires_at", 0) and now_ts - float(st.get("expires_at", 0)) > ttl_sec:
             pending_vouch_reviews.pop(cid, None)
+    # Unload idle RapidOCR ONNX model + return freed heap to OS
+    try:
+        from kpay_ocr import unload_idle_ocr_engine
+        unload_idle_ocr_engine(idle_sec=180.0)
+    except Exception:
+        pass
+    trim_process_memory()
 
 
 _active_telegram_bot = None
@@ -1338,6 +1359,21 @@ async def init_db(application: Application = None):
         )
         await db.execute("CREATE INDEX IF NOT EXISTS idx_app_events_created ON app_events (created_at DESC)")
         await db.execute("CREATE INDEX IF NOT EXISTS idx_app_events_level_type ON app_events (level, event_type, id DESC)")
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS push_subscriptions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                tg_user_id INTEGER NOT NULL,
+                endpoint TEXT NOT NULL UNIQUE,
+                p256dh TEXT NOT NULL,
+                auth TEXT NOT NULL,
+                user_agent TEXT DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_push_sub_user ON push_subscriptions (tg_user_id)")
 
         catalog_seeds = [
             ('robux-plus', 'robux', 'Robux', 'Robux', 'Roblox Plus Transfer', 'Roblox Plus Transfer', 'PLUS', 'Instant • 1–5 min', 'အမြန် • ၁–၅ မိနစ်', 1, 10, 'robux-coin'),
@@ -2285,16 +2321,17 @@ async def ensure_customer_referral_code(db: aiosqlite.Connection, tg_user_id: in
 
 
 _SECRET_DETAIL_SUBSTRS = ("password", "credential", "cookie", "secret", "token", "giftcard_code", "pin")
-_WEB_EMAIL_NOTIFY_KINDS = frozenset({
+_WEB_PUSH_NOTIFY_KINDS = frozenset({
     "ORDER_COMPLETED",
     "ORDER_PARTIAL",
     "ORDER_REFUNDED",
     "TOPUP_APPROVED",
     "TOPUP_REJECTED",
     "CHECKOUT_REJECTED",
+    "REUPLOAD_REQUESTED",
     "SUPPORT_REPLY",
 })
-_web_email_rl: OrderedDict[str, float] = OrderedDict()
+_web_push_rl: OrderedDict[str, float] = OrderedDict()
 
 
 def _redact_event_detail(detail: dict | None) -> str:
@@ -2360,79 +2397,41 @@ async def log_app_event(
         pass
 
 
-async def _maybe_send_web_email_notification(
+async def _dispatch_web_push_safe(
     uid: int,
     kind: str,
     ref_id: str,
     title_en: str,
-    title_my: str,
     body_en: str,
-    body_my: str,
     deep_link_type: str,
 ) -> None:
     try:
         k_up = str(kind or "").upper().strip()
-        if k_up not in _WEB_EMAIL_NOTIFY_KINDS or is_telegram_uid(uid):
+        if k_up not in _WEB_PUSH_NOTIFY_KINDS:
             return
         if k_up == "SUPPORT_REPLY":
             now_m = time.monotonic()
             rl_k = f"{uid}:{k_up}"
-            last_t = _web_email_rl.get(rl_k, 0.0)
-            if last_t and (now_m - last_t) < 300.0:
+            last_t = _web_push_rl.get(rl_k, 0.0)
+            if last_t and (now_m - last_t) < 60.0:
                 return
-            _web_email_rl[rl_k] = now_m
-            _web_email_rl.move_to_end(rl_k)
-            while len(_web_email_rl) > 256:
-                _web_email_rl.popitem(last=False)
-
-        async with open_db() as conn:
-            c_row = await (
-                await conn.execute(
-                    "SELECT COALESCE(full_name, ''), COALESCE(username, ''), COALESCE(linked_tg_id, 0) FROM customers WHERE tg_user_id = ?",
-                    (int(uid),),
-                )
-            ).fetchone()
-            if not c_row or int(c_row[2] or 0) > 0:
-                return
-            e_row = await (
-                await conn.execute(
-                    "SELECT email FROM user_auth_identities WHERE customer_uid = ? AND email_verified = 1 AND email != '' ORDER BY id ASC LIMIT 1",
-                    (int(uid),),
-                )
-            ).fetchone()
-        if not e_row or not str(e_row[0] or "").strip():
-            return
-        to_email = str(e_row[0]).strip()
-        disp_name = str(c_row[0] or c_row[1] or "there").strip()
+            _web_push_rl[rl_k] = now_m
+            _web_push_rl.move_to_end(rl_k)
+            while len(_web_push_rl) > 256:
+                _web_push_rl.popitem(last=False)
         dl = str(deep_link_type or "").lower().strip()
         path_map = {"wallet": "/wallet", "chat": "/inbox", "support": "/inbox", "order": "/orders", "checkout": "/orders"}
-        action_url = f"https://app.ashopmyanmar.com{path_map.get(dl, '/orders')}"
-        from email_service import send_order_notification_email
-        res = await send_order_notification_email(
-            to_email=to_email,
-            display_name=disp_name,
-            title_en=title_en,
-            title_my=title_my,
-            body_en=body_en,
-            body_my=body_my,
-            action_url=action_url,
+        target_url = path_map.get(dl, "/orders")
+        from web_push import send_web_push_to_user
+        await send_web_push_to_user(
+            tg_user_id=int(uid),
+            title=str(title_en or "AShop Update")[:90],
+            body=str(body_en or "")[:180],
+            url=target_url,
+            tag=f"ashop-{k_up.lower()}-{ref_id}"[:64],
         )
-        ok_sent = bool(res.get("sent"))
-        await log_app_event(
-            "email_notif_sent" if ok_sent else "email_notif_failed",
-            level="info" if ok_sent else "warn",
-            tg_user_id=uid,
-            ref_id=ref_id,
-            detail={"kind": k_up, "dry_run": bool(res.get("dry_run")), "error": str(res.get("error") or "")[:160]},
-        )
-    except Exception as exc:
-        await log_app_event(
-            "email_notif_failed",
-            level="warn",
-            tg_user_id=uid,
-            ref_id=ref_id,
-            detail={"kind": str(kind or ""), "error": str(exc)[:160]},
-        )
+    except Exception:
+        pass
 
 
 async def add_user_notification(
@@ -2494,16 +2493,10 @@ async def add_user_notification(
             nid = await _do_insert(conn)
             await conn.commit()
 
-    if (
-        not is_telegram_uid(uid)
-        and str(kind or "").upper().strip() in _WEB_EMAIL_NOTIFY_KINDS
-        and os.getenv("RESEND_API_KEY", "").strip()
-    ):
+    if str(kind or "").upper().strip() in _WEB_PUSH_NOTIFY_KINDS:
         try:
             asyncio.create_task(
-                _maybe_send_web_email_notification(
-                    uid, kind, ref_id, title_en, title_my, body_en, body_my, deep_link_type
-                )
+                _dispatch_web_push_safe(uid, kind, ref_id, title_en, body_en, deep_link_type)
             )
         except RuntimeError:
             pass

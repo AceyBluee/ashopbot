@@ -19,9 +19,9 @@ TEMPLATES_DIR = os.path.join(ASSETS_DIR, "templates")
 # - _user_id_cache: {username_lower: (user_dict_or_None, cached_at_monotonic)}
 # - _avatar_cache: {username_lower: (headshot_png_bytes_or_None, cached_at_monotonic)}
 # - _full_avatar_cache: {user_id: (fullbody_png_bytes_or_None, cached_at_monotonic)}
-_USER_ID_CACHE_MAX = 512
-_AVATAR_CACHE_MAX = 256
-_FULL_AVATAR_CACHE_MAX = 128
+_USER_ID_CACHE_MAX = 256
+_AVATAR_CACHE_MAX = 64
+_FULL_AVATAR_CACHE_MAX = 24
 _NEG_CACHE_TTL_SEC = 60.0
 
 _user_id_cache: OrderedDict[str, tuple[dict | None, float]] = OrderedDict()
@@ -29,7 +29,7 @@ _avatar_cache: OrderedDict[str, tuple[bytes | None, float]] = OrderedDict()
 _full_avatar_cache: OrderedDict[int, tuple[bytes | None, float]] = OrderedDict()
 
 # Bounded render concurrency semaphore to keep peak Pillow/NumPy RAM safe on 1 GB VPS
-_RENDER_SEMAPHORE = asyncio.Semaphore(2)
+_RENDER_SEMAPHORE = asyncio.Semaphore(1)
 
 # Shared IPv4 httpx.AsyncClient (fallback if curl binary is unavailable)
 _http_client: httpx.AsyncClient | None = None
@@ -2480,4 +2480,12 @@ def _render_stats_card_sync(stats: dict, shop_name: str) -> io.BytesIO:
 
 async def generate_stats_card_image(stats: dict, shop_name: str = "ASHOP") -> io.BytesIO:
     """Renders a full-bleed icy frost 2D business summary card at 2x resolution via pure Pillow."""
-    return await asyncio.to_thread(_render_stats_card_sync, stats, shop_name)
+    async with _RENDER_SEMAPHORE:
+        try:
+            return await asyncio.to_thread(_render_stats_card_sync, stats, shop_name)
+        finally:
+            try:
+                from config_db import trim_process_memory
+                trim_process_memory()
+            except Exception:
+                pass

@@ -9,29 +9,27 @@ import json
 import os
 import re
 import threading
+import time
 import aiosqlite
 import numpy as np
 from PIL import Image, ImageOps
-from config_db import DB_PATH, MMT_TZ, get_config, is_feature_enabled
+from config_db import DB_PATH, MMT_TZ, get_config, is_feature_enabled, trim_process_memory
 
-try:
-    import cv2
-except ImportError:
-    cv2 = None
+# Lazy-loaded heavy vision libraries to keep idle 1 GB VPS RAM low at boot
+cv2 = None
+_cv2_attempted = False
+_cv2_lock = threading.Lock()
+_RapidOCR = None
+_rapidocr_attempted = False
 
 try:
     import zxingcpp
 except ImportError:
     zxingcpp = None
 
-try:
-    from rapidocr_onnxruntime import RapidOCR as _RapidOCR
-except ImportError:
-    _RapidOCR = None
-    print("[KPAY OCR] rapidocr-onnxruntime not installed.")
-
 _ocr_engine = None
 _ocr_init_attempted = False
+_ocr_last_used_mono = 0.0
 _ocr_lock = threading.Lock()
 # Global concurrency semaphore shared by ALL OCR/enhance callers to protect 1 GB VPS RAM
 OCR_SEMAPHORE = asyncio.Semaphore(1)
@@ -64,30 +62,78 @@ _EDITOR_SIGNATURES = (
 )
 
 
+def _get_cv2():
+    """Lazily imports OpenCV only when image enhancement or QR fallback needs it."""
+    global cv2, _cv2_attempted
+    if cv2 is not None:
+        return cv2
+    if _cv2_attempted:
+        return None
+    with _cv2_lock:
+        if cv2 is None and not _cv2_attempted:
+            _cv2_attempted = True
+            try:
+                import cv2 as _cv2_mod
+                cv2 = _cv2_mod
+            except ImportError:
+                cv2 = None
+    return cv2
+
+
 def _get_ocr_engine():
-    """Lazily initializes RapidOCR on first scan with minimal thread count for low-RAM VPS."""
-    global _ocr_engine, _ocr_init_attempted
+    """Lazily initializes RapidOCR on first scan with minimal RAM/threads for 1 GB VPS."""
+    global _ocr_engine, _ocr_init_attempted, _ocr_last_used_mono, _RapidOCR, _rapidocr_attempted
     if os.getenv("DISABLE_RAPIDOCR", "").strip().lower() in ("1", "true", "yes"):
         return None
     if _ocr_engine is not None:
+        _ocr_last_used_mono = time.monotonic()
         return _ocr_engine
-    if _RapidOCR is None or _ocr_init_attempted:
-        return _ocr_engine
+    if _ocr_init_attempted:
+        return None
     with _ocr_lock:
         if _ocr_engine is None and not _ocr_init_attempted:
             _ocr_init_attempted = True
-            try:
-                _ocr_engine = _RapidOCR(intra_op_num_threads=1, inter_op_num_threads=1)
-            except TypeError:
+            if not _rapidocr_attempted:
+                _rapidocr_attempted = True
                 try:
-                    _ocr_engine = _RapidOCR()
+                    from rapidocr_onnxruntime import RapidOCR as _RO
+                    _RapidOCR = _RO
+                except ImportError:
+                    _RapidOCR = None
+                    print("[KPAY OCR] rapidocr-onnxruntime not installed.")
+            if _RapidOCR is None:
+                return None
+            for kwargs in (
+                {"intra_op_num_threads": 1, "inter_op_num_threads": 1, "enable_cpu_mem_arena": False},
+                {"intra_op_num_threads": 1, "inter_op_num_threads": 1},
+                {},
+            ):
+                try:
+                    _ocr_engine = _RapidOCR(**kwargs)
+                    _ocr_last_used_mono = time.monotonic()
+                    break
+                except TypeError:
+                    continue
                 except Exception as exc:
                     print(f"[KPAY OCR] Failed to initialize RapidOCR: {exc}")
                     _ocr_engine = None
-            except Exception as exc:
-                print(f"[KPAY OCR] Failed to initialize RapidOCR: {exc}")
-                _ocr_engine = None
+                    break
     return _ocr_engine
+
+
+def unload_idle_ocr_engine(idle_sec: float = 180.0) -> bool:
+    """Releases RapidOCR ONNX Runtime session when idle to reclaim RAM on 1 GB VPS."""
+    global _ocr_engine, _ocr_init_attempted, _ocr_last_used_mono
+    with _ocr_lock:
+        if _ocr_engine is None:
+            return False
+        if (time.monotonic() - _ocr_last_used_mono) < idle_sec:
+            return False
+        _ocr_engine = None
+        _ocr_init_attempted = False
+        _ocr_last_used_mono = 0.0
+    trim_process_memory()
+    return True
 
 
 def cache_qr_payload(qr_raw: str) -> str:
@@ -160,27 +206,28 @@ def enhance_kpay_receipt_photo(image_bytes: bytes) -> dict:
         h, w = rgb.shape[:2]
         max_dim = max(h, w)
         target_max = 1920
-        if max_dim < target_max and cv2 is not None:
+        cv2_mod = _get_cv2()
+        if max_dim < target_max and cv2_mod is not None:
             scale = min(2.0, target_max / float(max_dim))
             if scale > 1.05:
-                up = cv2.resize(rgb, None, fx=scale, fy=scale, interpolation=cv2.INTER_LANCZOS4)
+                up = cv2_mod.resize(rgb, None, fx=scale, fy=scale, interpolation=cv2_mod.INTER_LANCZOS4)
                 del rgb
                 rgb = up
 
-        if cv2 is not None:
-            smooth = cv2.bilateralFilter(rgb, d=5, sigmaColor=22, sigmaSpace=22)
+        if cv2_mod is not None:
+            smooth = cv2_mod.bilateralFilter(rgb, d=5, sigmaColor=22, sigmaSpace=22)
             del rgb
-            lab = cv2.cvtColor(smooth, cv2.COLOR_RGB2LAB)
+            lab = cv2_mod.cvtColor(smooth, cv2_mod.COLOR_RGB2LAB)
             del smooth
-            l_ch, a_ch, b_ch = cv2.split(lab)
+            l_ch, a_ch, b_ch = cv2_mod.split(lab)
             del lab
-            l_clahe = cv2.createCLAHE(clipLimit=1.8, tileGridSize=(8, 8)).apply(l_ch)
-            l_mix = cv2.addWeighted(l_ch, 0.55, l_clahe, 0.45, 0)
+            l_clahe = cv2_mod.createCLAHE(clipLimit=1.8, tileGridSize=(8, 8)).apply(l_ch)
+            l_mix = cv2_mod.addWeighted(l_ch, 0.55, l_clahe, 0.45, 0)
             del l_ch, l_clahe
-            bal = cv2.cvtColor(cv2.merge((l_mix, a_ch, b_ch)), cv2.COLOR_LAB2RGB)
+            bal = cv2_mod.cvtColor(cv2_mod.merge((l_mix, a_ch, b_ch)), cv2_mod.COLOR_LAB2RGB)
             del l_mix, a_ch, b_ch
-            blur = cv2.GaussianBlur(bal, (0, 0), 1.15)
-            sharp = cv2.addWeighted(bal, 1.75, blur, -0.75, 0)
+            blur = cv2_mod.GaussianBlur(bal, (0, 0), 1.15)
+            sharp = cv2_mod.addWeighted(bal, 1.75, blur, -0.75, 0)
             del bal, blur
         else:
             sharp = rgb
@@ -939,12 +986,13 @@ def _decode_qr_multipass(img_rgb: np.ndarray) -> tuple[str, str]:
         except Exception:
             pass
 
-        if cv2 is not None:
+        cv2_mod = _get_cv2()
+        if cv2_mod is not None:
             # Pass 2: Full-frame CLAHE + gentle unsharp
             try:
-                gray = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2GRAY)
-                enhanced = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8)).apply(gray)
-                sharp = cv2.addWeighted(enhanced, 1.35, cv2.GaussianBlur(enhanced, (0, 0), 1.0), -0.35, 0)
+                gray = cv2_mod.cvtColor(img_rgb, cv2_mod.COLOR_RGB2GRAY)
+                enhanced = cv2_mod.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8)).apply(gray)
+                sharp = cv2_mod.addWeighted(enhanced, 1.35, cv2_mod.GaussianBlur(enhanced, (0, 0), 1.0), -0.35, 0)
                 txt = _try_zxing(sharp)
                 del gray, enhanced, sharp
                 if txt:
@@ -956,7 +1004,7 @@ def _decode_qr_multipass(img_rgb: np.ndarray) -> tuple[str, str]:
             try:
                 h, w = img_rgb.shape[:2]
                 if h >= 120 and w >= 120:
-                    bottom_gray = cv2.cvtColor(img_rgb[int(h * 0.48) :, :], cv2.COLOR_RGB2GRAY)
+                    bottom_gray = cv2_mod.cvtColor(img_rgb[int(h * 0.48) :, :], cv2_mod.COLOR_RGB2GRAY)
                     bh, bw = bottom_gray.shape[:2]
                     for scale in (2, 3):
                         if max(bw * scale, bh * scale) > 3000:
@@ -965,24 +1013,24 @@ def _decode_qr_multipass(img_rgb: np.ndarray) -> tuple[str, str]:
                                 continue
                         else:
                             eff_scale = float(scale)
-                        up = cv2.resize(bottom_gray, None, fx=eff_scale, fy=eff_scale, interpolation=cv2.INTER_LANCZOS4)
+                        up = cv2_mod.resize(bottom_gray, None, fx=eff_scale, fy=eff_scale, interpolation=cv2_mod.INTER_LANCZOS4)
                         txt = _try_zxing(up)
                         if txt:
                             del up, bottom_gray
                             return txt, "zxingcpp_crop_up"
-                        up_sharp = cv2.addWeighted(up, 1.75, cv2.GaussianBlur(up, (0, 0), 1.4), -0.75, 0)
+                        up_sharp = cv2_mod.addWeighted(up, 1.75, cv2_mod.GaussianBlur(up, (0, 0), 1.4), -0.75, 0)
                         txt = _try_zxing(up_sharp)
                         if txt:
                             del up, up_sharp, bottom_gray
                             return txt, "zxingcpp_crop_up"
                         if scale == 3:
-                            _, otsu = cv2.threshold(up_sharp, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+                            _, otsu = cv2_mod.threshold(up_sharp, 0, 255, cv2_mod.THRESH_BINARY + cv2_mod.THRESH_OTSU)
                             txt = _try_zxing(otsu)
                             if txt:
                                 del otsu, up, up_sharp, bottom_gray
                                 return txt, "zxingcpp_thresh"
-                            adap = cv2.adaptiveThreshold(
-                                up_sharp, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 31, 6
+                            adap = cv2_mod.adaptiveThreshold(
+                                up_sharp, 255, cv2_mod.ADAPTIVE_THRESH_GAUSSIAN_C, cv2_mod.THRESH_BINARY, 31, 6
                             )
                             txt = _try_zxing(adap)
                             del otsu, adap
@@ -995,17 +1043,18 @@ def _decode_qr_multipass(img_rgb: np.ndarray) -> tuple[str, str]:
                 pass
 
     # Pass 5: OpenCV QRCodeDetector fallback
-    if cv2 is not None:
-        detector = cv2.QRCodeDetector()
+    cv2_mod = _get_cv2()
+    if cv2_mod is not None:
+        detector = cv2_mod.QRCodeDetector()
         candidates = [img_rgb]
         h = img_rgb.shape[0]
         if h >= 100:
             bottom = img_rgb[int(h * 0.48) :, :]
             candidates.append(bottom)
             try:
-                gray = cv2.cvtColor(bottom, cv2.COLOR_RGB2GRAY)
-                up = cv2.resize(gray, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
-                _, otsu = cv2.threshold(up, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+                gray = cv2_mod.cvtColor(bottom, cv2_mod.COLOR_RGB2GRAY)
+                up = cv2_mod.resize(gray, None, fx=2.0, fy=2.0, interpolation=cv2_mod.INTER_CUBIC)
+                _, otsu = cv2_mod.threshold(up, 0, 255, cv2_mod.THRESH_BINARY + cv2_mod.THRESH_OTSU)
                 candidates.append(otsu)
             except Exception:
                 pass
@@ -1190,11 +1239,12 @@ def _run_ocr_fast(img_rgb: np.ndarray) -> list[str]:
         h, w = img_rgb.shape[:2]
         top_dim = max(h, w)
         frame = img_rgb
-        if top_dim > max_dim and cv2 is not None:
+        cv2_mod = _get_cv2()
+        if top_dim > max_dim and cv2_mod is not None:
             scale = max_dim / float(top_dim)
             new_w = max(1, int(round(w * scale)))
             new_h = max(1, int(round(h * scale)))
-            frame = cv2.resize(img_rgb, (new_w, new_h), interpolation=cv2.INTER_AREA)
+            frame = cv2_mod.resize(img_rgb, (new_w, new_h), interpolation=cv2_mod.INTER_AREA)
         result, _ = engine(frame)
         if not result:
             return []
