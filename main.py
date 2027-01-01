@@ -277,21 +277,22 @@ from orders_crm import (
     toggle_own_stock_status,
 )
 
+from bot_copy import (
+    get_customer_lang,
+    kb_open_app_with_lang,
+    msg_start_welcome,
+    msg_unrecognized_dm,
+)
 from receipt_gen import close_roblox_http_client, generate_stats_card_image
 
-async def _build_public_redirect_reply():
-    shop_name = await get_shop_name()
-    dm_url = await get_admin_dm_url()
-    admin_handle = await get_admin_handle()
-    raw_tpl = await get_config('dm_public_greeting_text', DEFAULT_PUBLIC_GREETING)
-    body = raw_tpl.replace("{shop_name}", html.escape(shop_name)).replace("{admin_handle}", html.escape(admin_handle or "Admin"))
-    if is_valid_http_url(dm_url):
-        lbl = html.escape(admin_handle or "Admin")
-        body += f"\n👉 <a href='{html.escape(dm_url)}'>{lbl}</a>"
-        btn = InlineKeyboardMarkup([[InlineKeyboardButton(f"💬 Message {admin_handle or 'Admin'}", url=dm_url)]])
-    else:
-        btn = None
-    return render_custom_emojis(body), btn
+async def _build_public_redirect_reply(user_id: int = 0, context_tag: str = "fallback"):
+    lang = await get_customer_lang(user_id) if user_id else "en"
+    miniapp_url = (await get_config('miniapp_url', '')).strip()
+    miniapp_on = await get_config('toggle_miniapp_enabled', '1') == '1'
+    effective_url = miniapp_url if (miniapp_on and is_valid_http_url(miniapp_url) and miniapp_url.startswith("https://")) else ""
+    body = msg_start_welcome(lang) if context_tag == "start" else msg_unrecognized_dm(lang)
+    btn = kb_open_app_with_lang(effective_url, lang, context_tag=context_tag)
+    return body, btn
 
 # ==========================================
 # SECURE START & ACCESS CONTROL
@@ -429,88 +430,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(msg, parse_mode="HTML", reply_markup=adm_kb)
         return
 
-    # 3. Public / Customers: Language-synced greeting + optional mini-onboarding survey
-    chosen_lang = ""
-    heard_about = ""
-    try:
-        async with aiosqlite.connect(DB_PATH) as db:
-            l_row = await (await db.execute("SELECT lang FROM user_settings WHERE user_id = ?", (user_id,))).fetchone()
-            if l_row and str(l_row[0] or "").strip().lower() in ("en", "mm", "my"):
-                raw_l = str(l_row[0]).strip().lower()
-                chosen_lang = "mm" if raw_l in ("mm", "my") else "en"
-            h_row = await (await db.execute("SELECT COALESCE(heard_about, '') FROM customers WHERE tg_user_id = ?", (user_id,))).fetchone()
-            if h_row:
-                heard_about = str(h_row[0] or "").strip()
-    except Exception:
-        pass
-
-    miniapp_url = (await get_config('miniapp_url', '')).strip()
-    miniapp_on = await get_config('toggle_miniapp_enabled', '1') == '1'
-    has_webapp = miniapp_on and is_valid_http_url(miniapp_url) and miniapp_url.startswith("https://")
-    open_row = [[InlineKeyboardButton("🛒 Open AShop Store", web_app=WebAppInfo(url=miniapp_url))]] if has_webapp else []
-
-    if not chosen_lang:
-        # First-time user: ask EN / MM first (recommend English clearly)
-        welcome_bi = (
-            f"👋 <b>Welcome to {html.escape(shop_name)}!</b>\n"
-            f"<b>{html.escape(shop_name)} မှ ကြိုဆိုပါတယ်!</b>\n\n"
-            "Buy Robux, official Gift Cards &amp; Blox Fruits 24/7 inside our app — zero passwords required.\n"
-            "အက်ပ်ထဲတွင် Robux၊ Gift Card နှင့် Blox Fruits များကို Password မလိုဘဲ ၂၄ နာရီ ဝယ်ယူနိုင်ပါသည်။\n\n"
-            "Choose your language / ဘာသာစကား ရွေးချယ်ပါ:\n"
-            "<i>💡 English is recommended — some Burmese translations can be confusing.</i>"
-        )
-        kb_rows = [
-            [
-                InlineKeyboardButton("🇬🇧 English (Recommended)", callback_data="onboard_lang:en"),
-                InlineKeyboardButton("🇲🇲 မြန်မာ", callback_data="onboard_lang:mm"),
-            ],
-        ] + open_row
-        await update.message.reply_text(welcome_bi, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb_rows))
-        return
-
-    is_mm = chosen_lang == "mm"
-    if not heard_about:
-        open_btn_lbl = "🛒 AShop စတိုးဖွင့်ရန်" if is_mm else "🛒 Open AShop Store"
-        survey_text = (
-            f"👋 <b>{html.escape(shop_name)} မှ ကြိုဆိုပါတယ်!</b>\n\n"
-            "Robux၊ တရားဝင် Gift Card နှင့် Blox Fruits များကို အက်ပ်ထဲတွင် ၂၄ နာရီ ဝယ်ယူနိုင်ပါသည်။\n\n"
-            "တစ်ခုလောက်မေးပါရစေ — <b>AShop အကြောင်း ဘယ်ကနေ သိခဲ့တာလဲ?</b>"
-            if is_mm
-            else f"👋 <b>Welcome to {html.escape(shop_name)}!</b>\n\n"
-            "Buy Robux, official Gift Cards &amp; Blox Fruits 24/7 right inside our app.\n\n"
-            "Quick question — <b>where did you hear about AShop?</b>"
-        )
-        kb_rows = ([
-            [InlineKeyboardButton(open_btn_lbl, web_app=WebAppInfo(url=miniapp_url))]
-        ] if has_webapp else []) + [
-            [
-                InlineKeyboardButton("👥 Friends", callback_data="heard:Friends"),
-                InlineKeyboardButton("📘 Facebook", callback_data="heard:Facebook"),
-            ],
-            [
-                InlineKeyboardButton("🎵 TikTok", callback_data="heard:TikTok"),
-                InlineKeyboardButton("✈️ Telegram", callback_data="heard:Telegram"),
-            ],
-            [
-                InlineKeyboardButton("▶️ YouTube", callback_data="heard:YouTube"),
-                InlineKeyboardButton("✍️ Other" if not is_mm else "✍️ အခြား (ရိုက်ထည့်)", callback_data="heard:Other"),
-            ],
-            [
-                InlineKeyboardButton("Skip" if not is_mm else "ကျော်မည်", callback_data="heard:skip"),
-                InlineKeyboardButton("🇲🇲 မြန်မာ" if not is_mm else "🇬🇧 English", callback_data=f"onboard_lang:{'mm' if not is_mm else 'en'}"),
-            ],
-        ]
-        await update.message.reply_text(survey_text, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb_rows))
-        return
-
-    public_msg, btn = await _build_public_redirect_reply()
-    if has_webapp:
-        open_btn_lbl = "🛒 AShop စတိုးဖွင့်ရန်" if is_mm else "🛒 Open AShop Store"
-        rows = [[InlineKeyboardButton(open_btn_lbl, web_app=WebAppInfo(url=miniapp_url))]]
-        if btn and btn.inline_keyboard:
-            rows.extend(list(btn.inline_keyboard))
-        rows.append([InlineKeyboardButton("🇲🇲 မြန်မာ" if not is_mm else "🇬🇧 English", callback_data=f"onboard_lang:{'mm' if not is_mm else 'en'}")])
-        btn = InlineKeyboardMarkup(rows)
+    # 3. Public / Customers: Clean Apple-minimalist 2-line Welcome + Open App button + language toggle
+    public_msg, btn = await _build_public_redirect_reply(user_id=user_id, context_tag="start")
     await update.message.reply_text(public_msg, parse_mode="HTML", reply_markup=btn)
 
 
@@ -1463,9 +1384,9 @@ async def handle_user_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await show_or_update_post_preview(context.bot, user_id, chat_id, is_new=True)
             return
 
-    # Unauthorized / Random chat text -> redirect to official shop contact
+    # Unauthorized / Random chat text -> clean Apple-minimalist Open App redirect
     if not is_admin(user_id, chat_id) and not await is_friend_or_admin(user_id, chat_id):
-        public_msg, btn = await _build_public_redirect_reply()
+        public_msg, btn = await _build_public_redirect_reply(user_id=user_id, context_tag="fallback")
         await update.message.reply_text(public_msg, parse_mode="HTML", reply_markup=btn)
 
 async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1483,63 +1404,26 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
     )
 
     if data.startswith("onboard_lang:"):
-        chosen = data.split(":", 1)[1].strip().lower()
-        chosen = "mm" if chosen in ("mm", "my") else "en"
+        parts_lg = data.split(":")
+        chosen_raw = parts_lg[1].strip().lower() if len(parts_lg) > 1 else "en"
+        context_tag = parts_lg[2].strip().lower() if len(parts_lg) > 2 else "start"
+        if context_tag not in ("start", "fallback"):
+            context_tag = "start"
+        chosen = "mm" if chosen_raw in ("mm", "my") else "en"
         try:
-            await query.answer("မြန်မာ 🇲🇲" if chosen == "mm" else "English 🇬🇧")
+            await query.answer("မြန်မာ" if chosen == "mm" else "English")
         except Exception:
             pass
         await set_user_lang(user_id, chosen)
-        heard_about = ""
-        try:
-            async with open_db() as db:
-                h_row = await (await db.execute("SELECT COALESCE(heard_about, '') FROM customers WHERE tg_user_id = ?", (user_id,))).fetchone()
-                if h_row:
-                    heard_about = str(h_row[0] or "").strip()
-        except Exception:
-            pass
-        is_mm = chosen == "mm"
-        shop_name = await get_shop_name()
         miniapp_url = (await get_config('miniapp_url', '')).strip()
         miniapp_on = await get_config('toggle_miniapp_enabled', '1') == '1'
-        has_webapp = miniapp_on and is_valid_http_url(miniapp_url) and miniapp_url.startswith("https://")
-        open_btn_lbl = "🛒 AShop စတိုးဖွင့်ရန်" if is_mm else "🛒 Open AShop Store"
-        if not heard_about:
-            txt = (
-                f"✅ ဘာသာစကား: <b>မြန်မာ</b>\n\n"
-                f"တစ်ခုလောက်မေးပါရစေ — <b>{html.escape(shop_name)} အကြောင်း ဘယ်ကနေ သိခဲ့တာလဲ?</b>"
-                if is_mm
-                else f"✅ Language set to <b>English</b>\n\n"
-                f"Quick question — <b>where did you hear about {html.escape(shop_name)}?</b>"
-            )
-            kb_rows = ([[InlineKeyboardButton(open_btn_lbl, web_app=WebAppInfo(url=miniapp_url))]] if has_webapp else []) + [
-                [
-                    InlineKeyboardButton("👥 Friends", callback_data="heard:Friends"),
-                    InlineKeyboardButton("📘 Facebook", callback_data="heard:Facebook"),
-                ],
-                [
-                    InlineKeyboardButton("🎵 TikTok", callback_data="heard:TikTok"),
-                    InlineKeyboardButton("✈️ Telegram", callback_data="heard:Telegram"),
-                ],
-                [
-                    InlineKeyboardButton("▶️ YouTube", callback_data="heard:YouTube"),
-                    InlineKeyboardButton("✍️ Other" if not is_mm else "✍️ အခြား (ရိုက်ထည့်)", callback_data="heard:Other"),
-                ],
-                [
-                    InlineKeyboardButton("Skip" if not is_mm else "ကျော်မည်", callback_data="heard:skip"),
-                ],
-            ]
-        else:
-            txt = (
-                f"✅ ဘာသာစကား: <b>မြန်မာ</b>\n\nအောက်ပါခလုတ်ကိုနှိပ်ပြီး AShop စတိုးထဲတွင် ဝယ်ယူနိုင်ပါသည်။"
-                if is_mm
-                else f"✅ Language set to <b>English</b>\n\nTap below to browse and order in the AShop Store."
-            )
-            kb_rows = [[InlineKeyboardButton(open_btn_lbl, web_app=WebAppInfo(url=miniapp_url))]] if has_webapp else []
+        effective_url = miniapp_url if (miniapp_on and is_valid_http_url(miniapp_url) and miniapp_url.startswith("https://")) else ""
+        txt = msg_start_welcome(chosen) if context_tag == "start" else msg_unrecognized_dm(chosen)
+        kb = kb_open_app_with_lang(effective_url, chosen, context_tag=context_tag)
         try:
-            await query.edit_message_text(txt, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb_rows) if kb_rows else None)
+            await query.edit_message_text(txt, parse_mode="HTML", reply_markup=kb)
         except Exception:
-            await query.message.reply_text(txt, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb_rows) if kb_rows else None)
+            await query.message.reply_text(txt, parse_mode="HTML", reply_markup=kb)
         return
 
     if data.startswith("heard:"):
@@ -3334,6 +3218,17 @@ def main():
 
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.FORWARDED & ~filters.TEXT & ~filters.COMMAND, handle_forwarded_customer_message))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_user_text))
+    async def _handle_unrecognized_private_media(update: Update, context: ContextTypes.DEFAULT_TYPE):
+        if not update.effective_user or not update.effective_chat or not update.message:
+            return
+        uid_m, cid_m = update.effective_user.id, update.effective_chat.id
+        if is_admin(uid_m, cid_m) or await is_friend_or_admin(uid_m, cid_m):
+            return
+        if user_states.get(uid_m):
+            return
+        public_msg, btn = await _build_public_redirect_reply(user_id=uid_m, context_tag="fallback")
+        await update.message.reply_text(public_msg, parse_mode="HTML", reply_markup=btn)
+    app.add_handler(MessageHandler(filters.ChatType.PRIVATE & ~filters.TEXT & ~filters.COMMAND & ~filters.FORWARDED, _handle_unrecognized_private_media))
     app.add_handler(MessageHandler(filters.ChatType.GROUPS & filters.REPLY, handle_vouch_comment_counter), group=1)
     app.add_handler(MessageHandler(filters.ChatType.GROUPS & filters.REPLY & filters.TEXT & ~filters.COMMAND, handle_support_group_reply), group=2)
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & ~filters.COMMAND, handle_owner_remote_dm), group=3)

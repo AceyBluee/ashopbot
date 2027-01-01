@@ -1,14 +1,39 @@
-# HANDOFF.md — Live Snapshot (2026-12-30)
+# HANDOFF.md — Live Snapshot (2027-01-01 · Launch v1.0)
 
 ## Live Environments
-| Component | Production (**v4 + v5 + Waves 1–5 LIVE**) | Staging |
+| Component | Production (**Launch v1.0 LIVE**) | Staging |
 |---|---|---|
-| Bot service | `ashop-bot` (`@ashopautobot`, `:8000`) — **ACTIVE** | `ashop-bot-staging` (`@ashoptestbot`, `:8002`) — **STOPPED & DISABLED** (by request to save RAM) |
+| Bot service | `ashop-bot` (`@ashopautobot`, `:8000`) — **ACTIVE** | `ashop-bot-staging` (`@ashoptestbot`, `:8002`) — **STOPPED & DISABLED** (saves RAM) |
 | Path / DB | `/home/ashop/ashopbot` · `ashop_orders.db` | `/home/ashop/ashopbot-staging` · `staging_orders.db` |
 | API / App | `api.ashopmyanmar.com` · `app.ashopmyanmar.com` | `staging-api.ashopmyanmar.com` · `staging-app.ashopmyanmar.com` (backend paused) |
+| Mini App webroot | **`/home/ashop/ashop-miniapp/`** (⚠️ nginx serves root directly — sync `dist/*` into it, NOT into `dist/` subfolder!) | — |
 | Website | `ashopmyanmar.com` (`/home/ashop/ashop-website`) | — |
-| Pre-deploy backup | `/home/ashop/ashopbot/backups/pre_deploy_20261229_092128.db` (`2.3 MB`) | — |
-| VPS headroom (after stopping staging & deleting unused `cloudflared`) | RAM: `684 Mi / 961 Mi` used (`276 Mi` avail) · Swap: `1.0 Gi / 1.0 Gi` · Disk: `16G / 23G` (`5.9G` free, `73%`) | Reclaimed `~78 MB` unused `cloudflared` binaries |
+| VPS headroom (after cleanup) | RAM: **`400 MiB` avail / `961 MiB`** · Swap: `413 MiB / 1,023 MiB` (`610 MiB` free) · Disk: `15G / 23G` (`7.4G` free, `66%`) | `ashop-bot` ~110–136 MB RSS |
+| App Version | **`v1.0`** (`bot_config.app_version`, bump manually via `/setversion`) | Launch cutoff: `app_launch_at = 2027-01-01T00:00:00+06:30` |
+
+## 00. Launch v1.0 Polish & Upgrades (2027-01-01)
+- **Apple-Grade Bot Copy Overhaul (`bot_copy.py`):**
+  - Rewrote all customer-facing bot DMs in Apple-minimalist English + Clean Modern Standard Burmese (KBZPay/Grab MM tone), synced to `user_settings.lang`.
+  - **Zero emojis in message body text** (icons only on inline buttons); **zero `@aceyredd` handles** in app or bot (100% of Support buttons route to in-app Live Support Chat `/inbox`).
+  - `/start` & unrecognized private DMs (text + media) return crisp 2-line greeting + `[🛒 Open AShop]` + `[🌐 မြန်မာ / English]` toggle (removed old `"Where did you hear?"` chat survey).
+  - **New "Order Received" & "Top-Up Received" notifications** (both Telegram DM + in-app notification bell / push) sent immediately on receipt submission.
+- **Real App User Count in `/app`:** Tracks `customers.app_first_seen_at` separately from legacy Telegram-imported buyers (shows `Joined Since Launch` vs `total app` vs `legacy TG`).
+- **Wrong-Amount Top-Up Approval:** Added `amount_override_mmk` to `approve_wallet_topup`, 1-tap `Approve Detected (+X Ks)` in Telegram & Admin Panel, and custom MMK input inside Admin Panel.
+- **Overpayment Change in Admin Panel:** Added 1-tap `Approve + Credit +X Ks Change` inside Admin Panel (matching Telegram button).
+- **Partial Order Handling & Monthly-Limit Self-Refund:**
+  - `close_partial_order_with_refund` now supports `credit_to_wallet=True`, cancels active BShop order BEFORE `BEGIN IMMEDIATE`, scales `cost_price` proportionally, credits wallet atomically with idempotent `wallet_ledger` ref.
+  - Auto-unlocks buyer self-refund for `PARTIAL` Plus orders cancelled by BShop / monthly limit (e.g. `#ORD-20261230-5787` eligible at `1,600 Ks`), plus **manual partial reminder buttons** (`Enable Buyer Self-Refund`, `Close & Credit Now`, `Keep Waiting`).
+  - Smart `+5%` bonus-limit advisory in `ProductConfigSheet.tsx` (1-tap switch to `477 R$` / `953 R$`).
+  - Upgraded **Admin Panel → Order Fulfillment**: App Orders default + collapsible `View Telegram Orders (N)`, full tappable Order Detail view with timeline/diagnostics + `Unlock Buyer Self-Refund` + `Close Partial & Credit Wallet`.
+- **`AShop Wallet` Label Fix:** Pure-wallet checkouts now save `paid_to = 'WALLET'` (`settled = 1`, 0 debt) and show `AShop Wallet` instead of admin's KPay name.
+- **500 R$ vs 1,000 R$ Gift Card Separation + Artwork:** Separate stock buckets (`stock_qty_gc_500`, `stock_qty_gc`), fixed `expected_qty` code count check, and generated crisp native `prod-giftcard-500.webp` & `prod-giftcard-1000.webp` artwork (replaced `$10`).
+- **Blox Fruits `1 Robux` Display Fix:** New BF orders store `robux_amount = 0` and `item_label = bf_title`; Admin Panel no longer prints `· 1`; Order Detail shows `BF-303`; hid Buy Again on 1-of-1 accounts.
+- **RAM Cut (~32%), Web Push + Live Toasts, `app_events` Telemetry:** Zero-dep RFC 8291 Web Push + PWA (`web_push.py`, `sw.js`), removed email notifications (Resend strictly for OTPs), added SQLite `app_events` table.
+- **Receipt Fix:** `PARTIAL` PNG voucher bonus caption now displays `SENT SO FAR · ORDER +25 R$` in blue (not confusing `INCL. +25 R$ BONUS`).
+
+---
+
+# Previous Snapshot (2026-12-30)
 
 ## Production Telegram Groups Wired (2026-12-29)
 | Purpose | Config Key | Chat ID | Notes |

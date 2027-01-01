@@ -16,73 +16,12 @@ from typing import Any
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
 
-from config_db import MMT_TZ, parse_mmt
-
-_WARRANTY_SHORT_LABELS: dict[str, str] = {
-    "basic_24h": "24h Basic Protection (+10%)",
-    "full_7d": "7-Day Full Protection (+30%)",
-    "none": "No Warranty",
-}
+from bot_copy import get_customer_lang, msg_bf_credentials_dm, normalize_lang
 
 
-def _format_warranty_expiry_mmt(iso_str: str) -> str:
-    if not (iso_str or "").strip():
-        return ""
-    dt = parse_mmt(iso_str)
-    if dt is None:
-        try:
-            dt = datetime.datetime.fromisoformat(str(iso_str).replace("Z", "+00:00")).astimezone(MMT_TZ)
-        except Exception:
-            return ""
-    return f" · Expires {dt.strftime('%b %d, %H:%M')} MMT"
-
-
-def build_bf_credentials_dm_html(order: dict[str, Any], credentials: dict[str, Any]) -> str:
-    """Builds the spoiler-protected, HTML-escaped private DM payload (pure function for easy testing)."""
-    ref_id = html.escape(str(order.get("ref_id") or ""))
-    account_title = html.escape(str(order.get("bf_title") or order.get("account_title") or order.get("bf_account_code") or "Blox Fruits Account"))
-    account_code = html.escape(str(order.get("bf_account_code") or ""))
-
-    w_tier = str(order.get("warranty_tier") or "none").strip().lower()
-    w_label_raw = str(order.get("warranty_label") or _WARRANTY_SHORT_LABELS.get(w_tier, "No Warranty"))
-    w_label = html.escape(w_label_raw)
-    w_exp = html.escape(_format_warranty_expiry_mmt(str(order.get("warranty_expires_at") or "")))
-
-    creds = credentials if isinstance(credentials, dict) else {}
-    c_user = str(creds.get("username") or creds.get("roblox_username") or "").strip()
-    c_pass = str(creds.get("password") or "").strip()
-    c_email = str(creds.get("email") or "").strip()
-    c_email_pass = str(creds.get("email_password") or "").strip()
-    c_note = str(creds.get("note") or creds.get("notes") or creds.get("recovery_info") or creds.get("instructions") or "").strip()
-
-    lines = [
-        "<b>🍎 Blox Fruits Account Delivered</b>",
-        f"• Order: <code>{ref_id}</code>",
-        f"• Account: {account_title}" + (f" (<code>{account_code}</code>)" if account_code else ""),
-        f"• Warranty: {w_label}{w_exp}",
-        "",
-        "<b>🔐 Login Details</b> (tap spoiler to reveal):",
-    ]
-    if c_user:
-        lines.append(f"• Username: <tg-spoiler><code>{html.escape(c_user)}</code></tg-spoiler>")
-    if c_pass:
-        lines.append(f"• Password: <tg-spoiler><code>{html.escape(c_pass)}</code></tg-spoiler>")
-    if c_email:
-        lines.append(f"• Email: <tg-spoiler><code>{html.escape(c_email)}</code></tg-spoiler>")
-    if c_email_pass:
-        lines.append(f"• Email Pass: <tg-spoiler><code>{html.escape(c_email_pass)}</code></tg-spoiler>")
-    if c_note:
-        lines.append(f"• Note: {html.escape(c_note)}")
-    if not c_user and not c_pass:
-        raw_val = str(creds.get("raw") or "").strip()
-        if raw_val:
-            lines.append(f"• Details: <tg-spoiler><code>{html.escape(raw_val)}</code></tg-spoiler>")
-
-    lines.extend([
-        "",
-        "<i>Change your password and add your email immediately after login. Never share these details.</i>",
-    ])
-    return "\n".join(lines)
+def build_bf_credentials_dm_html(order: dict[str, Any], credentials: dict[str, Any], lang: str = "en") -> str:
+    """Builds the spoiler-protected, HTML-escaped, zero-emoji private DM payload."""
+    return msg_bf_credentials_dm(order, credentials, lang=normalize_lang(lang))
 
 
 async def send_bf_credentials_dm(
@@ -91,6 +30,7 @@ async def send_bf_credentials_dm(
     order: dict[str, Any],
     credentials: dict[str, Any],
     miniapp_url: str = "",
+    lang: str | None = None,
 ) -> bool:
     """
     Sends spoiler-protected login credentials privately to the buyer's Telegram DM.
@@ -101,12 +41,14 @@ async def send_bf_credentials_dm(
     if bot is None or uid <= 0:
         return False
 
-    text_html = build_bf_credentials_dm_html(order, credentials)
+    resolved_lang = normalize_lang(lang) if lang else await get_customer_lang(uid)
+    text_html = build_bf_credentials_dm_html(order, credentials, lang=resolved_lang)
     reply_markup = None
-    clean_url = (miniapp_url or "").strip()
+    clean_url = (miniapp_url or "").strip().rstrip("/")
     if clean_url.startswith("https://"):
+        btn_lbl = "📱 အော်ဒါကြည့်ရန်" if resolved_lang == "mm" else "📱 View Order"
         reply_markup = InlineKeyboardMarkup([[
-            InlineKeyboardButton("🔐 Open Order in Mini App", web_app=WebAppInfo(url=clean_url)),
+            InlineKeyboardButton(btn_lbl, web_app=WebAppInfo(url=f"{clean_url}/orders")),
         ]])
 
     try:

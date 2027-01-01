@@ -72,6 +72,23 @@ from kpay_ocr import (
     scan_kpay_receipt_bytes_async,
     verify_kpay_receipt_cross_check_async,
 )
+from bot_copy import (
+    get_customer_lang,
+    kb_contact_support,
+    kb_view_order,
+    kb_view_order_and_rate,
+    msg_checkout_rejected,
+    msg_giftcard_delivered_caption,
+    msg_giftcard_pin_reminder,
+    msg_order_completed_app,
+    msg_partial_closed,
+    msg_partial_delivery,
+    msg_partial_refund_unlocked,
+    msg_payment_approved,
+    msg_reupload_requested,
+    msg_topup_approved,
+    msg_topup_rejected,
+)
 from config_db import (
     ADMIN_CHAT_DISPLAY_NAME,
     ADMIN_USER_ID,
@@ -1357,20 +1374,16 @@ async def approve_wallet_topup(
         dm_uid = await resolve_telegram_dm_chat_id(int(tg_uid))
         if is_telegram_uid(dm_uid):
             try:
-                adj_dm_line = (
-                    f"\n• <b>Note:</b> Adjusted from requested <code>{orig_amt_mmk:,} MMK</code> to actual received amount."
-                    if ov_int is not None and ov_int != orig_amt_mmk
-                    else ""
-                )
+                c_lang = await get_customer_lang(int(tg_uid))
+                ma_url_cfg = (await get_config("miniapp_url", "")).strip()
                 await active_bot.send_message(
                     chat_id=dm_uid,
-                    text=(
-                        f"💳 <b>AShop Wallet Top-Up Approved!</b>\n\n"
-                        f"• <b>Added:</b> <code>+{amt_mmk:,} MMK</code>\n"
-                        f"• <b>New Wallet Balance:</b> <code>{new_bal:,} MMK</code>\n"
-                        f"• <b>Ref:</b> <code>{html.escape(tid)}</code>{adj_dm_line}"
+                    text=msg_topup_approved(
+                        c_lang, tid, amt_mmk, new_bal,
+                        requested_mmk=(orig_amt_mmk if ov_int is not None and ov_int != orig_amt_mmk else None),
                     ),
                     parse_mode="HTML",
+                    reply_markup=kb_view_order(ma_url_cfg, c_lang, path="/wallet", label_override=("📱 Wallet ကြည့်ရန်" if c_lang == "mm" else "📱 View Wallet")),
                 )
             except Exception as exc_dm:
                 print(f"[TOPUP BUYER DM ERR] {exc_dm}")
@@ -1439,16 +1452,13 @@ async def reject_wallet_topup(bot, topup_id: str, actor_id: int, reason: str) ->
         dm_uid = await resolve_telegram_dm_chat_id(int(row[0]))
         if is_telegram_uid(dm_uid):
             try:
-                support_handle = await get_admin_handle() or "@aceyredd"
+                c_lang = await get_customer_lang(int(row[0]))
+                ma_url_cfg = (await get_config("miniapp_url", "")).strip()
                 await active_bot.send_message(
                     chat_id=dm_uid,
-                    text=(
-                        f"❌ <b>Wallet Top-Up Rejected</b>\n\n"
-                        f"• <b>Ref:</b> <code>{html.escape(tid)}</code>\n"
-                        f"• <b>Reason:</b> {html.escape(reason)}\n"
-                        f"Message {html.escape(support_handle)} if you need help."
-                    ),
+                    text=msg_topup_rejected(c_lang, tid, reason),
                     parse_mode="HTML",
+                    reply_markup=kb_contact_support(ma_url_cfg, c_lang),
                 )
             except Exception:
                 pass
@@ -2640,19 +2650,10 @@ async def send_customer_done_review_message(
     # Mini App orders are rated exclusively inside the Mini App (prevents duplicate review collisions!)
     if str(source or "").upper().strip() == "MINIAPP":
         ma_url = (await get_config("miniapp_url", "")).strip()
-        markup = (
-            InlineKeyboardMarkup([[InlineKeyboardButton("📱 View Order & Rate in App", web_app=WebAppInfo(url=ma_url))]])
-            if is_valid_http_url(ma_url) and ma_url.startswith("https://")
-            else None
-        )
-        safe_ref = html.escape(ref_id or "")
-        safe_item = html.escape(item_label or (f"{int(robux_amount):,} Robux" if robux_amount else "Order"))
-        final_html = (
-            f"✅ <b>Order Completed!</b>\n\n"
-            f"• <b>Ref:</b> <code>{safe_ref}</code>\n"
-            f"• <b>Item:</b> {safe_item}\n\n"
-            f"<i>Open the app below to view your receipt &amp; rate your order for Wallet cashback!</i>"
-        )
+        c_lang = await get_customer_lang(int(chat_id))
+        markup = kb_view_order_and_rate(ma_url, c_lang)
+        safe_item = item_label or (f"{int(robux_amount):,} Robux" if robux_amount else "Order")
+        final_html = msg_order_completed_app(c_lang, ref_id or "", safe_item)
     else:
         review_url = await get_config('vouch_post_url', REVIEW_POST_URL) or REVIEW_POST_URL
         raw_template = await get_config('order_done_text', DEFAULT_DONE_MESSAGE)
@@ -2721,18 +2722,12 @@ async def send_customer_partial_message(
             print(f"[PARTIAL BANNER SEND ERR] {e_img}")
             await notify_ops_error(bot, "RECEIPT_GEN", f"Partial banner failed for {ref_id}", str(e_img))
 
-    safe_ref = html.escape(ref_id or "")
-
-    partial_text = (
-        f"<tg-emoji emoji-id='5451882707875276247'>🕯</tg-emoji> <b>Order တစ်စိတ်တစ်ပိုင်း ပို့ဆောင်ပြီးပါပြီ (Partial Delivery)</b>\n"
-        f"\n"
-        f" Ref: <code>{safe_ref}</code>\n"
-        f"<tg-emoji emoji-id='5958332478186851994'>✅</tg-emoji> Completed: <b>{delivered_amount:,} R$ / {total_amount:,} R$</b>\n"
-        f"<tg-emoji emoji-id='5444856076954520455'>🧾</tg-emoji> Remainder: <b>{rem_amount:,} R$</b>\n\n"
-        f"<i>Roblox Plus မှာ ၁ ရက်လျှင် 500 R$ / ၁ လလျှင် 1,000 R$ ကန့်သတ်ချက်ရှိပါသည်။ "
-        f"Limit ပြန်ပွင့်သည်နှင့် ကျန် Robux ကို ဆက်လက်ပို့ဆောင်ပေးပါမည်။ "
-        f"App အော်ဒါဖြစ်ပါက အော်ဒါထဲဝင်၍ ကျန်ရှိသော ပမာဏကို AShop Wallet သို့ ပြန်အမ်းရန် ပယ်ဖျက်နိုင်ပါသည်။</i>"
+    c_lang = await get_customer_lang(int(chat_id))
+    ma_url_cfg = (await get_config("miniapp_url", "")).strip()
+    partial_text = msg_partial_delivery(
+        c_lang, ref_id or "", int(delivered_amount or 0), int(total_amount or 0), int(rem_amount or 0)
     )
+    partial_kb = kb_view_order(ma_url_cfg, c_lang)
 
     try:
         kwargs = {
@@ -2740,6 +2735,8 @@ async def send_customer_partial_message(
             "text": partial_text,
             "parse_mode": "HTML",
         }
+        if partial_kb is not None:
+            kwargs["reply_markup"] = partial_kb
         if b_conn_id:
             kwargs["business_connection_id"] = b_conn_id
         await bot.send_message(**kwargs)
@@ -2983,36 +2980,20 @@ async def close_partial_order_with_refund(
     if dest_chat_id:
         dm_dest = await resolve_telegram_dm_chat_id(int(dest_chat_id))
         if is_telegram_uid(dm_dest):
-            if credit_to_wallet and refund_mmk > 0:
-                bal_ln = f"\n• New Wallet Balance: <b>{new_wallet_bal:,} MMK</b>" if new_wallet_bal is not None else ""
-                customer_refund_msg = (
-                    f"💸 <b>Order Closed &amp; Refunded to AShop Wallet</b>\n\n"
-                    f"• Ref: <code>{html.escape(o_ref)}</code>\n"
-                    f"• ပို့ပြီး Robux: <b>{delivered:,} R$</b>\n"
-                    f"• Wallet သို့ ပြန်အမ်းငွေ: <b>+{refund_mmk:,} MMK</b> ({rem_rbx:,} R$){bal_ln}\n\n"
-                    "ကျန်ရှိသော Robux အတွက် AShop Wallet ထဲသို့ ငွေထည့်ပေးပြီး Order ကို ပိတ်သိမ်းပေးလိုက်ပါပြီဗျ 🙏"
-                )
-            elif credit_to_wallet and refund_mmk == 0:
-                customer_refund_msg = (
-                    f"✅ <b>Order Closed</b>\n\n"
-                    f"• Ref: <code>{html.escape(o_ref)}</code>\n"
-                    f"• ပို့ပြီး Robux: <b>{delivered:,} R$</b>\n\n"
-                    "အော်ဒါကို ပိတ်သိမ်းပေးလိုက်ပါပြီဗျ 🙏"
-                )
-            else:
-                customer_refund_msg = (
-                    f"💸 <b>Order Closed &amp; Remainder Refunded</b>\n\n"
-                    f"• Ref: <code>{html.escape(o_ref)}</code>\n"
-                    f"• ပို့ပြီး Robux: <b>{delivered:,} R$</b>\n"
-                    f"• ပြန်အမ်းငွေ (Refund): <b>{rem_rbx:,} R$ ({refund_mmk:,} MMK)</b>\n\n"
-                    "ကျန်ရှိသော Robux အတွက် ငွေပြန်လွှဲပေးပြီး Order ကို ပိတ်သိမ်းပေးလိုက်ပါပြီဗျ 🙏"
-                )
+            c_lang = await get_customer_lang(int(dest_chat_id))
+            ma_url_cfg = (await get_config("miniapp_url", "")).strip()
+            customer_refund_msg = msg_partial_closed(
+                c_lang, o_ref, delivered, rem_rbx, refund_mmk, bool(credit_to_wallet), new_wallet_bal
+            )
             try:
                 send_kw = {
                     "chat_id": dm_dest,
                     "text": customer_refund_msg,
                     "parse_mode": "HTML",
                 }
+                kb_c = kb_view_order(ma_url_cfg, c_lang, path="/wallet" if credit_to_wallet else "/orders")
+                if kb_c is not None:
+                    send_kw["reply_markup"] = kb_c
                 if dest_bconn_id:
                     send_kw["business_connection_id"] = dest_bconn_id
                 await bot.send_message(**send_kw)
@@ -6671,16 +6652,10 @@ def _get_public_buy_app_url(bot) -> str:
     return f"https://t.me/{bot_uname}?start=reviews"
 
 
-def build_giftcard_redemption_reminder(robux_amount: int = DEFAULT_GIFTCARD_ROBUX) -> str:
-    """Builds a clean Burmese Global direct-Robux gift card redemption guide."""
+def build_giftcard_redemption_reminder(robux_amount: int = DEFAULT_GIFTCARD_ROBUX, lang: str = "en") -> str:
+    """Builds a clean Apple-minimalist Global direct-Robux gift card redemption guide (zero emojis in body)."""
     rbx_equiv = get_giftcard_robux_equiv(robux_amount)
-    return (
-        "🎁 <b>Gift Card Redeem လုပ်နည်း (Global)</b>\n\n"
-        "1. ဖုန်း Browser (Chrome / Safari) မှ <b>roblox.com/redeem</b> သို့ဝင်ပြီး မိမိ Roblox Account ဖြင့် Login ဝင်ပါ။\n"
-        "2. အပေါ်က PIN Code ကို Copy ယူပြီး Redeem နှိပ်ပါ။\n"
-        f"3. <b>{rbx_equiv:,} Robux</b> သည် မိမိ Robux Balance ထဲသို့ <b>တိုက်ရိုက်</b> ဝင်ရောက်သွားပါမည် (Global Code ဖြစ်၍ မည်သည့် Region မဆို သုံးနိုင်ပြီး Credit မှ Robux ပြောင်းစရာ မလိုပါ)။\n\n"
-        "ဝယ်ယူအားပေးမှုအတွက် ကျေးဇူးတင်ပါတယ်ဗျ 🙏"
-    )
+    return msg_giftcard_pin_reminder(lang, rbx_equiv)
 
 
 async def _generate_unique_ref_id(prefix: str, date_compact: str) -> str:
@@ -7269,14 +7244,16 @@ async def complete_giftcard_order_by_ref(
     code_html = "\n\n".join(f"<code>{html.escape(c)}</code>" for c in codes_list)
     masked_code = masked_lines[0] if len(masked_lines) == 1 else f"{masked_lines[0]} (+{len(masked_lines) - 1} more)"
     clean_code = joined_clean_codes
-    reminder_html = build_giftcard_redemption_reminder(robux_amount)
+    c_lang_gc = await get_customer_lang(int(dest_chat_id)) if dest_chat_id else "en"
+    reminder_html = build_giftcard_redemption_reminder(robux_amount, lang=c_lang_gc)
+    gc_caption = msg_giftcard_delivered_caption(c_lang_gc, ref_id, format_giftcard_item_label(robux_amount, short=True))
 
     async def _send_buyer_bundle(target_id: int, b_conn: str | None = None, with_review: bool = False):
         kw_base: dict = {"chat_id": target_id}
         if b_conn:
             kw_base["business_connection_id"] = b_conn
 
-        await bot.send_photo(photo=io.BytesIO(voucher_bytes), **kw_base)
+        await bot.send_photo(photo=io.BytesIO(voucher_bytes), caption=gc_caption, parse_mode="HTML", **kw_base)
         await bot.send_message(text=code_html, parse_mode="HTML", **kw_base)
 
         rem_kw = {
@@ -7286,8 +7263,14 @@ async def complete_giftcard_order_by_ref(
             "disable_web_page_preview": True,
         }
         if with_review:
-            review_url = await get_config("vouch_post_url", REVIEW_POST_URL) or REVIEW_POST_URL
-            rem_kw["reply_markup"] = build_vouch_star_keyboard(ref_id, review_url)
+            if str(order_source or "").upper().strip() == "MINIAPP":
+                ma_url_gc = (await get_config("miniapp_url", "")).strip()
+                kb_gc = kb_view_order_and_rate(ma_url_gc, c_lang_gc)
+                if kb_gc is not None:
+                    rem_kw["reply_markup"] = kb_gc
+            else:
+                review_url = await get_config("vouch_post_url", REVIEW_POST_URL) or REVIEW_POST_URL
+                rem_kw["reply_markup"] = build_vouch_star_keyboard(ref_id, review_url)
         await bot.send_message(**rem_kw)
 
     delivered_to_dm = False
@@ -9813,14 +9796,16 @@ async def enable_buyer_partial_refund_by_ref(bot, ref_id: str, actor_id: int = 0
         dm_dest = await resolve_telegram_dm_chat_id(int(c_uid))
         if is_telegram_uid(dm_dest):
             try:
+                c_lang = await get_customer_lang(int(c_uid))
+                ma_url_cfg = (await get_config("miniapp_url", "")).strip()
                 kw = {
                     "chat_id": dm_dest,
-                    "text": (
-                        f"🔓 <b>Self-Refund Unlocked for {html.escape(o_ref)}</b>\n\n"
-                        f"If you don't want to wait for your Roblox limit reset, open your order in the AShop app to cancel the remaining <b>{rem_rbx:,} R$</b> and receive <b>+{refund_mmk:,} Ks</b> instantly in your AShop Wallet."
-                    ),
+                    "text": msg_partial_refund_unlocked(c_lang, o_ref, rem_rbx, refund_mmk),
                     "parse_mode": "HTML",
                 }
+                kb_u = kb_view_order(ma_url_cfg, c_lang)
+                if kb_u is not None:
+                    kw["reply_markup"] = kb_u
                 if c_bconn:
                     kw["business_connection_id"] = c_bconn
                 await bot.send_message(**kw)
@@ -11858,7 +11843,13 @@ async def approve_miniapp_checkout(
                     dm_bf_uid = await resolve_telegram_dm_chat_id(int(tg_uid))
                     if is_telegram_uid(dm_bf_uid):
                         try:
-                            await active_bot.send_photo(chat_id=dm_bf_uid, photo=io.BytesIO(v_bytes), caption=f"🍎 <b>Blox Fruits Account Delivered · <code>{html.escape(co['ref_id'])}</code></b>\n🛡️ {html.escape(w_label)}", parse_mode="HTML")
+                            c_lang_bf = await get_customer_lang(int(tg_uid))
+                            await active_bot.send_photo(
+                                chat_id=dm_bf_uid,
+                                photo=io.BytesIO(v_bytes),
+                                caption=msg_giftcard_delivered_caption(c_lang_bf, co["ref_id"], w_label).replace("Gift Card", "Blox Fruits Account"),
+                                parse_mode="HTML",
+                            )
                             from bf_delivery import send_bf_credentials_dm
                             ma_url_cfg = (await get_config("miniapp_url", "")).strip()
                             await send_bf_credentials_dm(
@@ -11874,6 +11865,7 @@ async def approve_miniapp_checkout(
                                 },
                                 creds_obj,
                                 miniapp_url=ma_url_cfg,
+                                lang=c_lang_bf,
                             )
                         except Exception as exc_dm_bf:
                             print(f"[BF BUYER DM ERR] {co['ref_id']}: {type(exc_dm_bf).__name__}")
@@ -12056,40 +12048,28 @@ async def approve_miniapp_checkout(
         if actual_change > 0:
             await adjust_partner_debt(+actual_change, "WALLET_CHANGE", actor_id=actor_id, note=f"Overpayment change for {cid}")
 
-    refs_str = ", ".join(f"<code>{html.escape(co['ref_id'])}</code>" for co in created_orders)
     if active_bot is not None:
         dm_app_uid = await resolve_telegram_dm_chat_id(int(tg_uid))
         if is_telegram_uid(dm_app_uid):
             try:
-                received_note = await get_config("dm_order_received_text", DEFAULT_ORDER_RECEIVED_NOTE)
-                if is_pure_wallet:
-                    header_line = "✅ <b>Order Confirmed via AShop Wallet!</b>"
-                    amt_line = f"• <b>Paid via Wallet:</b> <code>{wallet_used:,} MMK</code>"
-                elif wallet_used > 0:
-                    header_line = "✅ <b>Payment Approved (Wallet + KBZPay)!</b>"
-                    amt_line = (
-                        f"• <b>KBZPay Paid:</b> <code>{quoted_int:,} MMK</code>\n"
-                        f"• <b>AShop Wallet Used:</b> <code>{wallet_used:,} MMK</code>"
-                    )
-                else:
-                    header_line = "✅ <b>KBZPay Payment Approved!</b>"
-                    amt_line = f"• <b>Total Paid:</b> <code>{quoted_int:,} MMK</code>"
-                change_line = (
-                    f"\n💰 <b>Change Added to Wallet:</b> <code>+{actual_change:,} MMK</code>"
-                    if actual_change > 0
-                    else ""
-                )
+                c_lang = await get_customer_lang(int(tg_uid))
+                ma_url_cfg = (await get_config("miniapp_url", "")).strip()
                 send_kw = {
                     "chat_id": dm_app_uid,
-                    "text": (
-                        f"{header_line}\n\n"
-                        f"• <b>Checkout:</b> <code>{html.escape(cid)}</code>\n"
-                        f"{amt_line}{change_line}\n"
-                        f"• <b>Order Ref(s):</b> {refs_str}\n\n"
-                        f"{render_custom_emojis(received_note)}"
+                    "text": msg_payment_approved(
+                        c_lang,
+                        cid,
+                        [co["ref_id"] for co in created_orders],
+                        quoted_int,
+                        wallet_used,
+                        is_pure_wallet,
+                        change_mmk=actual_change,
                     ),
                     "parse_mode": "HTML",
                 }
+                kb_app = kb_view_order(ma_url_cfg, c_lang)
+                if kb_app is not None:
+                    send_kw["reply_markup"] = kb_app
                 if b_conn_id:
                     send_kw["business_connection_id"] = b_conn_id
                 await active_bot.send_message(**send_kw)
@@ -12173,17 +12153,20 @@ async def request_miniapp_reupload(bot, checkout_id: str, actor_id: int) -> dict
     dm_reup_uid = await resolve_telegram_dm_chat_id(tg_uid)
     if is_telegram_uid(dm_reup_uid):
         try:
+            c_lang = await get_customer_lang(tg_uid)
+            ma_url_cfg = (await get_config("miniapp_url", "")).strip()
             send_kw = {
                 "chat_id": dm_reup_uid,
-                "text": (
-                    f"📝 <b>Additional / Clearer Receipt Requested</b>\n\n"
-                    f"• <b>Checkout:</b> <code>{html.escape(cid)}</code>\n"
-                    f"{body_hint}"
-                ),
+                "text": msg_reupload_requested(c_lang, cid, is_dm_order=(order_source == "DM")),
                 "parse_mode": "HTML",
             }
-            if markup is not None:
-                send_kw["reply_markup"] = markup
+            if order_source != "DM":
+                kb_r = kb_view_order(
+                    ma_url_cfg, c_lang, path="/orders",
+                    label_override=("📱 ပြေစာအသစ်တင်ရန်" if c_lang == "mm" else "📱 Upload Receipt"),
+                )
+                if kb_r is not None:
+                    send_kw["reply_markup"] = kb_r
             if b_conn_id:
                 send_kw["business_connection_id"] = b_conn_id
             await bot.send_message(**send_kw)
@@ -12252,20 +12235,19 @@ async def reject_miniapp_checkout(bot, checkout_id: str, actor_id: int, reason: 
         except Exception:
             pass
     b_conn_id = (row[2] or "").strip()
-    support_handle = await get_admin_handle() or "@aceyredd"
     dm_rej_uid = await resolve_telegram_dm_chat_id(int(row[0]))
     if is_telegram_uid(dm_rej_uid):
         try:
+            c_lang = await get_customer_lang(int(row[0]))
+            ma_url_cfg = (await get_config("miniapp_url", "")).strip()
             send_kw = {
                 "chat_id": dm_rej_uid,
-                "text": (
-                    f"❌ <b>Checkout Rejected</b>\n\n"
-                    f"• <b>Checkout:</b> <code>{html.escape(cid)}</code>\n"
-                    f"• <b>Reason:</b> {html.escape(reason)}\n"
-                    f"If this looks like a mistake, message {html.escape(support_handle)} directly."
-                ),
+                "text": msg_checkout_rejected(c_lang, cid, reason),
                 "parse_mode": "HTML",
             }
+            kb_s = kb_contact_support(ma_url_cfg, c_lang)
+            if kb_s is not None:
+                send_kw["reply_markup"] = kb_s
             if b_conn_id:
                 send_kw["business_connection_id"] = b_conn_id
             await bot.send_message(**send_kw)
@@ -13127,10 +13109,11 @@ async def retry_failed_bf_order(bot, ref_id: str, actor_id: int) -> tuple[bool, 
                 dm_bf_uid = await resolve_telegram_dm_chat_id(int(tg_uid))
                 if is_telegram_uid(dm_bf_uid):
                     try:
+                        c_lang_bf = await get_customer_lang(int(tg_uid))
                         await active_bot.send_photo(
                             chat_id=dm_bf_uid,
                             photo=io.BytesIO(v_bytes),
-                            caption=f"🍎 <b>Blox Fruits Account Delivered · <code>{html.escape(o_ref)}</code></b>\n🛡️ {html.escape(w_label)}",
+                            caption=msg_giftcard_delivered_caption(c_lang_bf, o_ref, w_label).replace("Gift Card", "Blox Fruits Account"),
                             parse_mode="HTML",
                         )
                         from bf_delivery import send_bf_credentials_dm
@@ -13148,6 +13131,7 @@ async def retry_failed_bf_order(bot, ref_id: str, actor_id: int) -> tuple[bool, 
                             },
                             creds_obj,
                             miniapp_url=ma_url_cfg,
+                            lang=c_lang_bf,
                         )
                     except Exception as exc_dm_bf:
                         print(f"[BF RETRY DM ERR] {o_ref}: {type(exc_dm_bf).__name__}")

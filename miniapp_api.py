@@ -127,6 +127,12 @@ from miniapp_auth import (
     require_verified_user,
     verify_csrf_origin,
 )
+from bot_copy import (
+    get_customer_lang,
+    kb_view_order,
+    msg_order_received,
+    msg_topup_received,
+)
 from orders_crm import (
     approve_miniapp_checkout,
     approve_wallet_topup,
@@ -3544,6 +3550,16 @@ async def submit_checkout_for_review(
             if upd_sub.rowcount != 1:
                 await db.rollback()
                 raise HTTPException(status_code=409, detail="Checkout was already submitted")
+            quoted_sub = int(c_row[5] or 0)
+            wallet_sub = int(c_row[15] or 0) if len(c_row) > 15 else 0
+            await add_user_notification(
+                uid, "ORDER_RECEIVED", cid,
+                f"Order Received ({cid})",
+                f"အော်ဒါ လက်ခံရရှိပါသည် ({cid})",
+                f"Payment receipt received for {quoted_sub:,} MMK. We are verifying it now.",
+                f"{quoted_sub:,} MMK အတွက် ငွေလွှဲပြေစာ လက်ခံရရှိပြီး စစ်ဆေးနေပါသည်။",
+                deep_link_type="checkout", deep_link_id=cid, db=db,
+            )
             await db.commit()
         except HTTPException:
             raise
@@ -3568,6 +3584,28 @@ async def submit_checkout_for_review(
 
     # Dispatch OCR finalization & Telegram approval card in background so submit feels instant
     _track_bg_task(f"sub:{cid}", _finalize_and_dispatch_checkout_review(cid, stock_warnings))
+    # Send clean Apple-minimalist "Order received." Telegram DM
+    async def _send_order_received_dm() -> None:
+        try:
+            bot_obj = get_telegram_bot()
+            if bot_obj is None or not BOT_TOKEN:
+                return
+            dm_uid = await resolve_telegram_dm_chat_id(uid)
+            if not is_telegram_uid(dm_uid):
+                return
+            c_lang = await get_customer_lang(uid)
+            async with open_db() as db_m:
+                ma_row = await (await db_m.execute("SELECT value FROM bot_config WHERE key = 'miniapp_url' LIMIT 1")).fetchone()
+            ma_url = str(ma_row[0] or "").strip() if ma_row else ""
+            await bot_obj.send_message(
+                chat_id=dm_uid,
+                text=msg_order_received(c_lang, cid, int(resp_ser.get("quoted_total_mmk") or 0), int(resp_ser.get("wallet_used_mmk") or 0)),
+                parse_mode="HTML",
+                reply_markup=kb_view_order(ma_url, c_lang),
+            )
+        except Exception as exc_dm_r:
+            print(f"[ORDER RECEIVED DM ERR] {cid}: {exc_dm_r}")
+    _track_bg_task(f"ordrcv:{cid}", _send_order_received_dm())
     await log_app_event(
         "checkout_submitted",
         tg_user_id=uid,
@@ -6152,6 +6190,15 @@ async def submit_wallet_topup(
             if upd.rowcount != 1:
                 await db.rollback()
                 raise HTTPException(status_code=409, detail="Top-up was already submitted")
+            req_top_amt = int(row[3] or 0)
+            await add_user_notification(
+                uid, "TOPUP_RECEIVED", tid,
+                f"Top-Up Received ({tid})",
+                f"Wallet ငွေဖြည့်တောင်းဆိုမှု လက်ခံရရှိပါသည် ({tid})",
+                f"Receipt received for {req_top_amt:,} MMK. We are verifying it now.",
+                f"{req_top_amt:,} MMK အတွက် ပြေစာလက်ခံရရှိပြီး စစ်ဆေးနေပါသည်။",
+                deep_link_type="wallet", deep_link_id=tid, db=db,
+            )
             await db.commit()
         except HTTPException:
             raise
@@ -6177,6 +6224,27 @@ async def submit_wallet_topup(
         resp_sub = _serialize_topup_public(fresh, qr_cfg)
 
     _track_bg_task(f"tsub:{tid}", _finalize_and_dispatch_topup_review(tid))
+    async def _send_topup_received_dm() -> None:
+        try:
+            bot_obj = get_telegram_bot()
+            if bot_obj is None or not BOT_TOKEN:
+                return
+            dm_uid = await resolve_telegram_dm_chat_id(uid)
+            if not is_telegram_uid(dm_uid):
+                return
+            c_lang = await get_customer_lang(uid)
+            async with open_db() as db_m:
+                ma_row = await (await db_m.execute("SELECT value FROM bot_config WHERE key = 'miniapp_url' LIMIT 1")).fetchone()
+            ma_url = str(ma_row[0] or "").strip() if ma_row else ""
+            await bot_obj.send_message(
+                chat_id=dm_uid,
+                text=msg_topup_received(c_lang, tid, int(resp_sub.get("amount_mmk") or 0)),
+                parse_mode="HTML",
+                reply_markup=kb_view_order(ma_url, c_lang, path="/wallet", label_override=("📱 Wallet ကြည့်ရန်" if c_lang == "mm" else "📱 View Wallet")),
+            )
+        except Exception as exc_dm_t:
+            print(f"[TOPUP RECEIVED DM ERR] {tid}: {exc_dm_t}")
+    _track_bg_task(f"toprcv:{tid}", _send_topup_received_dm())
     return resp_sub
 
 
