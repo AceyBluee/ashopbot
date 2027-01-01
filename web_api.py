@@ -7,6 +7,7 @@ Strictly omits all customer PII, Telegram IDs, KPay txn IDs, and internal cost/p
 from __future__ import annotations
 
 from collections import OrderedDict
+import asyncio
 import concurrent.futures
 from datetime import datetime, timezone
 import json
@@ -18,7 +19,7 @@ import threading
 import time
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 import httpx
@@ -95,9 +96,35 @@ app.add_middleware(GZipMiddleware, minimum_size=1024)
 
 from miniapp_api import router as miniapp_router
 from web_auth import router as web_auth_router
+from config_db import log_app_event
 
 app.include_router(miniapp_router)
 app.include_router(web_auth_router)
+
+
+@app.middleware("http")
+async def _telemetry_middleware(request: Request, call_next):
+    path = request.url.path or ""
+    method = request.method or ""
+    try:
+        response = await call_next(request)
+    except Exception as exc:
+        if path.startswith("/api/"):
+            await log_app_event(
+                "api_500_error",
+                level="error",
+                detail={"path": path[:120], "method": method, "error_type": type(exc).__name__, "error": str(exc)[:240]},
+            )
+        raise
+    if path.startswith(("/api/miniapp/", "/api/auth/")):
+        sc = int(response.status_code or 0)
+        if sc >= 500 or sc in (409, 429):
+            await log_app_event(
+                "api_http_error" if sc >= 500 else "api_http_warn",
+                level="error" if sc >= 500 else "warn",
+                detail={"path": path[:120], "method": method, "status": sc},
+            )
+    return response
 
 
 def _get_ro_connection() -> sqlite3.Connection:

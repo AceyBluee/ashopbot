@@ -409,6 +409,109 @@ class Wave5FeaturesTests(unittest.TestCase):
         link_fn = wa_src.split("async def link_telegram_to_web_account", 1)[1].split("async def logout_web", 1)[0]
         self.assertNotIn("ev_type", link_fn)
 
+    def test_app_events_redacts_secrets(self) -> None:
+        async def _run():
+            await config_db.log_app_event(
+                "test_ev", level="warn", tg_user_id=123, ref_id="CHK-T1",
+                detail={"password": "pw", "credentials": {"u": "x"}, "cookie": "abc", "giftcard_code": "1234", "safe": "ok"},
+            )
+            async with config_db.open_db() as db:
+                row = await (await db.execute("SELECT event_type, level, detail_json FROM app_events WHERE ref_id = 'CHK-T1' ORDER BY id DESC LIMIT 1")).fetchone()
+            return row
+
+        row = asyncio.run(_run())
+        self.assertIsNotNone(row)
+        self.assertEqual(row[0], "test_ev")
+        self.assertEqual(row[1], "warn")
+        self.assertNotIn("pw", row[2])
+        self.assertNotIn("abc", row[2])
+        self.assertNotIn("1234", row[2])
+        self.assertIn("REDACTED", row[2])
+        self.assertIn('"safe": "ok"', row[2])
+
+    def test_web_only_email_notification_and_kpay_verify_on_bf_refund(self) -> None:
+        import email_service
+        sent_emails = []
+        sent_kpay = []
+
+        async def _fake_send_email(**kwargs):
+            sent_emails.append(kwargs)
+            return {"sent": True, "dry_run": False}
+
+        class _FakeBot:
+            async def send_photo(self, **kwargs):
+                sent_kpay.append(kwargs)
+
+            async def send_message(self, **kwargs):
+                sent_kpay.append(kwargs)
+
+        async def _run():
+            async with config_db.open_db() as db:
+                web_unlinked = config_db.WEB_UID_BASE + 501
+                web_linked = config_db.WEB_UID_BASE + 502
+                await config_db.ensure_customer_row(db, web_unlinked, "webu", "Web User")
+                await config_db.ensure_customer_row(db, web_linked, "webl", "Web Linked")
+                await db.execute("UPDATE customers SET linked_tg_id = 777777 WHERE tg_user_id = ?", (web_linked,))
+                await db.execute(
+                    "INSERT INTO user_auth_identities (customer_uid, provider, provider_uid, email, canonical_email, email_verified, created_at, updated_at) VALUES (?, 'google', 'g1', 'u1@example.com', 'u1@example.com', 1, '2027-01-01', '2027-01-01')",
+                    (web_unlinked,),
+                )
+                await db.execute(
+                    "INSERT INTO user_auth_identities (customer_uid, provider, provider_uid, email, canonical_email, email_verified, created_at, updated_at) VALUES (?, 'google', 'g2', 'u2@example.com', 'u2@example.com', 1, '2027-01-01', '2027-01-01')",
+                    (web_linked,),
+                )
+                await db.execute("INSERT OR REPLACE INTO bot_config (key, value) VALUES ('kpay_group_id', '-5387002195')")
+                await db.execute("INSERT OR REPLACE INTO bot_config (key, value) VALUES ('toggle_kpay_group', '1')")
+                await db.execute("INSERT OR REPLACE INTO bot_config (key, value) VALUES ('toggle_partner_ledger', '1')")
+                await db.execute(
+                    """
+                    INSERT INTO miniapp_checkouts (
+                        checkout_id, tg_user_id, tg_username, tg_full_name, items_json,
+                        quoted_total_mmk, wallet_used_mmk, paid_to, status, expires_at, created_at, updated_at
+                    ) VALUES ('CHK-BF-KP1', ?, 'webu', 'Web User', '[]', 11550, 0, 'FRIEND', 'APPROVED', '2027-01-02T00:00:00+06:30', '2027-01-01T09:00:00+06:30', '2027-01-01T09:00:00+06:30')
+                    """,
+                    (web_unlinked,),
+                )
+                await db.execute(
+                    """
+                    INSERT INTO miniapp_receipts (checkout_id, tg_user_id, image_sha256, tg_file_id, resolved_txn_id, is_active, created_at)
+                    VALUES ('CHK-BF-KP1', ?, 'sha-kp1', 'FID-KP1', 'TXN999', 1, '2027-01-01T09:00:00+06:30')
+                    """,
+                    (web_unlinked,),
+                )
+                await db.execute(
+                    """
+                    INSERT INTO orders (
+                        ref_id, customer, roblox_user, robux_amount, sale_price, cost_price,
+                        start_time, status, method, paid_to, settled, customer_chat_id,
+                        checkout_id, supplier, supplier_status, bf_account_id, source
+                    ) VALUES ('#ORD-BF-KP1', 'webu', 'BF-211', 0, 11550, 8925,
+                              '2027-01-01T09:05:00+06:30', 'ON_HOLD', 'BLOXFRUIT', 'FRIEND', 1, ?,
+                              'CHK-BF-KP1', 'BSHOP', 'bf_failed', 211, 'MINIAPP')
+                    """,
+                    (web_unlinked,),
+                )
+                await db.commit()
+
+            with patch.object(email_service, "send_order_notification_email", _fake_send_email):
+                await config_db._maybe_send_web_email_notification(
+                    web_unlinked, "ORDER_REFUNDED", "CHK-BF-KP1", "Refunded", "ပြန်အမ်းပြီး", "Body EN", "Body MM", "wallet"
+                )
+                await config_db._maybe_send_web_email_notification(
+                    web_linked, "ORDER_REFUNDED", "CHK-BF-KP2", "Refunded", "ပြန်အမ်းပြီး", "Body EN", "Body MM", "wallet"
+                )
+            rf = await orders_crm.refund_failed_bf_checkout_to_wallet(_FakeBot(), "CHK-BF-KP1", actor_id=1)
+            return rf
+
+        rf = asyncio.run(_run())
+        self.assertTrue(rf.get("ok"), rf)
+        self.assertEqual(len(sent_emails), 1)
+        self.assertEqual(sent_emails[0]["to_email"], "u1@example.com")
+        self.assertEqual(len(sent_kpay), 1)
+        self.assertEqual(sent_kpay[0]["chat_id"], -5387002195)
+        self.assertEqual(sent_kpay[0]["photo"], "FID-KP1")
+        self.assertIn("TXN999", sent_kpay[0]["caption"])
+
 
 if __name__ == "__main__":
     unittest.main()

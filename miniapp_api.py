@@ -91,6 +91,7 @@ from config_db import (
     is_roblox_eligible_for_app_first_bonus,
     is_telegram_uid,
     is_user_eligible_for_app_first_bonus,
+    log_app_event,
     mask_giftcard_code,
     mask_giftcard_codes_list,
     normalize_stock_units,
@@ -2375,6 +2376,12 @@ async def create_miniapp_checkout(
             except Exception as exc_hold:
                 await _release_bf_holds_best_effort(created_hold_ids)
                 msg = exc_hold.friendly_message() if isinstance(exc_hold, BShopAPIError) else "Unable to reserve this Blox Fruits account right now."
+                await log_app_event(
+                    "checkout_bf_hold_failed",
+                    level="warn",
+                    tg_user_id=uid,
+                    detail={"bf_account_id": aid, "error": msg[:200]},
+                )
                 raise HTTPException(status_code=409, detail=msg)
         if earliest_hold_exp is not None:
             bf_hold_expires_at = earliest_hold_exp.isoformat()
@@ -2569,6 +2576,18 @@ async def create_miniapp_checkout(
 
     if exp_bf_holds:
         asyncio.create_task(_release_bf_holds_best_effort(exp_bf_holds))
+
+    await log_app_event(
+        "checkout_created",
+        tg_user_id=uid,
+        ref_id=checkout_id,
+        detail={
+            "total_mmk": final_total_mmk,
+            "wallet_used_mmk": wallet_used,
+            "methods": [it.get("method") for it in validated_items],
+            "bf_holds": created_hold_ids,
+        },
+    )
 
     created_refs: list[str] = []
     if instant_approval_needed:
@@ -3532,6 +3551,12 @@ async def submit_checkout_for_review(
 
     # Dispatch OCR finalization & Telegram approval card in background so submit feels instant
     _track_bg_task(f"sub:{cid}", _finalize_and_dispatch_checkout_review(cid, stock_warnings))
+    await log_app_event(
+        "checkout_submitted",
+        tg_user_id=uid,
+        ref_id=cid,
+        detail={"receipt_count": len(rec_dicts), "warnings": summary.get("warnings", [])},
+    )
     return resp_ser
 
 
@@ -3583,6 +3608,7 @@ async def cancel_miniapp_checkout(
         remove_staged_file(sp)
     if hold_ids_to_release:
         asyncio.create_task(_release_bf_holds_best_effort(hold_ids_to_release))
+    await log_app_event("checkout_cancelled", tg_user_id=uid, ref_id=cid)
     return {"ok": True, "checkout_id": cid, "status": "CANCELLED"}
 
 
@@ -5520,6 +5546,7 @@ async def create_wallet_topup(
                 (topup_id,),
             )
         ).fetchone()
+        await log_app_event("topup_created", tg_user_id=uid, ref_id=topup_id, detail={"amount_mmk": amt})
         return _serialize_topup_public(row, qr_cfg)
 
 

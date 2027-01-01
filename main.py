@@ -60,6 +60,7 @@ from config_db import (
     create_online_db_backup,
     expire_stale_miniapp_checkouts,
     ensure_customer_referral_code,
+    log_app_event,
     get_action_chat_id,
     get_admin_dm_url,
     get_admin_handle,
@@ -2897,10 +2898,17 @@ async def global_error_handler(update: object, context: ContextTypes.DEFAULT_TYP
     tb_str = "".join(traceback.format_exception(type(err), err, err.__traceback__)) if err else "Unknown error"
     print(f"[UNHANDLED EXCEPTION]\n{tb_str}")
     upd_summary = f"Unhandled {type(err).__name__}: {err}"
+    uid = None
     if isinstance(update, Update):
         uid = update.effective_user.id if update.effective_user else None
         cid = update.effective_chat.id if update.effective_chat else None
         upd_summary += f" (user={uid}, chat={cid})"
+    await log_app_event(
+        "bot_unhandled_error",
+        level="error",
+        tg_user_id=uid or 0,
+        detail={"error_type": type(err).__name__, "error": str(err)[:260]},
+    )
     await notify_ops_error(context.bot, "UNHANDLED", upd_summary, tb_str[-1100:])
 
 def main():

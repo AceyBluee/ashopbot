@@ -43,6 +43,7 @@ from config_db import (
     ensure_customer_row,
     get_web_app_url,
     is_telegram_uid,
+    log_app_event,
     notify_new_user_signup,
     now_mmt,
     now_mmt_iso,
@@ -577,6 +578,7 @@ async def register_email_account(
     verify_url = f"{get_web_app_url()}/?verify_token={link_tok}"
     mail_res = await send_verification_email(norm_email, clean_name, otp, verify_url)
     asyncio.create_task(notify_new_user_signup(new_uid, clean_name, "Email", norm_email))
+    await log_app_event("auth_register_email", tg_user_id=new_uid, detail={"provider": "email"})
     return {
         "ok": True,
         "user": user_out,
@@ -761,6 +763,7 @@ async def login_with_email(
         await _create_web_session(db, uid, request, response, device_id=dev_id, fp_hash=body.fp_hash, event_type="login")
         user_out = await _serialize_auth_user(db, uid)
         await db.commit()
+    await log_app_event("auth_login_email", tg_user_id=uid, detail={"provider": "email"})
     return {"ok": True, "user": user_out}
 
 
@@ -1046,6 +1049,7 @@ async def login_with_google(
             raise
     if ev_type == "register":
         asyncio.create_task(notify_new_user_signup(target_uid, name, "Google", norm_email))
+    await log_app_event("auth_google_ok", tg_user_id=target_uid, detail={"provider": "google", "event_type": ev_type})
     return {"ok": True, "user": user_out}
 
 
@@ -1091,6 +1095,7 @@ async def login_with_telegram_widget(
     if not existed_cust:
         ident = f"@{tg_user['username']}" if tg_user["username"] else str(tg_id)
         asyncio.create_task(notify_new_user_signup(target_uid, tg_user["full_name"], "Telegram Web", ident))
+    await log_app_event("auth_telegram_ok", tg_user_id=target_uid, detail={"provider": "telegram", "new": not existed_cust})
     return {"ok": True, "user": user_out}
 
 
@@ -1149,6 +1154,7 @@ async def link_telegram_to_web_account(
         except Exception:
             await db.rollback()
             raise
+    await log_app_event("auth_tg_linked", tg_user_id=uid, detail={"provider": "telegram"})
     return {"ok": True, "user": user_out}
 
 

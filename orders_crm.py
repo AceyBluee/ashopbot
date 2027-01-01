@@ -78,6 +78,7 @@ from config_db import (
     ADMIN_USER_IDS,
     add_user_notification,
     adjust_method_stock_qty,
+    log_app_event,
     normalize_stock_units,
     resolve_stock_bucket,
     notify_store_meta_changed,
@@ -1334,6 +1335,7 @@ async def approve_wallet_topup(
             except Exception as exc_dm:
                 print(f"[TOPUP BUYER DM ERR] {exc_dm}")
 
+    await log_app_event("topup_approved", tg_user_id=int(tg_uid), ref_id=tid, detail={"amount_mmk": amt_mmk, "paid_to": paid_to})
     return {
         "ok": True,
         "status": "approved",
@@ -1406,6 +1408,7 @@ async def reject_wallet_topup(bot, topup_id: str, actor_id: int, reason: str) ->
                 )
             except Exception:
                 pass
+    await log_app_event("topup_rejected", level="warn", tg_user_id=int(row[0] or 0), ref_id=tid, detail={"reason": reason[:160]})
     return {"ok": True, "status": "rejected", "topup_id": tid, "reason": reason}
 
 
@@ -11528,6 +11531,10 @@ async def approve_miniapp_checkout(
                             )
                         except Exception as exc_dm_bf:
                             print(f"[BF BUYER DM ERR] {co['ref_id']}: {type(exc_dm_bf).__name__}")
+                            await log_app_event(
+                                "bf_dm_error", level="error", tg_user_id=int(tg_uid), ref_id=co["ref_id"],
+                                detail={"error_type": type(exc_dm_bf).__name__, "error": str(exc_dm_bf)[:200]},
+                            )
                     # Ops log (NO credentials!)
                     ops_c = (await get_app_order_chat_id()) if order_source == "MINIAPP" else (await get_order_chat_id())
                     ops_c = ops_c or (await get_ops_chat_id())
@@ -11541,6 +11548,10 @@ async def approve_miniapp_checkout(
                         except Exception:
                             pass
                 bshop_results.append((co["ref_id"], True, f"Purchased BF #{bf_aid}"))
+                await log_app_event(
+                    "bf_buy_ok", tg_user_id=int(tg_uid), ref_id=co["ref_id"],
+                    detail={"bf_account_id": bf_aid, "sale_price": co["sale_price"], "checkout_id": cid},
+                )
                 try:
                     from miniapp_api import invalidate_bf_catalog_cache
                     invalidate_bf_catalog_cache(bf_aid)
@@ -11588,6 +11599,10 @@ async def approve_miniapp_checkout(
                         except Exception:
                             pass
                 bshop_results.append((co["ref_id"], False, err_txt))
+                await log_app_event(
+                    "bf_buy_failed", level="error", tg_user_id=int(tg_uid), ref_id=co["ref_id"],
+                    detail={"bf_account_id": bf_aid, "checkout_id": cid, "pure_wallet": is_pure_wallet, "error": err_txt[:220]},
+                )
             continue
 
         debt_res_ord = None
@@ -11735,6 +11750,10 @@ async def approve_miniapp_checkout(
             except Exception as exc:
                 print(f"[MINIAPP CUST APPROVE DM ERR] {exc}")
 
+    await log_app_event(
+        "checkout_approved", tg_user_id=int(tg_uid), ref_id=cid,
+        detail={"orders": [co["ref_id"] for co in created_orders], "quoted_total_mmk": quoted_int, "wallet_used_mmk": wallet_used, "paid_to": order_paid_to},
+    )
     return {
         "ok": True,
         "status": "approved",
@@ -11906,6 +11925,7 @@ async def reject_miniapp_checkout(bot, checkout_id: str, actor_id: int, reason: 
             await bot.send_message(**send_kw)
         except Exception:
             pass
+    await log_app_event("checkout_rejected", level="warn", tg_user_id=int(row[0] or 0), ref_id=cid, detail={"reason": reason[:160]})
     return {"ok": True, "status": "rejected", "checkout_id": cid, "reason": reason}
 
 
@@ -12555,10 +12575,14 @@ async def refund_failed_bf_checkout_to_wallet(bot, checkout_id: str, actor_id: i
     cid = checkout_id.strip().upper()
     paid_to = "FRIEND"
     quoted_total_mmk = 0
+    tg_uname = ""
+    tg_fname = ""
+    rec_fid = ""
+    rec_txn = ""
     async with open_db() as db:
         await db.execute("BEGIN IMMEDIATE")
         chk = await (await db.execute(
-            "SELECT tg_user_id, quoted_total_mmk, COALESCE(wallet_used_mmk, 0), COALESCE(paid_to, 'FRIEND') FROM miniapp_checkouts WHERE checkout_id = ?",
+            "SELECT tg_user_id, quoted_total_mmk, COALESCE(wallet_used_mmk, 0), COALESCE(paid_to, 'FRIEND'), COALESCE(tg_username, ''), COALESCE(tg_full_name, '') FROM miniapp_checkouts WHERE checkout_id = ?",
             (cid,),
         )).fetchone()
         if not chk:
@@ -12567,6 +12591,8 @@ async def refund_failed_bf_checkout_to_wallet(bot, checkout_id: str, actor_id: i
         uid = int(chk[0] or 0)
         quoted_total_mmk = int(chk[1] or 0)
         paid_to = str(chk[3] or "FRIEND").strip().upper()
+        tg_uname = str(chk[4] or "")
+        tg_fname = str(chk[5] or "")
         failed_rows = await (await db.execute(
             "SELECT ref_id, sale_price, COALESCE(bf_account_id, 0) FROM orders WHERE checkout_id = ? AND method = 'BLOXFRUIT' AND supplier_status = 'bf_failed'",
             (cid,),
@@ -12574,6 +12600,13 @@ async def refund_failed_bf_checkout_to_wallet(bot, checkout_id: str, actor_id: i
         if not failed_rows:
             await db.rollback()
             return {"ok": False, "error": "No failed Blox Fruits orders to refund for this checkout"}
+        rec_row = await (await db.execute(
+            "SELECT COALESCE(tg_file_id, ''), COALESCE(resolved_txn_id, '') FROM miniapp_receipts WHERE checkout_id = ? AND COALESCE(is_active, 1) = 1 ORDER BY id ASC LIMIT 1",
+            (cid,),
+        )).fetchone()
+        if rec_row:
+            rec_fid = str(rec_row[0] or "").strip()
+            rec_txn = str(rec_row[1] or "").strip()
         total_refunded = 0
         for ref_id, sale_p, bf_aid in failed_rows:
             await credit_wallet_mmk(
@@ -12595,18 +12628,42 @@ async def refund_failed_bf_checkout_to_wallet(bot, checkout_id: str, actor_id: i
                 deep_link_type="wallet", deep_link_id=cid, db=db,
             )
         await db.commit()
+    active_bot = bot or (_HttpBotFallback(BOT_TOKEN) if BOT_TOKEN else None)
     if paid_to == "FRIEND" and quoted_total_mmk > 0 and total_refunded > 0 and await is_feature_enabled("toggle_partner_ledger", default="1"):
         kpay_portion = min(total_refunded, quoted_total_mmk)
         if kpay_portion > 0:
             try:
-                await adjust_partner_debt(+kpay_portion, "WALLET_TOPUP", actor_id=actor_id, note=f"BF refund to Wallet {cid}")
+                debt_res = await adjust_partner_debt(+kpay_portion, "WALLET_TOPUP", actor_id=actor_id, note=f"BF refund to Wallet {cid}")
+                kpay_gid = await get_kpay_group_id()
+                if active_bot is not None and kpay_gid and await is_feature_enabled("toggle_kpay_group", default="0"):
+                    k_name = await get_kpay_label("FRIEND")
+                    u_lbl = f"@{html.escape(tg_uname.lstrip('@'))}" if tg_uname else html.escape(tg_fname or str(uid))
+                    txn_s = f" | Txn: <code>{html.escape(rec_txn)}</code>" if rec_txn else ""
+                    cap = (
+                        f"💳 <b>KPay Verify [BF Refund → AShop Wallet]</b>\n"
+                        f"KPay: <b>{html.escape(k_name)}</b> | Paid: <b>{kpay_portion:,} Ks</b>\n"
+                        f"Buyer: {u_lbl} (<code>{uid}</code>)\n"
+                        f"Debt: {debt_res['balance_before']:,} + {kpay_portion:,} = <b>{debt_res['balance_after']:,} Ks</b>\n"
+                        f"Ref: <code>{html.escape(cid)}</code>{txn_s}"
+                    )
+                    try:
+                        if rec_fid and rec_fid not in ("uploaded", "staged"):
+                            await active_bot.send_photo(chat_id=kpay_gid, photo=rec_fid, caption=cap, parse_mode="HTML")
+                        else:
+                            await active_bot.send_message(chat_id=kpay_gid, text=cap, parse_mode="HTML")
+                    except Exception as exc_kpg:
+                        print(f"[BF REFUND KPAY GP ERR] {cid}: {exc_kpg}")
             except Exception as exc_d:
                 print(f"[BF REFUND DEBT ERR] {cid}: {exc_d}")
-    if bot is not None and uid > 0:
+    await log_app_event(
+        "bf_refunded_to_wallet", level="warn", tg_user_id=uid, ref_id=cid,
+        detail={"refunded_mmk": total_refunded, "paid_to": paid_to},
+    )
+    if active_bot is not None and uid > 0:
         dm_bf_ref = await resolve_telegram_dm_chat_id(uid)
         if is_telegram_uid(dm_bf_ref):
             try:
-                await bot.send_message(
+                await active_bot.send_message(
                     chat_id=dm_bf_ref,
                     text=(
                         f"💸 <b>AShop Wallet Refund Processed</b>\n\n"
@@ -12770,6 +12827,10 @@ async def retry_failed_bf_order(bot, ref_id: str, actor_id: int) -> tuple[bool, 
             invalidate_bf_catalog_cache(bf_aid)
         except Exception:
             pass
+        await log_app_event(
+            "bf_retry_ok", tg_user_id=int(tg_uid or 0), ref_id=o_ref,
+            detail={"bf_account_id": bf_aid, "sale_price": sale_p},
+        )
         return True, f"Purchased BF-{bf_aid} ({o_ref})"
     except Exception as exc_bf:
         err_txt = exc_bf.friendly_message() if isinstance(exc_bf, BShopAPIError) else str(exc_bf)
@@ -12779,6 +12840,10 @@ async def retry_failed_bf_order(bot, ref_id: str, actor_id: int) -> tuple[bool, 
                 (err_txt[:300], o_ref),
             )
             await db_bf.commit()
+        await log_app_event(
+            "bf_retry_failed", level="warn", tg_user_id=int(tg_uid or 0), ref_id=o_ref,
+            detail={"bf_account_id": bf_aid, "error": err_txt[:220]},
+        )
         return False, err_txt
 
 

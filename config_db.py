@@ -1,8 +1,10 @@
+from collections import OrderedDict
 import asyncio
 import datetime
 import html
 import json
 import os
+import random
 import re
 import sqlite3
 import time
@@ -1321,6 +1323,21 @@ async def init_db(application: Application = None):
         await db.execute("CREATE INDEX IF NOT EXISTS idx_wallet_ledger_user_type ON wallet_ledger (tg_user_id, tx_type, id DESC)")
         await db.execute("CREATE INDEX IF NOT EXISTS idx_support_unread_admin ON support_messages (sender_role, read_by_admin)")
         await db.execute("CREATE INDEX IF NOT EXISTS idx_ma_checkouts_req_id ON miniapp_checkouts (tg_user_id, client_request_id) WHERE client_request_id != ''")
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS app_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_type TEXT NOT NULL,
+                level TEXT NOT NULL DEFAULT 'info',
+                tg_user_id INTEGER DEFAULT 0,
+                ref_id TEXT DEFAULT '',
+                detail_json TEXT DEFAULT '{}',
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_app_events_created ON app_events (created_at DESC)")
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_app_events_level_type ON app_events (level, event_type, id DESC)")
 
         catalog_seeds = [
             ('robux-plus', 'robux', 'Robux', 'Robux', 'Roblox Plus Transfer', 'Roblox Plus Transfer', 'PLUS', 'Instant • 1–5 min', 'အမြန် • ၁–၅ မိနစ်', 1, 10, 'robux-coin'),
@@ -2267,6 +2284,157 @@ async def ensure_customer_referral_code(db: aiosqlite.Connection, tg_user_id: in
     return f"U{uid}"[-8:]
 
 
+_SECRET_DETAIL_SUBSTRS = ("password", "credential", "cookie", "secret", "token", "giftcard_code", "pin")
+_WEB_EMAIL_NOTIFY_KINDS = frozenset({
+    "ORDER_COMPLETED",
+    "ORDER_PARTIAL",
+    "ORDER_REFUNDED",
+    "TOPUP_APPROVED",
+    "TOPUP_REJECTED",
+    "CHECKOUT_REJECTED",
+    "SUPPORT_REPLY",
+})
+_web_email_rl: OrderedDict[str, float] = OrderedDict()
+
+
+def _redact_event_detail(detail: dict | None) -> str:
+    if not detail or not isinstance(detail, dict):
+        return "{}"
+    cleaned: dict = {}
+    for k, v in detail.items():
+        ks = str(k or "")
+        kl = ks.lower()
+        if any(sub in kl for sub in _SECRET_DETAIL_SUBSTRS):
+            cleaned[ks] = "[REDACTED]"
+        elif isinstance(v, str):
+            cleaned[ks] = v[:260]
+        elif isinstance(v, (int, float, bool)) or v is None:
+            cleaned[ks] = v
+        elif isinstance(v, (list, tuple)):
+            cleaned[ks] = [str(x)[:80] for x in list(v)[:12]]
+        else:
+            cleaned[ks] = str(v)[:180]
+    raw = json.dumps(cleaned, ensure_ascii=False)
+    return raw[:1000]
+
+
+async def log_app_event(
+    event_type: str,
+    level: str = "info",
+    tg_user_id: int = 0,
+    ref_id: str = "",
+    detail: dict | None = None,
+    db: aiosqlite.Connection | None = None,
+) -> None:
+    """Persists lightweight operational/error events in SQLite (auto-prunes >30d, redacts secrets)."""
+    try:
+        ev = str(event_type or "event").strip()[:64]
+        lvl = str(level or "info").strip().lower()[:16]
+        if lvl not in ("info", "warn", "error"):
+            lvl = "info"
+        uid = int(tg_user_id or 0)
+        rid = str(ref_id or "").strip()[:64]
+        djson = _redact_event_detail(detail)
+        now_dt = now_mmt()
+        now_iso = now_dt.isoformat()
+
+        async def _write(conn: aiosqlite.Connection) -> None:
+            await conn.execute(
+                """
+                INSERT INTO app_events (event_type, level, tg_user_id, ref_id, detail_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (ev, lvl, uid, rid, djson, now_iso),
+            )
+            if random.randint(1, 200) == 1:
+                cutoff = (now_dt - datetime.timedelta(days=30)).isoformat()
+                await conn.execute("DELETE FROM app_events WHERE created_at < ?", (cutoff,))
+
+        if db is not None:
+            await _write(db)
+            return
+        async with open_db() as conn:
+            await _write(conn)
+            await conn.commit()
+    except Exception:
+        pass
+
+
+async def _maybe_send_web_email_notification(
+    uid: int,
+    kind: str,
+    ref_id: str,
+    title_en: str,
+    title_my: str,
+    body_en: str,
+    body_my: str,
+    deep_link_type: str,
+) -> None:
+    try:
+        k_up = str(kind or "").upper().strip()
+        if k_up not in _WEB_EMAIL_NOTIFY_KINDS or is_telegram_uid(uid):
+            return
+        if k_up == "SUPPORT_REPLY":
+            now_m = time.monotonic()
+            rl_k = f"{uid}:{k_up}"
+            last_t = _web_email_rl.get(rl_k, 0.0)
+            if last_t and (now_m - last_t) < 300.0:
+                return
+            _web_email_rl[rl_k] = now_m
+            _web_email_rl.move_to_end(rl_k)
+            while len(_web_email_rl) > 256:
+                _web_email_rl.popitem(last=False)
+
+        async with open_db() as conn:
+            c_row = await (
+                await conn.execute(
+                    "SELECT COALESCE(full_name, ''), COALESCE(username, ''), COALESCE(linked_tg_id, 0) FROM customers WHERE tg_user_id = ?",
+                    (int(uid),),
+                )
+            ).fetchone()
+            if not c_row or int(c_row[2] or 0) > 0:
+                return
+            e_row = await (
+                await conn.execute(
+                    "SELECT email FROM user_auth_identities WHERE customer_uid = ? AND email_verified = 1 AND email != '' ORDER BY id ASC LIMIT 1",
+                    (int(uid),),
+                )
+            ).fetchone()
+        if not e_row or not str(e_row[0] or "").strip():
+            return
+        to_email = str(e_row[0]).strip()
+        disp_name = str(c_row[0] or c_row[1] or "there").strip()
+        dl = str(deep_link_type or "").lower().strip()
+        path_map = {"wallet": "/wallet", "chat": "/inbox", "support": "/inbox", "order": "/orders", "checkout": "/orders"}
+        action_url = f"https://app.ashopmyanmar.com{path_map.get(dl, '/orders')}"
+        from email_service import send_order_notification_email
+        res = await send_order_notification_email(
+            to_email=to_email,
+            display_name=disp_name,
+            title_en=title_en,
+            title_my=title_my,
+            body_en=body_en,
+            body_my=body_my,
+            action_url=action_url,
+        )
+        ok_sent = bool(res.get("sent"))
+        await log_app_event(
+            "email_notif_sent" if ok_sent else "email_notif_failed",
+            level="info" if ok_sent else "warn",
+            tg_user_id=uid,
+            ref_id=ref_id,
+            detail={"kind": k_up, "dry_run": bool(res.get("dry_run")), "error": str(res.get("error") or "")[:160]},
+        )
+    except Exception as exc:
+        await log_app_event(
+            "email_notif_failed",
+            level="warn",
+            tg_user_id=uid,
+            ref_id=ref_id,
+            detail={"kind": str(kind or ""), "error": str(exc)[:160]},
+        )
+
+
 async def add_user_notification(
     tg_user_id: int,
     kind: str,
@@ -2320,11 +2488,26 @@ async def add_user_notification(
         return nid
 
     if db is not None:
-        return await _do_insert(db)
-    async with open_db() as conn:
-        nid = await _do_insert(conn)
-        await conn.commit()
-        return nid
+        nid = await _do_insert(db)
+    else:
+        async with open_db() as conn:
+            nid = await _do_insert(conn)
+            await conn.commit()
+
+    if (
+        not is_telegram_uid(uid)
+        and str(kind or "").upper().strip() in _WEB_EMAIL_NOTIFY_KINDS
+        and os.getenv("RESEND_API_KEY", "").strip()
+    ):
+        try:
+            asyncio.create_task(
+                _maybe_send_web_email_notification(
+                    uid, kind, ref_id, title_en, title_my, body_en, body_my, deep_link_type
+                )
+            )
+        except RuntimeError:
+            pass
+    return nid
 
 
 async def ensure_customer_row(
