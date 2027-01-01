@@ -3005,9 +3005,12 @@ async def cmd_refund(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def cmd_edit_order(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user.id, update.effective_chat.id):
         return
+    msg = update.effective_message
+    if not msg:
+        return
 
     if not context.args or len(context.args) < 3:
-        await update.message.reply_text(
+        await msg.reply_text(
             "⚠️ <b>Usage:</b> <code>/edit #REF &lt;user|rbx|sale|cost|kpay&gt; &lt;value&gt;</code>\n"
             "Example: <code>/edit #ORD-20261115-1234 user new_name</code>",
             parse_mode="HTML"
@@ -3015,7 +3018,7 @@ async def cmd_edit_order(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     _, out_msg = await edit_order_field(context.args[0], context.args[1], " ".join(context.args[2:]), actor_id=update.effective_user.id)
-    await update.message.reply_text(out_msg, parse_mode="HTML")
+    await msg.reply_text(out_msg, parse_mode="HTML")
 
 
 # ==========================================
@@ -11508,7 +11511,7 @@ async def approve_miniapp_checkout(
                         try:
                             await active_bot.send_photo(chat_id=dm_bf_uid, photo=io.BytesIO(v_bytes), caption=f"🍎 <b>Blox Fruits Account Delivered · <code>{html.escape(co['ref_id'])}</code></b>\n🛡️ {html.escape(w_label)}", parse_mode="HTML")
                             from bf_delivery import send_bf_credentials_dm
-                            ma_url_cfg = await get_config("miniapp_url", MINIAPP_URL or "")
+                            ma_url_cfg = (await get_config("miniapp_url", "")).strip()
                             await send_bf_credentials_dm(
                                 active_bot,
                                 dm_bf_uid,
@@ -11547,20 +11550,26 @@ async def approve_miniapp_checkout(
                 err_txt = exc_bf.friendly_message() if isinstance(exc_bf, BShopAPIError) else str(exc_bf)
                 print(f"[BF CREATE ORDER FAIL] {co['ref_id']} (aid={bf_aid}): {err_txt}")
                 async with open_db() as db_bf:
-                    await db_bf.execute(
-                        "UPDATE orders SET status = 'ON_HOLD', supplier = 'BSHOP', supplier_status = 'bf_failed', supplier_error = ? WHERE ref_id = ?",
-                        (err_txt[:300], co["ref_id"]),
-                    )
                     if is_pure_wallet:
+                        await db_bf.execute(
+                            "UPDATE orders SET status = 'CANCELLED', supplier = 'BSHOP', supplier_status = 'bf_refunded', supplier_error = ? WHERE ref_id = ?",
+                            (err_txt[:300], co["ref_id"]),
+                        )
                         await credit_wallet_mmk(
                             db_bf, int(tg_uid), int(co["sale_price"]), "CHECKOUT_BF_FAILED_REFUND",
                             ref_id=f"{cid}:BF:{bf_aid}", note=f"Auto-refund: BF #{bf_aid} unavailable", reverse_spent=True,
+                        )
+                    else:
+                        await db_bf.execute(
+                            "UPDATE orders SET status = 'ON_HOLD', supplier = 'BSHOP', supplier_status = 'bf_failed', supplier_error = ? WHERE ref_id = ?",
+                            (err_txt[:300], co["ref_id"]),
                         )
                     await db_bf.commit()
                 if active_bot is not None:
                     ops_c = (await get_action_chat_id()) or (await get_order_chat_id())
                     if ops_c:
                         kb_fail = None if is_pure_wallet else InlineKeyboardMarkup([[
+                            InlineKeyboardButton("🔄 Retry BShop Buy", callback_data=f"ma_bf_retry_buy:{co['ref_id']}"),
                             InlineKeyboardButton(f"💸 Refund {co['sale_price']:,} Ks to Wallet", callback_data=f"ma_bf_refund_wallet:{cid}"),
                         ]])
                         try:
@@ -12544,16 +12553,20 @@ async def cmd_setbfgprate(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def refund_failed_bf_checkout_to_wallet(bot, checkout_id: str, actor_id: int) -> dict:
     """Refunds a failed KPay Blox Fruits checkout to buyer's AShop Wallet idempotently."""
     cid = checkout_id.strip().upper()
+    paid_to = "FRIEND"
+    quoted_total_mmk = 0
     async with open_db() as db:
         await db.execute("BEGIN IMMEDIATE")
         chk = await (await db.execute(
-            "SELECT tg_user_id, quoted_total_mmk, COALESCE(wallet_used_mmk, 0) FROM miniapp_checkouts WHERE checkout_id = ?",
+            "SELECT tg_user_id, quoted_total_mmk, COALESCE(wallet_used_mmk, 0), COALESCE(paid_to, 'FRIEND') FROM miniapp_checkouts WHERE checkout_id = ?",
             (cid,),
         )).fetchone()
         if not chk:
             await db.rollback()
             return {"ok": False, "error": "Checkout not found"}
         uid = int(chk[0] or 0)
+        quoted_total_mmk = int(chk[1] or 0)
+        paid_to = str(chk[3] or "FRIEND").strip().upper()
         failed_rows = await (await db.execute(
             "SELECT ref_id, sale_price, COALESCE(bf_account_id, 0) FROM orders WHERE checkout_id = ? AND method = 'BLOXFRUIT' AND supplier_status = 'bf_failed'",
             (cid,),
@@ -12567,9 +12580,28 @@ async def refund_failed_bf_checkout_to_wallet(bot, checkout_id: str, actor_id: i
                 db, uid, int(sale_p or 0), "CHECKOUT_BF_SOLD_REFUND",
                 ref_id=f"{cid}:BF:{bf_aid}", note=f"Refund for unavailable BF-{bf_aid} ({ref_id})",
             )
-            await db.execute("UPDATE orders SET supplier_status = 'bf_refunded' WHERE ref_id = ?", (ref_id,))
+            await db.execute(
+                "UPDATE orders SET status = 'CANCELLED', supplier_status = 'bf_refunded' WHERE ref_id = ?",
+                (ref_id,),
+            )
             total_refunded += int(sale_p or 0)
+        if uid > 0 and total_refunded > 0:
+            await add_user_notification(
+                uid, "ORDER_REFUNDED", cid,
+                f"Refunded +{total_refunded:,} Ks to Wallet ({cid})",
+                f"Wallet သို့ +{total_refunded:,} Ks ပြန်အမ်းပြီး ({cid})",
+                f"That Blox Fruits account was unavailable. +{total_refunded:,} MMK has been added to your AShop Wallet.",
+                f"Blox Fruits အကောင့် မရနိုင်တော့ပါ။ +{total_refunded:,} MMK ကို သင့် AShop Wallet ထဲသို့ ပြန်အမ်းပေးပြီးပါပြီ။",
+                deep_link_type="wallet", deep_link_id=cid, db=db,
+            )
         await db.commit()
+    if paid_to == "FRIEND" and quoted_total_mmk > 0 and total_refunded > 0 and await is_feature_enabled("toggle_partner_ledger", default="1"):
+        kpay_portion = min(total_refunded, quoted_total_mmk)
+        if kpay_portion > 0:
+            try:
+                await adjust_partner_debt(+kpay_portion, "WALLET_TOPUP", actor_id=actor_id, note=f"BF refund to Wallet {cid}")
+            except Exception as exc_d:
+                print(f"[BF REFUND DEBT ERR] {cid}: {exc_d}")
     if bot is not None and uid > 0:
         dm_bf_ref = await resolve_telegram_dm_chat_id(uid)
         if is_telegram_uid(dm_bf_ref):
@@ -12580,13 +12612,174 @@ async def refund_failed_bf_checkout_to_wallet(bot, checkout_id: str, actor_id: i
                         f"💸 <b>AShop Wallet Refund Processed</b>\n\n"
                         f"• Checkout: <code>{html.escape(cid)}</code>\n"
                         f"• Refunded: <b>+{total_refunded:,} MMK</b>\n\n"
-                        f"<i>That Blox Fruits account was already sold before approval. Your money is safely in your AShop Wallet.</i>"
+                        f"<i>That Blox Fruits account was unavailable before approval. Your money is safely in your AShop Wallet.</i>"
                     ),
                     parse_mode="HTML",
                 )
             except Exception:
                 pass
     return {"ok": True, "refunded_mmk": total_refunded}
+
+
+async def retry_failed_bf_order(bot, ref_id: str, actor_id: int) -> tuple[bool, str]:
+    """Retries purchasing an ON_HOLD/bf_failed Blox Fruits account from BShop."""
+    clean_ref = (ref_id or "").strip().upper()
+    if not clean_ref:
+        return False, "Missing order reference"
+    if not clean_ref.startswith("#"):
+        clean_ref = f"#{clean_ref}"
+
+    async with open_db() as db:
+        row = await (
+            await db.execute(
+                """
+                SELECT ref_id, status, COALESCE(method, 'PLUS'), COALESCE(supplier_status, ''),
+                       COALESCE(bf_account_id, 0), sale_price, cost_price, COALESCE(paid_to, 'FRIEND'),
+                       COALESCE(own_stock, 0), COALESCE(settled, 1), COALESCE(customer, ''),
+                       COALESCE(customer_chat_id, 0), COALESCE(checkout_id, ''),
+                       COALESCE(warranty_tier, 'none'), COALESCE(item_label, ''),
+                       COALESCE(bf_title, ''), COALESCE(bf_account_code, ''),
+                       COALESCE(roblox_user, ''), COALESCE(source, 'MINIAPP')
+                FROM orders
+                WHERE UPPER(ref_id) = UPPER(?)
+                LIMIT 1
+                """,
+                (clean_ref,),
+            )
+        ).fetchone()
+    if not row:
+        return False, f"Order {clean_ref} not found"
+
+    (
+        o_ref, o_stat, o_meth, o_sup_stat, bf_aid, sale_p, cost_p, o_paid_to,
+        o_own, o_settled, o_cust, tg_uid, o_cid, w_tier, o_item_lbl,
+        o_bf_title, o_bf_code, o_rblx, o_source,
+    ) = row
+    if str(o_meth).upper() != "BLOXFRUIT" or str(o_stat).upper() != "ON_HOLD" or str(o_sup_stat).lower() != "bf_failed" or int(bf_aid or 0) <= 0:
+        return False, f"Order {o_ref} is not a retryable failed Blox Fruits order"
+
+    bf_aid = int(bf_aid)
+    sale_p = int(sale_p or 0)
+    cost_p = int(cost_p or 0)
+    bf_code = o_bf_code or o_rblx or f"BF-{bf_aid}"
+    bf_title = o_bf_title or o_item_lbl or bf_code
+    w_tier = str(w_tier or "none").strip().lower()
+    active_bot = bot or (_HttpBotFallback(BOT_TOKEN) if BOT_TOKEN else None)
+
+    try:
+        bf_res = await bshop_bf_create_order(
+            bf_aid,
+            idempotency_key=str(uuid.uuid4()),
+            notes=f"AShop {o_ref} retry",
+        )
+        creds_obj = bf_res.get("credentials") or (bf_res.get("account") or {}).get("credentials") or {}
+        sup_no = str(bf_res.get("order_number") or "")
+        w_hours = 168 if w_tier == "full_7d" else (24 if w_tier == "basic_24h" else 0)
+        now_dt = now_mmt()
+        end_iso = now_dt.isoformat()
+        w_exp_iso = (now_dt + datetime.timedelta(hours=w_hours)).isoformat() if w_hours > 0 else ""
+        w_label = "7-Day Full Warranty (+30%)" if w_tier == "full_7d" else ("24h Basic Warranty (+10%)" if w_tier == "basic_24h" else "No Warranty")
+        async with open_db() as db_bf:
+            await db_bf.execute(
+                """
+                UPDATE orders
+                SET status = 'COMPLETED', end_time = ?, duration_seconds = 1,
+                    supplier = 'BSHOP', supplier_order_number = ?, supplier_status = 'completed',
+                    supplier_error = '', profit = ?, bf_credentials_json = ?, warranty_expires_at = ?
+                WHERE ref_id = ?
+                """,
+                (end_iso, sup_no, sale_p - cost_p, json.dumps(creds_obj), w_exp_iso, o_ref),
+            )
+            await db_bf.commit()
+
+        await log_order_debt_add(
+            o_ref, sale_p, cost_p, o_paid_to, bool(o_own), int(o_settled or 0),
+            actor_id=actor_id, note=f"BLOXFRUIT {bf_code} retry",
+        )
+        if int(tg_uid or 0) > 0:
+            await add_user_notification(
+                int(tg_uid), "ORDER_COMPLETED", o_ref,
+                f"Blox Fruits Account Delivered ({o_ref})",
+                f"Blox Fruits အကောင့် ပို့ဆောင်ပြီး ({o_ref})",
+                f"{bf_title} credentials are ready in your order detail.",
+                f"{bf_title} အကောင့်အချက်အလက်များ အော်ဒါထဲတွင် ကြည့်နိုင်ပါပြီ။",
+                deep_link_type="order", deep_link_id=o_ref,
+            )
+            await record_customer_completed_order(
+                tg_user_id=int(tg_uid), username=(o_cust or str(tg_uid)).lstrip("@"), roblox_user=bf_code,
+                robux_amount=0, sale_price=sale_p, order_time=end_iso, order_ref_id=o_ref,
+            )
+
+        if active_bot is not None:
+            v_buf = await generate_bf_voucher_image(
+                ref_id=o_ref,
+                account_title=bf_title,
+                sale_price=sale_p,
+                warranty_label=w_label,
+                status="DELIVERED",
+                shop_name=await get_shop_name(),
+            )
+            v_bytes = v_buf.getvalue()
+            if int(tg_uid or 0) > 0:
+                dm_bf_uid = await resolve_telegram_dm_chat_id(int(tg_uid))
+                if is_telegram_uid(dm_bf_uid):
+                    try:
+                        await active_bot.send_photo(
+                            chat_id=dm_bf_uid,
+                            photo=io.BytesIO(v_bytes),
+                            caption=f"🍎 <b>Blox Fruits Account Delivered · <code>{html.escape(o_ref)}</code></b>\n🛡️ {html.escape(w_label)}",
+                            parse_mode="HTML",
+                        )
+                        from bf_delivery import send_bf_credentials_dm
+                        ma_url_cfg = (await get_config("miniapp_url", "")).strip()
+                        await send_bf_credentials_dm(
+                            active_bot,
+                            dm_bf_uid,
+                            {
+                                "ref_id": o_ref,
+                                "bf_title": bf_title,
+                                "bf_account_code": bf_code,
+                                "warranty_tier": w_tier,
+                                "warranty_label": w_label,
+                                "warranty_expires_at": w_exp_iso,
+                            },
+                            creds_obj,
+                            miniapp_url=ma_url_cfg,
+                        )
+                    except Exception as exc_dm_bf:
+                        print(f"[BF RETRY DM ERR] {o_ref}: {type(exc_dm_bf).__name__}")
+            ops_c = (await get_app_order_chat_id()) if str(o_source).upper() == "MINIAPP" else (await get_order_chat_id())
+            ops_c = ops_c or (await get_ops_chat_id())
+            if ops_c:
+                try:
+                    await active_bot.send_photo(
+                        chat_id=ops_c,
+                        photo=io.BytesIO(v_bytes),
+                        caption=(
+                            f"🍎 <b>Blox Fruits Sold (Retry):</b> <code>{html.escape(o_ref)}</code>\n"
+                            f"• {html.escape(bf_title)}\n"
+                            f"• Sale: <code>{sale_p:,} Ks</code> | Profit: <b>{sale_p - cost_p:,} Ks</b>\n"
+                            f"• Warranty: {html.escape(w_label)}"
+                        ),
+                        parse_mode="HTML",
+                    )
+                except Exception:
+                    pass
+        try:
+            from miniapp_api import invalidate_bf_catalog_cache
+            invalidate_bf_catalog_cache(bf_aid)
+        except Exception:
+            pass
+        return True, f"Purchased BF-{bf_aid} ({o_ref})"
+    except Exception as exc_bf:
+        err_txt = exc_bf.friendly_message() if isinstance(exc_bf, BShopAPIError) else str(exc_bf)
+        async with open_db() as db_bf:
+            await db_bf.execute(
+                "UPDATE orders SET supplier_error = ? WHERE ref_id = ?",
+                (err_txt[:300], o_ref),
+            )
+            await db_bf.commit()
+        return False, err_txt
 
 
 async def render_stock_summary() -> str:

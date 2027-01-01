@@ -249,6 +249,7 @@ from orders_crm import (
     parse_quick_forward_code,
     pause_order_timer_by_ref,
     refund_failed_bf_checkout_to_wallet,
+    retry_failed_bf_order,
     reject_miniapp_checkout,
     reject_wallet_topup,
     render_admin_settings,
@@ -2144,6 +2145,29 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         else:
             try:
                 await query.answer(str(rf_res.get("error") or "Already refunded"), show_alert=True)
+            except Exception:
+                pass
+        return
+
+    if data.startswith("ma_bf_retry_buy:"):
+        if not user_is_admin:
+            try:
+                await query.answer("Admin only.", show_alert=True)
+            except Exception:
+                pass
+            return
+        ref_id = data.split(":", 1)[1].strip().upper()
+        ok_rt, msg_rt = await retry_failed_bf_order(context.bot, ref_id, actor_id=user_id)
+        try:
+            await query.answer(msg_rt[:190], show_alert=not ok_rt)
+        except Exception:
+            pass
+        if ok_rt:
+            try:
+                await query.edit_message_text(
+                    f"✅ <b>Blox Fruits Retry Succeeded</b>\n• {html.escape(msg_rt)}",
+                    parse_mode="HTML",
+                )
             except Exception:
                 pass
         return

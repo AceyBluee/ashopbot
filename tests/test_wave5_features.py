@@ -358,6 +358,57 @@ class Wave5FeaturesTests(unittest.TestCase):
         self.assertIn("500 R$ Gift Card", summary)
         self.assertIn("1,000 R$ Gift Card", summary)
 
+    def test_bf_refund_clears_on_hold_and_logs_partner_debt(self) -> None:
+        async def _seed_and_refund():
+            async with config_db.open_db() as db:
+                await config_db.ensure_customer_row(db, 999002, "bf_buyer", "BF Buyer")
+                await db.execute("INSERT OR REPLACE INTO bot_config (key, value) VALUES ('partner_balance_mmk', '10000')")
+                await db.execute("INSERT OR REPLACE INTO bot_config (key, value) VALUES ('toggle_partner_ledger', '1')")
+                await db.execute(
+                    """
+                    INSERT INTO miniapp_checkouts (
+                        checkout_id, tg_user_id, tg_username, tg_full_name, items_json,
+                        quoted_total_mmk, wallet_used_mmk, paid_to, status, expires_at, created_at, updated_at
+                    ) VALUES ('CHK-BF-RF1', 999002, 'bf_buyer', 'BF Buyer', '[]', 11550, 0, 'FRIEND', 'APPROVED', '2027-01-02T00:00:00+06:30', '2027-01-01T09:00:00+06:30', '2027-01-01T09:00:00+06:30')
+                    """
+                )
+                await db.execute(
+                    """
+                    INSERT INTO orders (
+                        ref_id, customer, roblox_user, robux_amount, sale_price, cost_price,
+                        start_time, status, method, paid_to, settled, customer_chat_id,
+                        checkout_id, supplier, supplier_status, bf_account_id, source
+                    ) VALUES ('#ORD-BF-RF1', 'bf_buyer', 'BF-211', 0, 11550, 8925,
+                              '2027-01-01T09:05:00+06:30', 'ON_HOLD', 'BLOXFRUIT', 'FRIEND', 1, 999002,
+                              'CHK-BF-RF1', 'BSHOP', 'bf_failed', 211, 'MINIAPP')
+                    """
+                )
+                await db.commit()
+            res = await orders_crm.refund_failed_bf_checkout_to_wallet(None, "CHK-BF-RF1", actor_id=1)
+            async with config_db.open_db() as db:
+                o_row = await (await db.execute("SELECT status, supplier_status FROM orders WHERE ref_id = '#ORD-BF-RF1'")).fetchone()
+                c_row = await (await db.execute("SELECT wallet_balance_mmk FROM customers WHERE tg_user_id = 999002")).fetchone()
+                p_row = await (await db.execute("SELECT value FROM bot_config WHERE key = 'partner_balance_mmk'")).fetchone()
+                n_row = await (await db.execute("SELECT COUNT(*) FROM user_notifications WHERE tg_user_id = 999002 AND kind = 'ORDER_REFUNDED'")).fetchone()
+            return res, o_row, c_row, p_row, n_row
+
+        res, o_row, c_row, p_row, n_row = asyncio.run(_seed_and_refund())
+        self.assertTrue(res.get("ok"), res)
+        self.assertEqual(res.get("refunded_mmk"), 11550)
+        self.assertEqual(tuple(o_row), ("CANCELLED", "bf_refunded"))
+        self.assertEqual(int(c_row[0]), 11550)
+        self.assertEqual(int(p_row[0]), 21550)
+        self.assertEqual(int(n_row[0]), 1)
+
+    def test_no_undefined_nameerrors_in_web_auth_and_orders_crm(self) -> None:
+        with open(os.path.join(os.path.dirname(orders_crm.__file__), "orders_crm.py"), encoding="utf-8") as fh:
+            oc_src = fh.read()
+        self.assertNotIn("MINIAPP_URL", oc_src)
+        with open(os.path.join(os.path.dirname(orders_crm.__file__), "web_auth.py"), encoding="utf-8") as fh:
+            wa_src = fh.read()
+        link_fn = wa_src.split("async def link_telegram_to_web_account", 1)[1].split("async def logout_web", 1)[0]
+        self.assertNotIn("ev_type", link_fn)
+
 
 if __name__ == "__main__":
     unittest.main()

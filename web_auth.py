@@ -1149,8 +1149,6 @@ async def link_telegram_to_web_account(
         except Exception:
             await db.rollback()
             raise
-    if ev_type == "register":
-        asyncio.create_task(notify_new_user_signup(target_uid, name, "Google", norm_email))
     return {"ok": True, "user": user_out}
 
 

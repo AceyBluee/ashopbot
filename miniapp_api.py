@@ -133,6 +133,8 @@ from orders_crm import (
     complete_giftcard_order_by_ref,
     complete_order_by_ref,
     pause_order_timer_by_ref,
+    refund_failed_bf_checkout_to_wallet,
+    retry_failed_bf_order,
     reject_miniapp_checkout,
     reject_wallet_topup,
     request_checkout_reupload,
@@ -7799,7 +7801,8 @@ async def admin_panel_overview(
                 """
                 SELECT ref_id, customer, roblox_user, robux_amount, sale_price,
                        status, method, source, start_time, COALESCE(supplier_status, ''),
-                       COALESCE(item_label, ''), COALESCE(bonus_robux, 0), COALESCE(promo_tag, '')
+                       COALESCE(item_label, ''), COALESCE(bonus_robux, 0), COALESCE(promo_tag, ''),
+                       COALESCE(checkout_id, ''), COALESCE(supplier_error, '')
                 FROM orders
                 WHERE status IN ('PENDING', 'PARTIAL', 'ON_HOLD')
                 ORDER BY start_time DESC LIMIT 40
@@ -7821,6 +7824,8 @@ async def admin_panel_overview(
                 "item_label": r[10] or "",
                 "bonus_robux": int(r[11] or 0),
                 "is_preorder": ("PREORDER" in str(r[12] or "").upper()) or ("[PRE-ORDER]" in str(r[10] or "").upper()),
+                "checkout_id": r[13] or "",
+                "supplier_error": r[14] or "",
             }
             for r in ord_rows
         ]
@@ -7897,6 +7902,21 @@ async def admin_order_action(
             raise HTTPException(status_code=400, detail="Gift card PIN code is required")
         ok, msg, _ = await complete_giftcard_order_by_ref(bot, clean_ref, body.giftcard_code.strip(), triggered_by=actor_name)
         return {"ok": bool(ok), "message": msg}
+    if act == "bf_retry":
+        ok, msg = await retry_failed_bf_order(bot, clean_ref, actor_id=uid)
+        return {"ok": bool(ok), "message": msg}
+    if act == "bf_refund":
+        async with open_db() as db:
+            c_row = await (
+                await db.execute("SELECT COALESCE(checkout_id, '') FROM orders WHERE UPPER(ref_id) = UPPER(?) LIMIT 1", (clean_ref,))
+            ).fetchone()
+        cid = str((c_row[0] if c_row else "") or "").strip().upper()
+        if not cid:
+            return {"ok": False, "message": "Missing checkout ID for refund"}
+        res = await refund_failed_bf_checkout_to_wallet(bot, cid, actor_id=uid)
+        if res.get("ok"):
+            return {"ok": True, "message": f"Refunded +{int(res.get('refunded_mmk', 0)):,} Ks to Wallet ({cid})"}
+        return {"ok": False, "message": str(res.get("error") or "Refund failed")}
     raise HTTPException(status_code=400, detail="Unsupported order action")
 
 
