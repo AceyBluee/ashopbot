@@ -145,7 +145,7 @@ class TestKpayDebtAudit(unittest.TestCase):
             self.assertTrue(ok)
             async with config_db.open_db() as db:
                 row = await (await db.execute("SELECT robux_amount, sale_price, cost_price, profit FROM orders WHERE ref_id='#ORD-REF-1'")).fetchone()
-            self.assertEqual(row, (350, 22400, 24250, -1850))
+            self.assertEqual(row, (350, 22400, 16975, 5425))
             self.assertEqual(row[1] - row[2], row[3])
 
             # Edit sale & collector -> verify profit invariant AND debt_ledger ORDER_EDIT sync

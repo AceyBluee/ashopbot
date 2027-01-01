@@ -2684,7 +2684,10 @@ async def send_customer_partial_message(
         f"\n"
         f" Ref: <code>{safe_ref}</code>\n"
         f"<tg-emoji emoji-id='5958332478186851994'>✅</tg-emoji> Completed: <b>{delivered_amount:,} R$ / {total_amount:,} R$</b>\n"
-        f"<tg-emoji emoji-id='5444856076954520455'>🧾</tg-emoji> Remainder: <b>{rem_amount:,} R$</b>\n"
+        f"<tg-emoji emoji-id='5444856076954520455'>🧾</tg-emoji> Remainder: <b>{rem_amount:,} R$</b>\n\n"
+        f"<i>Roblox Plus မှာ ၁ ရက်လျှင် 500 R$ / ၁ လလျှင် 1,000 R$ ကန့်သတ်ချက်ရှိပါသည်။ "
+        f"Limit ပြန်ပွင့်သည်နှင့် ကျန် Robux ကို ဆက်လက်ပို့ဆောင်ပေးပါမည်။ "
+        f"App အော်ဒါဖြစ်ပါက အော်ဒါထဲဝင်၍ ကျန်ရှိသော ပမာဏကို AShop Wallet သို့ ပြန်အမ်းရန် ပယ်ဖျက်နိုင်ပါသည်။</i>"
     )
 
     try:
@@ -2711,11 +2714,71 @@ async def close_partial_order_with_refund(
     refund_mmk_override: int | None = None,
     target_chat_id: int | None = None,
     target_bconn_id: str | None = None,
+    credit_to_wallet: bool = False,
+    cancel_bshop_first: bool = True,
+    actor_id: int = 0,
+    reason: str = "",
 ) -> tuple[bool, str]:
     """
     Closes a PARTIAL (or PENDING) order when the customer wants a refund for the remaining Robux.
-    Leaves sale_price, cost_price, paid_to, and Partner Debt untouched.
+    Optionally cancels any active BShop waiting order FIRST (prevents double-delivery) and
+    atomically credits the refund amount to the buyer's AShop Wallet (idempotent ledger ref).
+    Leaves Partner Debt untouched.
     """
+    # Step 1: Pre-check and cancel active BShop supplier order BEFORE DB write lock
+    bshop_cancelled_note = ""
+    if cancel_bshop_first and is_bshop_configured(require_secret=True):
+        pre_sup_no = ""
+        pre_sup_status = ""
+        pre_ref = ""
+        async with open_db() as db_pre:
+            if ref_id:
+                clean_pre = ref_id.strip()
+                if not clean_pre.startswith("#"):
+                    clean_pre = f"#{clean_pre}"
+                pre_row = await (await db_pre.execute(
+                    "SELECT ref_id, COALESCE(supplier, ''), COALESCE(supplier_order_number, ''), COALESCE(supplier_status, ''), status "
+                    "FROM orders WHERE UPPER(ref_id) = UPPER(?) OR UPPER(ref_id) = UPPER(?) LIMIT 1",
+                    (clean_pre, ref_id.strip()),
+                )).fetchone()
+            elif target_chat_id:
+                pre_row = await (await db_pre.execute(
+                    "SELECT ref_id, COALESCE(supplier, ''), COALESCE(supplier_order_number, ''), COALESCE(supplier_status, ''), status "
+                    "FROM orders WHERE customer_chat_id = ? AND status IN ('PARTIAL', 'PENDING') ORDER BY start_time DESC LIMIT 1",
+                    (target_chat_id,),
+                )).fetchone()
+            else:
+                pre_row = await (await db_pre.execute(
+                    "SELECT ref_id, COALESCE(supplier, ''), COALESCE(supplier_order_number, ''), COALESCE(supplier_status, ''), status "
+                    "FROM orders WHERE status = 'PARTIAL' ORDER BY start_time DESC LIMIT 1"
+                )).fetchone()
+            if pre_row and str(pre_row[4] or "").upper() != "COMPLETED":
+                pre_ref = str(pre_row[0] or "")
+                pre_sup = str(pre_row[1] or "").upper().strip()
+                pre_sup_no = str(pre_row[2] or "").strip() if pre_sup == "BSHOP" else ""
+                pre_sup_status = str(pre_row[3] or "").lower().strip()
+
+        if pre_sup_no and pre_sup_status not in ("completed", "cancelled", "canceled", "refunded"):
+            try:
+                await bshop_cancel_order(pre_sup_no)
+                bshop_cancelled_note = (reason or "Cancelled & refunded remainder")[:280]
+            except BShopAPIError as e_bc:
+                ec = str(e_bc.error_code or "").upper()
+                if ec == "PLUS_BEING_SENT":
+                    return False, (
+                        f"⏳ BShop staff is actively sending <code>{html.escape(pre_ref or pre_sup_no)}</code> right now "
+                        "(<code>PLUS_BEING_SENT</code>). Cannot cancel to prevent double-delivery."
+                    )
+                if ec in ("ORDER_ALREADY_COMPLETED", "ALREADY_COMPLETED"):
+                    return False, f"ℹ️ BShop already completed <code>{html.escape(pre_sup_no)}</code>. Sync the order instead of refunding."
+                if ec in ("ORDER_ALREADY_CANCELLED", "ORDER_ALREADY_CANCELED", "ALREADY_CANCELLED", "ORDER_NOT_FOUND"):
+                    bshop_cancelled_note = (reason or f"Supplier already {ec.lower()}")[:280]
+                else:
+                    return False, f"❌ Could not cancel BShop order <code>{html.escape(pre_sup_no)}</code> ({html.escape(ec)}): {html.escape(e_bc.friendly_message())}"
+            except Exception as e_bc:
+                return False, f"❌ Failed to reach BShop before cancelling <code>{html.escape(pre_sup_no)}</code>: {html.escape(str(e_bc)[:180])}"
+
+    new_wallet_bal: int | None = None
     async with open_db() as db:
         await db.execute("BEGIN IMMEDIATE")
         try:
@@ -2724,21 +2787,21 @@ async def close_partial_order_with_refund(
                 if not clean_ref.startswith("#"):
                     clean_ref = f"#{clean_ref}"
                 cur = await db.execute(
-                    "SELECT ref_id, customer, roblox_user, robux_amount, sale_price, cost_price, start_time, duration_seconds, status, COALESCE(method, 'PLUS'), customer_chat_id, customer_bconn_id, COALESCE(delivered_robux, 0), first_done_time, COALESCE(paused_seconds, 0), paused_at, COALESCE(item_label, '') "
+                    "SELECT ref_id, customer, roblox_user, robux_amount, sale_price, cost_price, start_time, duration_seconds, status, COALESCE(method, 'PLUS'), customer_chat_id, customer_bconn_id, COALESCE(delivered_robux, 0), first_done_time, COALESCE(paused_seconds, 0), paused_at, COALESCE(item_label, ''), COALESCE(bonus_robux, 0), COALESCE(source, 'TELEGRAM') "
                     "FROM orders WHERE UPPER(ref_id) = UPPER(?) OR UPPER(ref_id) = UPPER(?)",
                     (clean_ref, ref_id.strip())
                 )
                 order = await cur.fetchone()
             elif target_chat_id:
                 cur = await db.execute(
-                    "SELECT ref_id, customer, roblox_user, robux_amount, sale_price, cost_price, start_time, duration_seconds, status, COALESCE(method, 'PLUS'), customer_chat_id, customer_bconn_id, COALESCE(delivered_robux, 0), first_done_time, COALESCE(paused_seconds, 0), paused_at, COALESCE(item_label, '') "
+                    "SELECT ref_id, customer, roblox_user, robux_amount, sale_price, cost_price, start_time, duration_seconds, status, COALESCE(method, 'PLUS'), customer_chat_id, customer_bconn_id, COALESCE(delivered_robux, 0), first_done_time, COALESCE(paused_seconds, 0), paused_at, COALESCE(item_label, ''), COALESCE(bonus_robux, 0), COALESCE(source, 'TELEGRAM') "
                     "FROM orders WHERE customer_chat_id = ? AND status IN ('PARTIAL', 'PENDING') ORDER BY start_time DESC LIMIT 1",
                     (target_chat_id,)
                 )
                 order = await cur.fetchone()
             else:
                 cur = await db.execute(
-                    "SELECT ref_id, customer, roblox_user, robux_amount, sale_price, cost_price, start_time, duration_seconds, status, COALESCE(method, 'PLUS'), customer_chat_id, customer_bconn_id, COALESCE(delivered_robux, 0), first_done_time, COALESCE(paused_seconds, 0), paused_at, COALESCE(item_label, '') "
+                    "SELECT ref_id, customer, roblox_user, robux_amount, sale_price, cost_price, start_time, duration_seconds, status, COALESCE(method, 'PLUS'), customer_chat_id, customer_bconn_id, COALESCE(delivered_robux, 0), first_done_time, COALESCE(paused_seconds, 0), paused_at, COALESCE(item_label, ''), COALESCE(bonus_robux, 0), COALESCE(source, 'TELEGRAM') "
                     "FROM orders WHERE status = 'PARTIAL' ORDER BY start_time DESC LIMIT 1"
                 )
                 order = await cur.fetchone()
@@ -2750,7 +2813,7 @@ async def close_partial_order_with_refund(
             (
                 o_ref, o_cust, o_rblx, orig_rbx, orig_sale, orig_cost,
                 st_time, dur_sec, o_status, o_method, db_chat_id, db_bconn_id,
-                deliv_rbx, first_done_iso, p_secs, p_at, o_item_lbl
+                deliv_rbx, first_done_iso, p_secs, p_at, o_item_lbl, o_bonus_rbx, o_source
             ) = order
 
             if o_status == "COMPLETED":
@@ -2766,11 +2829,21 @@ async def close_partial_order_with_refund(
             if refund_mmk_override is not None:
                 refund_mmk = max(0, int(refund_mmk_override))
             else:
-                kept_sale_est = int(round(orig_sale * (delivered / orig_rbx))) if orig_rbx > 0 else 0
-                refund_mmk = max(0, int(orig_sale) - kept_sale_est)
+                paid_base = max(0, int(orig_rbx) - int(o_bonus_rbx or 0))
+                if paid_base > 0 and delivered < paid_base:
+                    unfulfilled_paid = paid_base - delivered
+                    refund_mmk = int(round(int(orig_sale) * (unfulfilled_paid / float(paid_base))))
+                else:
+                    kept_sale_est = int(round(orig_sale * (delivered / orig_rbx))) if orig_rbx > 0 else 0
+                    refund_mmk = max(0, int(orig_sale) - kept_sale_est)
 
             kept_sale = max(0, int(orig_sale) - refund_mmk)
-            adj_profit = kept_sale - int(orig_cost)
+            adj_cost = (
+                int(round(int(orig_cost) * (delivered / float(orig_rbx))))
+                if (int(orig_rbx or 0) > 0 and delivered < int(orig_rbx))
+                else int(orig_cost)
+            )
+            adj_profit = kept_sale - adj_cost
 
             now_dt = now_mmt()
             if dur_sec is not None:
@@ -2780,26 +2853,53 @@ async def close_partial_order_with_refund(
 
             upd = await db.execute('''
                 UPDATE orders
-                SET robux_amount = ?, delivered_robux = ?, sale_price = ?, profit = ?,
+                SET robux_amount = ?, delivered_robux = ?, sale_price = ?, cost_price = ?, profit = ?,
                     end_time = ?, duration_seconds = ?, first_done_time = COALESCE(first_done_time, ?),
-                    paused_at = NULL, status = 'COMPLETED'
+                    paused_at = NULL, status = 'COMPLETED',
+                    supplier_status = CASE WHEN ? != '' THEN 'cancelled' ELSE supplier_status END,
+                    supplier_error = CASE WHEN ? != '' THEN ? ELSE supplier_error END
                 WHERE ref_id = ? AND status IN ('PARTIAL', 'PENDING', 'ON_HOLD')
-            ''', (delivered, delivered, kept_sale, adj_profit, now_dt.isoformat(), final_dur, first_done_iso or now_dt.isoformat(), o_ref))
+            ''', (
+                delivered, delivered, kept_sale, adj_cost, adj_profit,
+                now_dt.isoformat(), final_dur, first_done_iso or now_dt.isoformat(),
+                bshop_cancelled_note, bshop_cancelled_note, bshop_cancelled_note,
+                o_ref,
+            ))
             if upd.rowcount != 1:
                 await db.rollback()
                 return False, f"❌ Order <code>{html.escape(o_ref)}</code> status already changed."
+
+            # Atomic idempotent wallet refund credit when requested
+            if credit_to_wallet and refund_mmk > 0 and db_chat_id and int(db_chat_id) > 0:
+                w_note = (reason or f"Partial order {o_ref} remainder ({rem_rbx:,} R$) refund")[:180]
+                new_wallet_bal = await credit_wallet_mmk(
+                    db, int(db_chat_id), refund_mmk, "PARTIAL_ORDER_REFUND",
+                    ref_id=o_ref, note=w_note, reverse_spent=True,
+                )
+
             # Auto-restock undelivered remainder when finite stock is configured
             o_bucket = resolve_stock_bucket(o_method, item_label=o_item_lbl, robux_amount=int(orig_rbx or 0))
             restock_units = normalize_stock_units(o_bucket, rem_rbx)
             if restock_units > 0:
                 await adjust_method_stock_qty(db, o_bucket, +restock_units)
+
             if db_chat_id and int(db_chat_id) > 0:
+                if credit_to_wallet and refund_mmk > 0:
+                    bal_suffix_en = f" New balance: {new_wallet_bal:,} Ks." if new_wallet_bal is not None else ""
+                    bal_suffix_mm = f" လက်ကျန်: {new_wallet_bal:,} Ks။" if new_wallet_bal is not None else ""
+                    en_msg = f"Delivered {delivered:,} R$. Remaining {rem_rbx:,} R$ ({refund_mmk:,} Ks) added to your AShop Wallet.{bal_suffix_en}"
+                    mm_msg = f"{delivered:,} R$ ပို့ပြီး။ ကျန် {rem_rbx:,} R$ အတွက် {refund_mmk:,} Ks ကို AShop Wallet ထဲသို့ ပြန်အမ်းပြီးပါပြီ။{bal_suffix_mm}"
+                elif credit_to_wallet and refund_mmk == 0:
+                    en_msg = f"Order closed cleanly at {delivered:,} R$ delivered (remaining {rem_rbx:,} R$ settled)."
+                    mm_msg = f"{delivered:,} R$ ပို့ဆောင်ပြီးဖြင့် အော်ဒါကို ပိတ်သိမ်းပေးလိုက်ပါပြီ။"
+                else:
+                    en_msg = f"Delivered {delivered:,} R$. Remaining {rem_rbx:,} R$ ({refund_mmk:,} Ks) refunded."
+                    mm_msg = f"{delivered:,} R$ ပို့ပြီး။ ကျန် {rem_rbx:,} R$ ({refund_mmk:,} Ks) ပြန်အမ်းပြီး။"
                 await add_user_notification(
                     int(db_chat_id), "ORDER_PARTIAL", o_ref,
-                    f"Order Closed & Refunded ({o_ref})",
-                    f"အော်ဒါ ပိတ်သိမ်းပြီး ငွေပြန်အမ်းပြီး ({o_ref})",
-                    f"Delivered {delivered:,} R$. Remaining {rem_rbx:,} R$ ({refund_mmk:,} Ks) refunded.",
-                    f"{delivered:,} R$ ပို့ပြီး။ ကျန် {rem_rbx:,} R$ ({refund_mmk:,} Ks) ပြန်အမ်းပြီး။",
+                    f"Order Closed & Refunded ({o_ref})" if refund_mmk > 0 else f"Order Closed ({o_ref})",
+                    f"အော်ဒါ ပိတ်သိမ်းပြီး ငွေပြန်အမ်းပြီး ({o_ref})" if refund_mmk > 0 else f"အော်ဒါ ပိတ်သိမ်းပြီး ({o_ref})",
+                    en_msg, mm_msg,
                     deep_link_type="order", deep_link_id=o_ref, db=db,
                 )
             await db.commit()
@@ -2807,6 +2907,20 @@ async def close_partial_order_with_refund(
             await db.rollback()
             raise
     invalidate_config_cache()
+    try:
+        await log_app_event(
+            "partial_order_closed", tg_user_id=int(db_chat_id or 0), ref_id=o_ref,
+            detail={
+                "delivered": delivered,
+                "remaining": rem_rbx,
+                "refund_mmk": refund_mmk,
+                "credit_to_wallet": bool(credit_to_wallet),
+                "actor_id": int(actor_id or 0),
+                "reason": (reason or "")[:160],
+            },
+        )
+    except Exception:
+        pass
 
     dest_chat_id = target_chat_id or db_chat_id
     dest_bconn_id = target_bconn_id or db_bconn_id
@@ -2825,13 +2939,30 @@ async def close_partial_order_with_refund(
     if dest_chat_id:
         dm_dest = await resolve_telegram_dm_chat_id(int(dest_chat_id))
         if is_telegram_uid(dm_dest):
-            customer_refund_msg = (
-                f"💸 <b>Order Closed &amp; Remainder Refunded</b>\n\n"
-                f"• Ref: <code>{html.escape(o_ref)}</code>\n"
-                f"• ပို့ပြီး Robux: <b>{delivered:,} R$</b>\n"
-                f"• ပြန်အမ်းငွေ (Refund): <b>{rem_rbx:,} R$ ({refund_mmk:,} MMK)</b>\n\n"
-                "ကျန်ရှိသော Robux အတွက် ငွေပြန်လွှဲပေးပြီး Order ကို ပိတ်သိမ်းပေးလိုက်ပါပြီဗျ 🙏"
-            )
+            if credit_to_wallet and refund_mmk > 0:
+                bal_ln = f"\n• New Wallet Balance: <b>{new_wallet_bal:,} MMK</b>" if new_wallet_bal is not None else ""
+                customer_refund_msg = (
+                    f"💸 <b>Order Closed &amp; Refunded to AShop Wallet</b>\n\n"
+                    f"• Ref: <code>{html.escape(o_ref)}</code>\n"
+                    f"• ပို့ပြီး Robux: <b>{delivered:,} R$</b>\n"
+                    f"• Wallet သို့ ပြန်အမ်းငွေ: <b>+{refund_mmk:,} MMK</b> ({rem_rbx:,} R$){bal_ln}\n\n"
+                    "ကျန်ရှိသော Robux အတွက် AShop Wallet ထဲသို့ ငွေထည့်ပေးပြီး Order ကို ပိတ်သိမ်းပေးလိုက်ပါပြီဗျ 🙏"
+                )
+            elif credit_to_wallet and refund_mmk == 0:
+                customer_refund_msg = (
+                    f"✅ <b>Order Closed</b>\n\n"
+                    f"• Ref: <code>{html.escape(o_ref)}</code>\n"
+                    f"• ပို့ပြီး Robux: <b>{delivered:,} R$</b>\n\n"
+                    "အော်ဒါကို ပိတ်သိမ်းပေးလိုက်ပါပြီဗျ 🙏"
+                )
+            else:
+                customer_refund_msg = (
+                    f"💸 <b>Order Closed &amp; Remainder Refunded</b>\n\n"
+                    f"• Ref: <code>{html.escape(o_ref)}</code>\n"
+                    f"• ပို့ပြီး Robux: <b>{delivered:,} R$</b>\n"
+                    f"• ပြန်အမ်းငွေ (Refund): <b>{rem_rbx:,} R$ ({refund_mmk:,} MMK)</b>\n\n"
+                    "ကျန်ရှိသော Robux အတွက် ငွေပြန်လွှဲပေးပြီး Order ကို ပိတ်သိမ်းပေးလိုက်ပါပြီဗျ 🙏"
+                )
             try:
                 send_kw = {
                     "chat_id": dm_dest,
@@ -2844,12 +2975,18 @@ async def close_partial_order_with_refund(
             except Exception as e:
                 print(f"[REFUND DM SEND ERR] {e}")
 
+    wallet_line = (
+        f"\n• Credited to AShop Wallet: <b>+{refund_mmk:,} MMK</b>"
+        + (f" (bal: {new_wallet_bal:,} Ks)" if new_wallet_bal is not None else "")
+        if credit_to_wallet
+        else ""
+    )
     summary = (
         f"✅ <b>Partial Order Closed with Refund</b>\n\n"
         f"• Ref: <code>{html.escape(o_ref or '')}</code> (@{html.escape(o_cust or '')})\n"
         f"• Final Delivered: <b>{delivered:,} R$</b> (of {orig_rbx:,} R$)\n"
-        f"• Refunded Remainder: <b>{rem_rbx:,} R$</b> (<code>{refund_mmk:,} MMK</code>)\n"
-        f"• Adjusted Store Profit: <code>{adj_profit:,} MMK</code>\n"
+        f"• Refunded Remainder: <b>{rem_rbx:,} R$</b> (<code>{refund_mmk:,} MMK</code>){wallet_line}\n"
+        f"• Adjusted Cost: <code>{adj_cost:,} MMK</code> | Profit: <code>{adj_profit:,} MMK</code>\n"
         f"<i>(Partner debt unchanged)</i>"
     )
     return True, summary
@@ -5387,6 +5524,16 @@ async def complete_order_by_ref(
                 if upd_p.rowcount != 1:
                     await db.rollback()
                     return False, "❌ Order was already updated concurrently.", None
+                p_uid_notif = int(order[14] or fallback_chat_id or 0)
+                if p_uid_notif > 0:
+                    await add_user_notification(
+                        p_uid_notif, "ORDER_PARTIAL", ref_id,
+                        f"Partial Delivery ({ref_id})",
+                        f"တစ်စိတ်တစ်ပိုင်း ပို့ဆောင်ပြီး ({ref_id})",
+                        f"{new_delivered:,} / {total_robux:,} R$ delivered to @{order[2]}. {rem_after:,} R$ remaining (Roblox Plus 500/day or 1,000/month limit). Open the order for options.",
+                        f"@{order[2]} သို့ {new_delivered:,} / {total_robux:,} R$ ပို့ပြီးပါပြီ။ {rem_after:,} R$ ကျန်နေပါသည် (Roblox Plus limit ကြောင့်)။ အသေးစိတ်ကြည့်ရန် နှိပ်ပါ။",
+                        deep_link_type="order", deep_link_id=ref_id, db=db,
+                    )
                 await db.commit()
                 is_partial_done = True
             else:
@@ -6922,7 +7069,8 @@ async def complete_giftcard_order_by_ref(
                        COALESCE(paid_to, 'ME'), COALESCE(settled, 1), customer_chat_id,
                        customer_bconn_id, kpay_txn_id, COALESCE(delivered_robux, 0),
                        first_done_time, COALESCE(own_stock, 0), COALESCE(source, 'TELEGRAM'),
-                       COALESCE(exclude_timer, 0), COALESCE(paused_seconds, 0), paused_at
+                       COALESCE(exclude_timer, 0), COALESCE(paused_seconds, 0), paused_at,
+                       COALESCE(item_label, '')
                 FROM orders
                 WHERE UPPER(ref_id) = UPPER(?) OR UPPER(ref_id) = UPPER(?)
                 LIMIT 1
@@ -6941,7 +7089,7 @@ async def complete_giftcard_order_by_ref(
                 paid_to, cur_settled, cust_chat_id,
                 cust_bconn_id, kpay_txn_id, cur_delivered,
                 first_done_time, order_own_stock, order_source,
-                is_timer_excluded, p_secs, p_at,
+                is_timer_excluded, p_secs, p_at, order_item_lbl,
             ) = order
 
             if str(order_method or "").upper().strip() != "GIFTCARD":
@@ -6955,11 +7103,13 @@ async def complete_giftcard_order_by_ref(
                 await db.rollback()
                 return False, f"❌ Order <code>{html.escape(ref_id)}</code> is already completed.", None
 
-            expected_qty = max(1, get_giftcard_robux_equiv(robux_amount) // 1000)
+            o_bucket = resolve_stock_bucket("GIFTCARD", item_label=order_item_lbl, robux_amount=int(robux_amount or 0))
+            expected_qty = max(1, normalize_stock_units(o_bucket, int(robux_amount or 0)))
+            gc_denom_lbl = "500 R$" if o_bucket == "GIFTCARD_500" else "1,000 R$"
             if len(codes_list) != expected_qty:
                 await db.rollback()
                 return False, (
-                    f"⚠️ This order expects <b>{expected_qty}x</b> $10 Gift Card code(s), "
+                    f"⚠️ This order expects <b>{expected_qty}x</b> {gc_denom_lbl} Gift Card code(s), "
                     f"but you sent <b>{len(codes_list)}</b>.\n"
                     f"Send all {expected_qty} code(s) separated by space/comma/newline:\n"
                     f"<code>/done {html.escape(ref_id)} CODE1 CODE2</code>"
@@ -11323,6 +11473,8 @@ async def approve_miniapp_checkout(
                     amt = (raw_amt * per_card) if (0 < raw_amt <= 20) else raw_amt
                 elif method == "BF_GAMEPASS":
                     amt = int(it.get("gp_robux") or 0) or raw_amt
+                elif method == "BLOXFRUIT":
+                    amt = 0
                 else:
                     amt = raw_amt
                     # +5% First App Order Robux Bonus (PLUS ONLY, atomic anti-account-switching guard)
@@ -11359,6 +11511,8 @@ async def approve_miniapp_checkout(
                     item_lbl = str(it.get("item_label") or it.get("title_en") or "").strip()
                 elif method == "GIFTCARD":
                     item_lbl = str(it.get("item_label") or format_giftcard_item_label(amt, short=False)).strip()
+                elif method == "BLOXFRUIT":
+                    item_lbl = str(it.get("bf_title") or it.get("title_en") or "").strip()
                 else:
                     item_lbl = ""
                 if it.get("is_preorder"):

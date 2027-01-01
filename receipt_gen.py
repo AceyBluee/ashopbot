@@ -1113,17 +1113,19 @@ def _render_receipt_sync(
 
         f_cap = _get_font("Outfit-SemiBold.ttf", 21)
         if not is_giftcard and bonus_val > 0:
-            cap_txt = f"INCL. +{bonus_val:,} R$ BONUS"
+            is_partial_st = str(status or "").upper().strip() == "PARTIAL"
+            cap_txt = f"SENT SO FAR · ORDER +{bonus_val:,} R$" if is_partial_st else f"INCL. +{bonus_val:,} R$ BONUS"
+            cap_fill = (3, 105, 161, 255) if is_partial_st else (21, 128, 61, 255)
             cap_sz = 20
             f_bcap = _get_font("Outfit-Bold.ttf", cap_sz)
             max_cap_w = mid_x - col_x0 - 24
-            while cap_sz > 16:
+            while cap_sz > 15:
                 cw, _ = _text_size(draw, cap_txt, f_bcap)
                 if cw <= max_cap_w:
                     break
                 cap_sz -= 2
                 f_bcap = _get_font("Outfit-Bold.ttf", cap_sz)
-            draw.text((left_cx, box_y1 - 34), cap_txt, font=f_bcap, fill=(21, 128, 61, 255), anchor="mm")
+            draw.text((left_cx, box_y1 - 34), cap_txt, font=f_bcap, fill=cap_fill, anchor="mm")
         else:
             draw.text((left_cx, box_y1 - 34), "QUANTITY", font=f_cap, fill=(71, 85, 105, 255), anchor="mm")
 

@@ -264,7 +264,7 @@ class TestBloxFruitsV1(unittest.IsolatedAsyncioTestCase):
             ord_row = await (await db.execute("SELECT status, supplier_status FROM orders WHERE bf_account_id = 501")).fetchone()
             led_row = await (await db.execute("SELECT tx_type, delta_mmk FROM wallet_ledger WHERE tg_user_id = ? AND tx_type = 'CHECKOUT_BF_FAILED_REFUND'", (self.buyer["id"],))).fetchone()
         self.assertEqual(bal, 60000)
-        self.assertEqual(ord_row, ("ON_HOLD", "bf_failed"))
+        self.assertEqual(ord_row, ("CANCELLED", "bf_refunded"))
         self.assertIsNotNone(led_row)
         self.assertEqual(led_row[1], 22500)
 
