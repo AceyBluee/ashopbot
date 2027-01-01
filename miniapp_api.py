@@ -134,6 +134,7 @@ from orders_crm import (
     close_partial_order_with_refund,
     complete_giftcard_order_by_ref,
     complete_order_by_ref,
+    enable_buyer_partial_refund_by_ref,
     pause_order_timer_by_ref,
     refund_failed_bf_checkout_to_wallet,
     retry_failed_bf_order,
@@ -564,11 +565,13 @@ def _is_bf_account_item(it: CheckoutItemIn) -> bool:
 class AdminCheckoutActionRequest(BaseModel):
     action: str = Field(..., min_length=3, max_length=32)
     reason: str = Field(default="", max_length=300)
+    overpayment_change_mmk: int = Field(default=0, ge=0, le=500_000)
 
 
 class AdminTopupActionRequest(BaseModel):
     action: str = Field(..., min_length=3, max_length=32)
     reason: str = Field(default="", max_length=300)
+    amount_mmk: int | None = Field(default=None, ge=100, le=5_000_000)
 
 
 class CreateCheckoutRequest(BaseModel):
@@ -1634,6 +1637,10 @@ async def miniapp_bootstrap(user: dict[str, Any] | None = Depends(get_optional_t
                 ex_cust = await (await db.execute("SELECT 1 FROM customers WHERE tg_user_id = ? LIMIT 1", (uid,))).fetchone()
                 is_new_tg_cust = ex_cust is None
                 await ensure_customer_row(db, uid, uname, user["full_name"])
+                await db.execute(
+                    "UPDATE customers SET app_first_seen_at = ? WHERE tg_user_id = ? AND COALESCE(app_first_seen_at, '') = ''",
+                    (now_mmt_iso(), uid),
+                )
                 expired_bf_holds = await _expire_user_checkouts(db, uid=uid)
                 await db.commit()
             except Exception:
@@ -1885,6 +1892,7 @@ async def miniapp_bootstrap(user: dict[str, Any] | None = Depends(get_optional_t
         "support_url": support_url,
         "bot_username": bot_uname or "ashopautobot",
         "miniapp_web_url": (os.getenv("WEB_APP_URL", "") or "https://app.ashopmyanmar.com").rstrip("/"),
+        "app_version": (cfg.get("app_version") or "v1.0").strip() or "v1.0",
         "orders_delivered": store_completed,
         "avg_delivery_minutes": avg_delivery_minutes,
         "review_cashback_enabled": rev_cb_enabled,
@@ -4140,7 +4148,8 @@ async def _load_order_access(
                COALESCE(warranty_expires_at, ''), COALESCE(item_label, ''),
                COALESCE(bonus_robux, 0), COALESCE(promo_tag, ''),
                COALESCE(supplier_status, ''), COALESCE(supplier_error, ''),
-               COALESCE(first_done_time, '')
+               COALESCE(first_done_time, ''), COALESCE(supplier, ''),
+               COALESCE(allow_buyer_partial_refund, 0)
         FROM orders WHERE UPPER(ref_id) IN (?, ?) LIMIT 1
         """,
         (candidates[0], candidates[1]),
@@ -4191,7 +4200,56 @@ async def _load_order_access(
         "supplier_status": str(o_row[23] or "") if len(o_row) > 23 else "",
         "supplier_error": str(o_row[24] or "") if len(o_row) > 24 else "",
         "first_done_time": str(o_row[25] or "") if len(o_row) > 25 else "",
+        "supplier": str(o_row[26] or "") if len(o_row) > 26 else "",
+        "allow_buyer_partial_refund": bool(o_row[27]) if len(o_row) > 27 else False,
     }, is_owner
+
+
+def _evaluate_partial_self_refund(rec: dict[str, Any], is_owner: bool) -> dict[str, Any]:
+    """
+    Single source of truth for buyer self-refund eligibility on PARTIAL Plus orders.
+    Allowed when:
+    - Admin explicitly unlocked it (`allow_buyer_partial_refund = 1`), OR
+    - Supplier is BShop and the order hit monthly limit / was cancelled by BShop.
+    Refund amount uses the order's effective sell rate (MMK per paid R$) for remaining Robux.
+    """
+    delivered = int(rec.get("delivered_robux") or 0)
+    total_rbx = int(rec.get("robux_amount") or 0)
+    bonus_rbx = int(rec.get("bonus_robux") or 0)
+    sale_mmk = int(rec.get("total_mmk") or 0)
+    rem_rbx = max(0, total_rbx - delivered)
+    is_partial_plus = (
+        str(rec.get("status") or "").upper() == "PARTIAL"
+        and str(rec.get("method") or "").upper() == "PLUS"
+        and delivered > 0
+        and rem_rbx > 0
+    )
+    sup_up = str(rec.get("supplier") or "").upper().strip()
+    sup_st = str(rec.get("supplier_status") or "").lower().strip()
+    sup_err = str(rec.get("supplier_error") or "").lower().strip()
+    bshop_monthly_hit = (
+        sup_up == "BSHOP"
+        and (
+            "month" in f"{sup_st} {sup_err}"
+            or sup_st in ("cancelled", "canceled", "refunded", "monthly_limit")
+        )
+    )
+    admin_unlocked = bool(rec.get("allow_buyer_partial_refund"))
+    paid_base = max(1, total_rbx - bonus_rbx)
+    unfulfilled_paid = max(0, max(0, total_rbx - bonus_rbx) - delivered)
+    refund_mmk = (
+        min(sale_mmk, max(0, int(round(rem_rbx * (sale_mmk / float(paid_base))))))
+        if (is_partial_plus and sale_mmk > 0 and rem_rbx > 0)
+        else 0
+    )
+    eligible = bool(is_owner and is_partial_plus and (admin_unlocked or bshop_monthly_hit) and refund_mmk > 0)
+    return {
+        "can_cancel_partial_refund": eligible,
+        "partial_refund_mmk": refund_mmk if eligible else 0,
+        "partial_remaining_robux": rem_rbx if is_partial_plus else 0,
+        "partial_bonus_only": bool(is_partial_plus and unfulfilled_paid == 0 and rem_rbx > 0),
+        "partial_monthly_limit_hit": bool(is_partial_plus and (bshop_monthly_hit or admin_unlocked)),
+    }
 
 
 @router.get("/orders/{order_id}")
@@ -4296,24 +4354,7 @@ async def get_miniapp_order_detail(
         legacy_cutoff_iso=legacy_cutoff_iso,
     )
 
-    is_partial_plus = (
-        rec["status"] == "PARTIAL"
-        and rec["method"] == "PLUS"
-        and int(rec.get("delivered_robux") or 0) > 0
-        and int(rec.get("robux_amount") or 0) > int(rec.get("delivered_robux") or 0)
-    )
-    rem_rbx_p = max(0, int(rec.get("robux_amount") or 0) - int(rec.get("delivered_robux") or 0))
-    paid_base_rbx = max(0, int(rec.get("robux_amount") or 0) - int(rec.get("bonus_robux") or 0))
-    unfulfilled_paid_rbx = max(0, paid_base_rbx - int(rec.get("delivered_robux") or 0))
-    partial_refund_mmk = (
-        int(round(int(rec.get("total_mmk") or 0) * (unfulfilled_paid_rbx / float(paid_base_rbx))))
-        if (is_partial_plus and paid_base_rbx > 0 and unfulfilled_paid_rbx > 0)
-        else 0
-    )
-    partial_bonus_only = bool(is_partial_plus and unfulfilled_paid_rbx == 0 and rem_rbx_p > 0)
-    can_cancel_partial_refund = bool(
-        is_owner and is_partial_plus and unfulfilled_paid_rbx > 0 and partial_refund_mmk > 0
-    )
+    part_info = _evaluate_partial_self_refund(rec, is_owner)
 
     return {
         "kind": "ORDER",
@@ -4329,10 +4370,7 @@ async def get_miniapp_order_detail(
         "bf_credentials": bf_creds_out,
         "warranty_label": _WARRANTY_LABELS.get(rec.get("warranty_tier") or "none", "No Warranty"),
         "unread_support_count": unread_cnt,
-        "can_cancel_partial_refund": can_cancel_partial_refund,
-        "partial_refund_mmk": partial_refund_mmk,
-        "partial_remaining_robux": rem_rbx_p,
-        "partial_bonus_only": partial_bonus_only,
+        **part_info,
         **o_perms,
     }
 
@@ -4344,9 +4382,9 @@ async def buyer_cancel_partial_order_refund(
     user: dict[str, Any] = Depends(get_current_tg_user),
 ) -> dict[str, Any]:
     """
-    Lets a buyer who hit Roblox Plus daily/monthly limit cancel the UNFULFILLED PAID remainder
-    of a PARTIAL order and receive an instant pro-rata refund into their AShop Wallet.
-    Bonus-only remainders cannot be self-cashed out (admin handles goodwill credits).
+    Lets a buyer who hit Roblox Plus monthly limit (verified via BShop) or whose order was
+    explicitly unlocked by admin cancel the remaining Robux of a PARTIAL Plus order and
+    receive an instant AShop Wallet refund at the order's effective sell rate.
     """
     verify_csrf_origin(request, allow_missing=True)
     uid = int(user["id"])
@@ -4361,21 +4399,17 @@ async def buyer_cancel_partial_order_refund(
     if rec["status"] != "PARTIAL" or rec["method"] != "PLUS":
         raise HTTPException(status_code=409, detail="Only partially delivered Plus orders can be cancelled for a remainder refund")
 
-    delivered = int(rec.get("delivered_robux") or 0)
-    total_rbx = int(rec.get("robux_amount") or 0)
-    bonus_rbx = int(rec.get("bonus_robux") or 0)
-    rem_rbx = max(0, total_rbx - delivered)
-    paid_base = max(0, total_rbx - bonus_rbx)
-    unfulfilled_paid = max(0, paid_base - delivered)
-    if delivered <= 0 or rem_rbx <= 0 or paid_base <= 0 or unfulfilled_paid <= 0:
+    part_info = _evaluate_partial_self_refund(rec, is_owner)
+    if not part_info["can_cancel_partial_refund"]:
         raise HTTPException(
             status_code=409,
-            detail="All paid Robux are already delivered. Please chat with Support for bonus-only orders.",
+            detail="Self-refund is only available after monthly limit is hit or unlocked by Support. Please message us if you need help.",
         )
 
-    refund_mmk = int(round(int(rec.get("total_mmk") or 0) * (unfulfilled_paid / float(paid_base))))
-    if refund_mmk <= 0:
-        raise HTTPException(status_code=409, detail="No refundable balance remaining on this order")
+    delivered = int(rec.get("delivered_robux") or 0)
+    total_rbx = int(rec.get("robux_amount") or 0)
+    rem_rbx = int(part_info["partial_remaining_robux"])
+    refund_mmk = int(part_info["partial_refund_mmk"])
 
     bot = get_telegram_bot()
     ok, msg = await close_partial_order_with_refund(
@@ -5112,14 +5146,24 @@ async def admin_checkout_action(
     actor_name = user.get("username") or user.get("full_name") or f"Admin {uid}"
     bot = get_telegram_bot()
 
-    if action in ("approve", "approve_bshop"):
+    if action in ("approve", "approve_bshop", "approve_change"):
         res = await approve_miniapp_checkout(
             bot, cid, actor_id=uid, actor_name=actor_name,
-            auto_bshop=(action == "approve_bshop"), force_confirm=True,
+            auto_bshop=(action == "approve_bshop"),
+            force_confirm=True,
+            overpayment_change_mmk=(int(body.overpayment_change_mmk or 0) if action == "approve_change" else 0),
         )
         if not (res.get("ok") or res.get("status") == "approved"):
             raise HTTPException(status_code=409, detail=res.get("error") or res.get("status") or "Could not approve checkout")
-        return {"ok": True, "action": action, "checkout_id": cid, "created_orders": res.get("created_orders") or []}
+        credited_ch = int(res.get("overpayment_credited_mmk") or 0)
+        return {
+            "ok": True,
+            "action": action,
+            "checkout_id": cid,
+            "overpayment_credited_mmk": credited_ch,
+            "message": f"{cid} approved" + (f" (+{credited_ch:,} Ks change credited)" if credited_ch > 0 else ""),
+            "created_orders": res.get("created_orders") or [],
+        }
     if action == "reject":
         res = await reject_miniapp_checkout(bot, cid, actor_id=uid, reason=body.reason.strip() or "Payment could not be verified", actor_name=actor_name)
         if not (res.get("ok") or res.get("status") == "rejected"):
@@ -5150,10 +5194,20 @@ async def admin_topup_action(
     bot = get_telegram_bot()
 
     if action == "approve":
-        res = await approve_wallet_topup(bot, tid, actor_id=uid, actor_name=actor_name, force_confirm=True)
+        res = await approve_wallet_topup(
+            bot, tid, actor_id=uid, actor_name=actor_name, force_confirm=True,
+            amount_override_mmk=body.amount_mmk,
+        )
         if not (res.get("ok") or res.get("status") == "approved"):
             raise HTTPException(status_code=409, detail=res.get("error") or res.get("status") or "Could not approve top-up")
-        return {"ok": True, "action": action, "topup_id": tid}
+        credited = int(res.get("amount_mmk") or 0)
+        return {
+            "ok": True,
+            "action": action,
+            "topup_id": tid,
+            "amount_mmk": credited,
+            "message": f"Approved {tid} for +{credited:,} Ks",
+        }
     if action == "reject":
         res = await reject_wallet_topup(bot, tid, actor_id=uid, reason=body.reason.strip() or "Payment could not be verified")
         if not (res.get("ok") or res.get("status") == "rejected"):
@@ -5423,6 +5477,11 @@ async def _send_topup_ops_card(
             {"text": "✅ Approve Top-Up", "callback_data": f"wt_approve:{tid}"},
             {"text": "❌ Reject", "callback_data": f"wt_reject:{tid}"},
         ]]
+        if det_amt >= 100 and det_amt != amt:
+            kb_rows.insert(1, [{
+                "text": f"✅ Approve Detected (+{det_amt:,} Ks)",
+                "callback_data": f"wt_approve_amt:{tid}:{det_amt}",
+            }])
         if str(topup_ctx.get("qr_raw") or "").strip():
             kb_rows.append([{"text": "🔍 Clean QR", "callback_data": f"wt_clean_qr:{tid}"}])
 
@@ -7962,7 +8021,8 @@ async def admin_panel_overview(
                        COALESCE(paused_at, ''), COALESCE(paid_to, 'FRIEND'),
                        COALESCE(supplier, ''), COALESCE(supplier_order_number, ''),
                        COALESCE(bf_title, ''), COALESCE(bf_account_code, ''),
-                       COALESCE(cost_price, 0), COALESCE(profit, 0)
+                       COALESCE(cost_price, 0), COALESCE(profit, 0),
+                       COALESCE(allow_buyer_partial_refund, 0)
                 FROM orders
                 WHERE status IN ('PENDING', 'PARTIAL', 'ON_HOLD')
                 ORDER BY (UPPER(COALESCE(source, 'TELEGRAM')) = 'MINIAPP') DESC, start_time DESC LIMIT 80
@@ -7996,6 +8056,7 @@ async def admin_panel_overview(
                 "bf_account_code": r[22] or "",
                 "cost_price": int(r[23] or 0),
                 "profit": int(r[24] or 0),
+                "allow_buyer_partial_refund": bool(r[25]) if len(r) > 25 else False,
             }
             for r in ord_rows
         ]
@@ -8012,6 +8073,7 @@ async def admin_panel_overview(
         _get_live_ashop_gp_stock(force=True),
     )
     return {
+        "app_version": (cfg.get("app_version") or "v1.0").strip() or "v1.0",
         "today": today_stats,
         "counts": {
             "pending_checkouts": len(pending_checkouts),
@@ -8099,6 +8161,9 @@ async def admin_order_action(
             actor_id=uid,
             reason=body.note.strip() or f"Admin partial close by {actor_name}",
         )
+        return {"ok": bool(ok), "message": msg}
+    if act == "enable_partial_refund":
+        ok, msg = await enable_buyer_partial_refund_by_ref(bot, clean_ref, actor_id=uid)
         return {"ok": bool(ok), "message": msg}
     raise HTTPException(status_code=400, detail="Unsupported order action")
 

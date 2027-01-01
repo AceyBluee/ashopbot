@@ -111,6 +111,8 @@ from kpay_ocr import ensure_kpay_column, get_cached_qr_payload, render_clean_qr_
 from orders_crm import (
     approve_miniapp_checkout,
     approve_wallet_topup,
+    close_partial_order_with_refund,
+    enable_buyer_partial_refund_by_ref,
     build_command_directory_text,
     build_dm_self_service_menu,
     build_friend_dispatch_text,
@@ -170,6 +172,7 @@ from orders_crm import (
     cmd_preorders,
     cmd_promo,
     cmd_rates,
+    cmd_setversion,
     cmd_receipt,
     cmd_refund,
     cmd_removeadmin,
@@ -1789,7 +1792,7 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         )
         return
 
-    if data.startswith(("wt_approve:", "wt_approve_confirm:", "wt_reject:", "wt_reject_reason:")):
+    if data.startswith(("wt_approve:", "wt_approve_confirm:", "wt_approve_amt:", "wt_reject:", "wt_reject_reason:")):
         if not user_is_admin:
             try:
                 await query.answer("Admin only.", show_alert=True)
@@ -1797,6 +1800,33 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
                 pass
             return
         actor_name = query.from_user.first_name or query.from_user.username or "Admin"
+        if data.startswith("wt_approve_amt:"):
+            parts_wt = data.split(":", 2)
+            tid = parts_wt[1]
+            override_amt = int(parts_wt[2]) if len(parts_wt) > 2 and parts_wt[2].isdigit() else None
+            res = await approve_wallet_topup(
+                context.bot, tid, actor_id=user_id, actor_name=actor_name,
+                force_confirm=True, amount_override_mmk=override_amt,
+            )
+            if res.get("status") == "approved":
+                try:
+                    await query.answer(f"✅ Approved +{int(res['amount_mmk']):,} Ks!")
+                except Exception:
+                    pass
+                await query.edit_message_text(
+                    f"✅ <b>Wallet Top-Up Approved (Adjusted Amount)</b>\n"
+                    f"• <b>Ref:</b> <code>{html.escape(tid)}</code>\n"
+                    f"• <b>Requested:</b> <code>{int(res.get('requested_mmk') or 0):,} MMK</code>\n"
+                    f"• <b>Credited:</b> <code>+{int(res['amount_mmk']):,} MMK</code> (Balance: <code>{int(res['new_balance_mmk']):,} MMK</code>)\n"
+                    f"• <b>Approved by:</b> {html.escape(actor_name)}",
+                    parse_mode="HTML",
+                )
+            else:
+                try:
+                    await query.answer(f"Unable to approve ({res.get('current_status') or res.get('error') or res.get('status')}).", show_alert=True)
+                except Exception:
+                    pass
+            return
         if data.startswith(("wt_approve:", "wt_approve_confirm:")):
             action_tag, tid = data.split(":", 1)
             force_c = action_tag.endswith("_confirm")
@@ -1876,6 +1906,50 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
                     await query.answer("Top-up already handled.", show_alert=True)
                 except Exception:
                     pass
+            return
+
+    if data.startswith(("part_allow_refund:", "part_close_wallet:", "part_keep_wait:")):
+        if not user_is_admin:
+            try:
+                await query.answer("Admin only.", show_alert=True)
+            except Exception:
+                pass
+            return
+        actor_name = query.from_user.first_name or query.from_user.username or "Admin"
+        if data.startswith("part_allow_refund:"):
+            ref_id_p = data.split(":", 1)[1]
+            ok_p, msg_p = await enable_buyer_partial_refund_by_ref(context.bot, ref_id_p, actor_id=user_id)
+            try:
+                await query.answer("Unlocked!" if ok_p else "Failed", show_alert=not ok_p)
+            except Exception:
+                pass
+            await query.edit_message_text(msg_p, parse_mode="HTML")
+            return
+        if data.startswith("part_close_wallet:"):
+            parts_p = data.split(":", 2)
+            ref_id_p = parts_p[1]
+            amt_p = int(parts_p[2]) if len(parts_p) > 2 and parts_p[2].isdigit() else None
+            ok_p, msg_p = await close_partial_order_with_refund(
+                context.bot, ref_id=ref_id_p, refund_mmk_override=amt_p,
+                credit_to_wallet=True, cancel_bshop_first=True,
+                actor_id=user_id, reason=f"Closed from reminder by {actor_name}",
+            )
+            try:
+                await query.answer("Closed & refunded!" if ok_p else "Failed", show_alert=not ok_p)
+            except Exception:
+                pass
+            await query.edit_message_text(msg_p, parse_mode="HTML")
+            return
+        if data.startswith("part_keep_wait:"):
+            ref_id_p = data.split(":", 1)[1]
+            try:
+                await query.answer("Keeping order open.")
+            except Exception:
+                pass
+            await query.edit_message_text(
+                f"⏳ Keeping <code>{html.escape(ref_id_p)}</code> open waiting for Roblox limit reset.",
+                parse_mode="HTML",
+            )
             return
 
     if data.startswith((
@@ -3146,6 +3220,7 @@ def main():
 
     app.add_handler(CommandHandler(["admin", "settings", "rates"], cmd_settings))
     app.add_handler(CommandHandler("app", cmd_app))
+    app.add_handler(CommandHandler("setversion", cmd_setversion))
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("setactiongroup", cmd_setactiongroup))
     app.add_handler(CommandHandler("setappordergroup", cmd_setappordergroup))

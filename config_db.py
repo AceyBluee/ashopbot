@@ -1203,6 +1203,12 @@ async def init_db(application: Application = None):
             await db.execute("ALTER TABLE customers ADD COLUMN linked_tg_id INTEGER DEFAULT 0")
         if "auth_provider" not in cust_cols_v5:
             await db.execute("ALTER TABLE customers ADD COLUMN auth_provider TEXT DEFAULT 'telegram'")
+        if "app_first_seen_at" not in cust_cols_v5:
+            await db.execute("ALTER TABLE customers ADD COLUMN app_first_seen_at TEXT DEFAULT ''")
+
+        ord_cols_v6 = {r[1] for r in await (await db.execute("PRAGMA table_info(orders)")).fetchall()}
+        if "allow_buyer_partial_refund" not in ord_cols_v6:
+            await db.execute("ALTER TABLE orders ADD COLUMN allow_buyer_partial_refund INTEGER DEFAULT 0")
 
         await db.execute('''
             CREATE TABLE IF NOT EXISTS user_auth_identities (
@@ -1723,7 +1729,10 @@ async def get_admin_handle() -> str:
 
 
 async def get_kpay_label(paid_to: str) -> str:
-    if paid_to == "FRIEND":
+    pt = str(paid_to or "").strip().upper()
+    if pt == "WALLET":
+        return "AShop Wallet"
+    if pt == "FRIEND":
         return await get_partner_name()
     return (await get_config('my_kpay_name', ADMIN_NAME)).strip() or ADMIN_NAME
 
